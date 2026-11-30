@@ -248,12 +248,13 @@
 - ➕ the start-hour helpers live in `features/system/usageExportHours.ts` (datetime-local value read as UTC, floored to the hour, tested in `usageExportHours.test.ts`). The page polls every 2 s (`USAGE_EXPORT_POLL_INTERVAL_MS`); the form is filled from the first answer and after a save, so polling and header refresh keep unsaved edits. A changed-address save error shows the server message plus a localized error on the key field. The System page link is a quick-link card shown when `useManagerUpdates().available` (same Manager Server and demo guard). The locale key `usage_export.open` is unused.
 
 ### Task 11: Verify acceptance criteria
-- [ ] verify every item of "Success criteria" in Technical Details against the code and tests
-- [ ] verify the service key cannot reach an API response, the status blob or a log line (grep the package for log calls and error construction)
-- [ ] run `npm run manager-server:test` and `cd apps/manager-server && go test -race ./internal/service/usageexport/...`
-- [ ] run `npm run type-check`, `npm run lint`, `npm run test`
-- [ ] run `npm run build` and `npm run check:demo-isolation`
-- [ ] run `gofmt -l` on the new and touched Go files - no output
+- [x] verify every item of "Success criteria" in Technical Details against the code and tests
+- [x] verify the service key cannot reach an API response, the status blob or a log line (grep the package for log calls and error construction)
+- [x] run `npm run manager-server:test` and `cd apps/manager-server && go test -race ./internal/service/usageexport/...`
+- [x] run `npm run type-check`, `npm run lint`, `npm run test`
+- [x] run `npm run build` and `npm run check:demo-isolation`
+- [x] run `gofmt -l` on the new and touched Go files - no output
+- ➕ verified: service key reaches no API response (`SettingsView` has no key field; `SettingsError` texts are fixed), no status blob (`last_error` is `sanitizeError` output) and no log line (run/outcome/status-save logs are sanitized; retry, settings, decrypt and storage logs carry no key; protector errors are fixed strings). A changed receiver origin needs the key again (`mergeSettings`), and redirects are refused (`newReceiverClient`). Go tests, `-race`, type-check, lint, test (5838 + 266), build, demo-isolation and gofmt all pass
 
 ### Task 12: [Final] Update documentation
 - [ ] add `apps/docs/en/operations/usage-export.md`: what the feature sends and to whom, the settings (including that a changed receiver address needs the key again), the status and warnings, the manual run with a start hour, the receiver contract in brief
