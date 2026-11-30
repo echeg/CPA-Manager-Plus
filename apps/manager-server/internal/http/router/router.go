@@ -22,6 +22,7 @@ import (
 	systemcontroller "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/system"
 	updatecheckcontroller "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/updatecheck"
 	usagecontroller "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/usage"
+	usageexportcontroller "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/usageexport"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	proxysvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/proxy"
 )
@@ -48,6 +49,9 @@ func New(appCtx *app.Context) http.Handler {
 	updates := &updatecheckcontroller.Handler{App: appCtx}
 	mux.HandleFunc("/usage-service/updates", middleware.WithCORS(appCtx.Config, updates.Handle))
 	mux.HandleFunc("/usage-service/updates/", middleware.WithCORS(appCtx.Config, updates.Handle))
+	usageExport := &usageexportcontroller.Handler{App: appCtx}
+	mux.HandleFunc("/usage-service/usage-export", middleware.WithCORS(appCtx.Config, usageExport.Handle))
+	mux.HandleFunc("/usage-service/usage-export/", middleware.WithCORS(appCtx.Config, usageExport.Handle))
 	mux.HandleFunc("/health", middleware.WithCORS(appCtx.Config, healthHandler.Health))
 	mux.HandleFunc("/status", middleware.WithCORS(appCtx.Config, systemHandler.Status))
 	mux.HandleFunc("/usage-service/info", middleware.WithCORS(appCtx.Config, systemHandler.Info))

@@ -1,0 +1,325 @@
+package usageexport
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/app"
+	adminauthsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/adminauth"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/monitoring"
+	usageexportsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/usageexport"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/testutil"
+)
+
+const testServiceKey = "svc-secret-key-0123456789"
+
+// gatedAnalytics blocks every call until release is closed or the run is
+// cancelled; entered is signalled by the first call.
+type gatedAnalytics struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func newGatedAnalytics() *gatedAnalytics {
+	return &gatedAnalytics{entered: make(chan struct{}, 1), release: make(chan struct{})}
+}
+
+func (g *gatedAnalytics) Analytics(ctx context.Context, _ monitoring.Request) (monitoring.Response, error) {
+	select {
+	case g.entered <- struct{}{}:
+	default:
+	}
+	select {
+	case <-g.release:
+	case <-ctx.Done():
+		return monitoring.Response{}, ctx.Err()
+	}
+	return monitoring.Response{}, nil
+}
+
+func (g *gatedAnalytics) open() { g.once.Do(func() { close(g.release) }) }
+
+// newReceiver is a receiver with no cursor that accepts every upload.
+func newReceiver(t *testing.T) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet {
+			_, _ = w.Write([]byte(`{"latestBucket":null}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"rowsReceived":0,"rowsChanged":0}`))
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+type fixture struct {
+	handler   *Handler
+	service   *usageexportsvc.Service
+	analytics *gatedAnalytics
+	receiver  *httptest.Server
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	cfg := testutil.NewConfig(t)
+	st := testutil.NewStore(t, cfg)
+	analytics := newGatedAnalytics()
+	service := usageexportsvc.New(st.Settings, analytics)
+	t.Cleanup(func() {
+		analytics.open()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := service.StopAndWait(ctx); err != nil {
+			t.Errorf("stop: %v", err)
+		}
+	})
+	return &fixture{
+		handler: &Handler{App: &app.Context{
+			Config:             cfg,
+			AdminAuthService:   adminauthsvc.New(cfg, st),
+			UsageExportService: service,
+		}},
+		service:   service,
+		analytics: analytics,
+		receiver:  newReceiver(t),
+	}
+}
+
+func (f *fixture) do(t *testing.T, method, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+	res := httptest.NewRecorder()
+	f.handler.Handle(res, req)
+	return res
+}
+
+// configure saves an enabled export pointing at the fake receiver.
+func (f *fixture) configure(t *testing.T) {
+	t.Helper()
+	body := `{"enabled":true,"receiver_base_url":"` + f.receiver.URL + `","service_key":"` + testServiceKey + `","source":"cpa-test","interval_minutes":5}`
+	res := f.do(t, http.MethodPut, "/usage-service/usage-export", body)
+	if res.Code != http.StatusOK {
+		t.Fatalf("configure: %d %s", res.Code, res.Body.String())
+	}
+}
+
+type answer struct {
+	Settings usageexportsvc.SettingsView `json:"settings"`
+	Status   usageexportsvc.Status       `json:"status"`
+}
+
+func decodeAnswer(t *testing.T, res *httptest.ResponseRecorder) answer {
+	t.Helper()
+	var out answer
+	if err := json.Unmarshal(res.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode %q: %v", res.Body.String(), err)
+	}
+	return out
+}
+
+func decodeError(t *testing.T, res *httptest.ResponseRecorder) (string, string) {
+	t.Helper()
+	var out struct {
+		Error string `json:"error"`
+		Code  string `json:"code"`
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode error %q: %v", res.Body.String(), err)
+	}
+	return out.Code, out.Error
+}
+
+func waitIdle(t *testing.T, service *usageexportsvc.Service) usageexportsvc.Status {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		status, err := service.Status(context.Background())
+		if err != nil {
+			t.Fatalf("status: %v", err)
+		}
+		if !status.Running {
+			return status
+		}
+		runtime.Gosched()
+	}
+	t.Fatal("the run did not finish")
+	return usageexportsvc.Status{}
+}
+
+func TestSaveThenGetShowsConfiguredKeyWithoutTheKey(t *testing.T) {
+	f := newFixture(t)
+	res := f.do(t, http.MethodPut, "/usage-service/usage-export",
+		`{"enabled":true,"receiver_base_url":"`+f.receiver.URL+`","service_key":"`+testServiceKey+`","source":"cpa-test","interval_minutes":7}`)
+	if res.Code != http.StatusOK || res.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("put: %d %q %s", res.Code, res.Header().Get("Cache-Control"), res.Body.String())
+	}
+	if strings.Contains(res.Body.String(), testServiceKey) {
+		t.Fatalf("put answer carries the key: %s", res.Body.String())
+	}
+
+	res = f.do(t, http.MethodGet, "/usage-service/usage-export", "")
+	if res.Code != http.StatusOK || res.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("get: %d %s", res.Code, res.Body.String())
+	}
+	if strings.Contains(res.Body.String(), testServiceKey) || strings.Contains(res.Body.String(), `"service_key"`) {
+		t.Fatalf("get answer carries the key: %s", res.Body.String())
+	}
+	got := decodeAnswer(t, res)
+	if !got.Settings.Enabled || !got.Settings.ServiceKeyConfigured || got.Settings.ServiceKeyUnreadable ||
+		got.Settings.ReceiverBaseURL != f.receiver.URL || got.Settings.Source != "cpa-test" || got.Settings.IntervalMinutes != 7 {
+		t.Fatalf("settings = %+v", got.Settings)
+	}
+	if got.Status.Running || got.Status.LastRun != nil || got.Status.LastError != "" {
+		t.Fatalf("status = %+v", got.Status)
+	}
+}
+
+func TestSaveRejectsBadInput(t *testing.T) {
+	f := newFixture(t)
+	for _, tc := range []struct {
+		name, body, code string
+	}{
+		{"malformed json", `{"enabled":`, codeInvalidRequest},
+		{"bad url", `{"receiver_base_url":"ftp://example.com"}`, usageexportsvc.CodeReceiverURLInvalid},
+		{"bad source", `{"source":"Bad Source!"}`, usageexportsvc.CodeSourceInvalid},
+		{"interval out of range", `{"interval_minutes":61}`, usageexportsvc.CodeIntervalInvalid},
+		{"enable without key", `{"enabled":true,"receiver_base_url":"https://billing.example.com","source":"cpa"}`, usageexportsvc.CodeServiceKeyRequired},
+		{"key and clear", `{"service_key":"k","clear_service_key":true}`, usageexportsvc.CodeServiceKeyConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := f.do(t, http.MethodPut, "/usage-service/usage-export", tc.body)
+			if res.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d %s", res.Code, res.Body.String())
+			}
+			if code, _ := decodeError(t, res); code != tc.code {
+				t.Fatalf("code = %q, want %q", code, tc.code)
+			}
+		})
+	}
+}
+
+func TestSaveChangedOriginWithoutKeyIsRejected(t *testing.T) {
+	f := newFixture(t)
+	f.configure(t)
+
+	res := f.do(t, http.MethodPut, "/usage-service/usage-export",
+		`{"enabled":true,"receiver_base_url":"https://billing.example.com","source":"cpa-test"}`)
+	if res.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d %s", res.Code, res.Body.String())
+	}
+	code, message := decodeError(t, res)
+	if code != usageexportsvc.CodeServiceKeyRequiredForNewReceiver || message != usageexportsvc.ErrServiceKeyRequiredForNewReceiver.Error() {
+		t.Fatalf("error = %q %q", code, message)
+	}
+
+	// The stored settings are unchanged.
+	got := decodeAnswer(t, f.do(t, http.MethodGet, "/usage-service/usage-export", ""))
+	if got.Settings.ReceiverBaseURL != f.receiver.URL || !got.Settings.ServiceKeyConfigured {
+		t.Fatalf("settings = %+v", got.Settings)
+	}
+}
+
+func TestRunAnswersAcceptedAndRejectsASecondRun(t *testing.T) {
+	f := newFixture(t)
+	f.configure(t)
+
+	res := f.do(t, http.MethodPost, "/usage-service/usage-export/run", "")
+	if res.Code != http.StatusAccepted || res.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("run: %d %s", res.Code, res.Body.String())
+	}
+	if got := decodeAnswer(t, res); !got.Status.Running {
+		t.Fatalf("status = %+v, want running", got.Status)
+	}
+	<-f.analytics.entered
+
+	res = f.do(t, http.MethodPost, "/usage-service/usage-export/run", `{"from":""}`)
+	if res.Code != http.StatusConflict {
+		t.Fatalf("second run: %d %s", res.Code, res.Body.String())
+	}
+	if code, _ := decodeError(t, res); code != codeRunInProgress {
+		t.Fatalf("code = %q", code)
+	}
+
+	f.analytics.open()
+	status := waitIdle(t, f.service)
+	if status.LastRun == nil || status.LastRun.Trigger != usageexportsvc.TriggerManual || status.LastError != "" {
+		t.Fatalf("status = %+v", status)
+	}
+}
+
+func TestRunRejectsBadStartHourAndUnconfiguredReceiver(t *testing.T) {
+	f := newFixture(t)
+
+	res := f.do(t, http.MethodPost, "/usage-service/usage-export/run", "")
+	if res.Code != http.StatusConflict {
+		t.Fatalf("unconfigured: %d %s", res.Code, res.Body.String())
+	}
+	if code, _ := decodeError(t, res); code != codeNotConfigured {
+		t.Fatalf("code = %q", code)
+	}
+
+	f.configure(t)
+	future := time.Now().UTC().Add(3 * time.Hour).Truncate(time.Hour).Format(time.RFC3339)
+	for _, tc := range []struct{ name, body, code string }{
+		{"malformed json", `{"from":`, codeInvalidRequest},
+		{"malformed from", `{"from":"yesterday"}`, codeFromMalformed},
+		{"not hour aligned", `{"from":"2026-11-01T00:30:00Z"}`, codeFromMalformed},
+		{"future", `{"from":"` + future + `"}`, codeFromInFuture},
+		{"too old", `{"from":"2000-01-01T00:00:00Z"}`, codeFromTooOld},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := f.do(t, http.MethodPost, "/usage-service/usage-export/run", tc.body)
+			if res.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d %s", res.Code, res.Body.String())
+			}
+			if code, _ := decodeError(t, res); code != tc.code {
+				t.Fatalf("code = %q, want %q", code, tc.code)
+			}
+		})
+	}
+}
+
+func TestRunWhileStoppingIsConflict(t *testing.T) {
+	f := newFixture(t)
+	f.configure(t)
+	if err := f.service.StopAndWait(context.Background()); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	res := f.do(t, http.MethodPost, "/usage-service/usage-export/run", "")
+	if res.Code != http.StatusConflict {
+		t.Fatalf("status = %d %s", res.Code, res.Body.String())
+	}
+	if code, _ := decodeError(t, res); code != codeStopping {
+		t.Fatalf("code = %q", code)
+	}
+}
+
+func TestUnknownMethodOrSuffixAndMissingService(t *testing.T) {
+	f := newFixture(t)
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodDelete, "/usage-service/usage-export"},
+		{http.MethodGet, "/usage-service/usage-export/run"},
+		{http.MethodGet, "/usage-service/usage-export/"},
+		{http.MethodPost, "/usage-service/usage-export/other"},
+	} {
+		if res := f.do(t, tc.method, tc.path, ""); res.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("%s %s: %d", tc.method, tc.path, res.Code)
+		}
+	}
+
+	f.handler.App.UsageExportService = nil
+	if res := f.do(t, http.MethodGet, "/usage-service/usage-export", ""); res.Code != http.StatusServiceUnavailable {
+		t.Fatalf("missing service: %d", res.Code)
+	}
+}
