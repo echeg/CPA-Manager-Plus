@@ -168,12 +168,12 @@
 - [x] run the package tests - must pass before task 3
 
 ### Task 3: Chunk buckets into upload requests
-- [ ] add `chunk.go` with `chunkUploads(buckets []uploadBucket) []uploadRequest` per "Chunking" in Technical Details: at most 200 rows per request, an oversized hour split across requests, `checkpoint` only on a request that completes a bucket, idle hours complete immediately, `generatedAt` and `incomplete` copied onto every entry of the hour
-- [ ] implement `requestGeneratedAt` (earliest read time among the request's buckets, the checkpoint's read time for a request without buckets, else a fallback)
-- [ ] write tests: 450 rows in one hour become 200 + 200 + 50 with the checkpoint only on the last; many small hours packed with each request checkpointed at the last hour it completes; a run of idle hours only yields one request without buckets; consecutive rows of one key stay in one key entry
-- [ ] write tests for `requestGeneratedAt` (several buckets, a checkpoint-only request, the fallback)
-- [ ] write a contract test: marshal every produced request, then decode it with `json.Decoder.DisallowUnknownFields()` into test-only structs written from "Upload contract" (not the production types); assert at most 200 rows, 200 bucket entries and 200 key entries, no duplicate (bucket, key, model), `incomplete` and `checkpoint` absent from the raw JSON when unset, and `generatedAt` matching `^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$`
-- [ ] run the package tests - must pass before task 4
+- [x] add `chunk.go` with `chunkUploads(buckets []uploadBucket) []uploadRequest` per "Chunking" in Technical Details: at most 200 rows per request, an oversized hour split across requests, `checkpoint` only on a request that completes a bucket, idle hours complete immediately, `generatedAt` and `incomplete` copied onto every entry of the hour
+- [x] implement `requestGeneratedAt` (earliest read time among the request's buckets, the checkpoint's read time for a request without buckets, else a fallback)
+- [x] write tests: 450 rows in one hour become 200 + 200 + 50 with the checkpoint only on the last; many small hours packed with each request checkpointed at the last hour it completes; a run of idle hours only yields one request without buckets; consecutive rows of one key stay in one key entry
+- [x] write tests for `requestGeneratedAt` (several buckets, a checkpoint-only request, the fallback)
+- [x] write a contract test: marshal every produced request, then decode it with `json.Decoder.DisallowUnknownFields()` into test-only structs written from "Upload contract" (not the production types); assert at most 200 rows, 200 bucket entries and 200 key entries, no duplicate (bucket, key, model), `incomplete` and `checkpoint` absent from the raw JSON when unset, and `generatedAt` matching `^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$`
+- [x] run the package tests - must pass before task 4
 
 ### Task 4: Receiver HTTP client with the retry policy
 - [ ] add `client.go`: validate and normalize the receiver base URL (HTTPS, HTTP only on `localhost`, `127.0.0.1`, `[::1]`; no userinfo, query or fragment; trailing slashes trimmed) and the source slug (`^[a-z0-9][a-z0-9-]{0,31}$`)
