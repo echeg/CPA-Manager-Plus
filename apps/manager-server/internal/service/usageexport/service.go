@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"sync"
 	"time"
 
 	appmodel "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
@@ -49,12 +50,30 @@ type Service struct {
 	initialDelay time.Duration
 	// requestTimeout bounds every attempt of every receiver request.
 	requestTimeout time.Duration
+
+	// baseCtx is the context of every run, scheduled or manual, so a run
+	// never depends on Run having started. StopAndWait cancels it.
+	baseCtx    context.Context
+	cancelBase context.CancelFunc
+	// runs tracks in-flight runs so StopAndWait can join them.
+	runs sync.WaitGroup
+	// settingsMu serializes the load-merge-save of a settings change.
+	settingsMu sync.Mutex
+
+	// mu guards running and stopping. running is the one overlap guard of
+	// scheduled and manual runs; stopping refuses new runs for good.
+	mu       sync.Mutex
+	running  bool
+	stopping bool
 }
 
 // New builds the service over the settings repository and the monitoring
 // service. The export stays disabled until settings enable it.
 func New(store settingsStore, analytics analyticsSource) *Service {
+	baseCtx, cancel := context.WithCancel(context.Background())
 	return &Service{
+		baseCtx:        baseCtx,
+		cancelBase:     cancel,
 		store:          store,
 		analytics:      analytics,
 		httpClient:     &http.Client{},
