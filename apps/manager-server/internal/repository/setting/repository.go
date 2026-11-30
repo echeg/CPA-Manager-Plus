@@ -30,6 +30,10 @@ type Repository interface {
 	LoadAdminCredential(ctx context.Context) (model.AdminCredential, bool, error)
 	SaveBootstrapState(ctx context.Context, state model.BootstrapState) error
 	LoadBootstrapState(ctx context.Context) (model.BootstrapState, bool, error)
+	SaveUsageExportSettings(ctx context.Context, settings model.UsageExportSettings) error
+	LoadUsageExportSettings(ctx context.Context) (model.UsageExportSettings, bool, error)
+	SaveUsageExportState(ctx context.Context, data []byte) error
+	LoadUsageExportState(ctx context.Context) ([]byte, error)
 	HasHistoricalData(ctx context.Context) (bool, error)
 }
 
