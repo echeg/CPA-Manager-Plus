@@ -176,14 +176,14 @@
 - [x] run the package tests - must pass before task 4
 
 ### Task 4: Receiver HTTP client with the retry policy
-- [ ] add `client.go`: validate and normalize the receiver base URL (HTTPS, HTTP only on `localhost`, `127.0.0.1`, `[::1]`; no userinfo, query or fragment; trailing slashes trimmed) and the source slug (`^[a-z0-9][a-z0-9-]{0,31}$`)
-- [ ] implement `fetchState(ctx)` (`GET /api/service/gateway-usage?source=`) and `upload(ctx, body)` (`POST /api/service/gateway-usage`) with `Authorization: Bearer`; the timeout is a client field (default 60 s) applied per attempt with `context.WithTimeout`; read at most a bounded number of response bytes; refuse every redirect with `CheckRedirect`
-- [ ] implement the retry policy per "Retries" in Technical Details with an injected sleep that honours context cancellation; implement `retryAfter` (seconds or HTTP date, clamped to 1..60 s, 60 s when absent)
-- [ ] add one `sanitizeError(text, key)` used for every error the client returns: replace the service key with `[redacted]` first, then truncate; build receiver errors from the status code plus the receiver's `error` string and at most 10 `details` strings, never from a raw body or a header
-- [ ] write tests against `httptest.Server`: 200 state with and without a cursor, 200 upload, 429 with numeric and date `Retry-After`, retryable 503 with growing delay, non-retryable 503, 401, 400 with details, retry budget exhausted after 5, unreadable body, a 2xx body above the read limit, context cancelled during a retry wait, a 50 ms timeout against a handler that blocks until the request context is done (fails without retry)
-- [ ] write redirect tests: same-host, other-host and HTTPS-to-HTTP redirects all fail the request and the redirect target never receives a request
-- [ ] write tests for URL and source validation (including userinfo), and that a long key echoed by the server or carried by a transport error never appears in the returned error, also after truncation
-- [ ] run the package tests - must pass before task 5
+- [x] add `client.go`: validate and normalize the receiver base URL (HTTPS, HTTP only on `localhost`, `127.0.0.1`, `[::1]`; no userinfo, query or fragment; trailing slashes trimmed) and the source slug (`^[a-z0-9][a-z0-9-]{0,31}$`)
+- [x] implement `fetchState(ctx)` (`GET /api/service/gateway-usage?source=`) and `upload(ctx, body)` (`POST /api/service/gateway-usage`) with `Authorization: Bearer`; the timeout is a client field (default 60 s) applied per attempt with `context.WithTimeout`; read at most a bounded number of response bytes; refuse every redirect with `CheckRedirect`
+- [x] implement the retry policy per "Retries" in Technical Details with an injected sleep that honours context cancellation; implement `retryAfter` (seconds or HTTP date, clamped to 1..60 s, 60 s when absent)
+- [x] add one `sanitizeError(text, key)` used for every error the client returns: replace the service key with `[redacted]` first, then truncate; build receiver errors from the status code plus the receiver's `error` string and at most 10 `details` strings, never from a raw body or a header
+- [x] write tests against `httptest.Server`: 200 state with and without a cursor, 200 upload, 429 with numeric and date `Retry-After`, retryable 503 with growing delay, non-retryable 503, 401, 400 with details, retry budget exhausted after 5, unreadable body, a 2xx body above the read limit, context cancelled during a retry wait, a 50 ms timeout against a handler that blocks until the request context is done (fails without retry)
+- [x] write redirect tests: same-host, other-host and HTTPS-to-HTTP redirects all fail the request and the redirect target never receives a request
+- [x] write tests for URL and source validation (including userinfo), and that a long key echoed by the server or carried by a transport error never appears in the returned error, also after truncation
+- [x] run the package tests - must pass before task 5
 
 ### Task 5: Settings and status persistence with an encrypted service key
 - [ ] add `apps/manager-server/internal/model/usage_export.go` with `UsageExportSettings` (`Enabled`, `ReceiverBaseURL`, `ServiceKey`, `Source`, `IntervalMinutes`)
