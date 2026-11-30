@@ -39,6 +39,9 @@ var (
 	ErrServiceKeyRequiredForNewReceiver = errors.New("the receiver address changed: enter the service key again or clear it")
 	// ErrServiceKeyConflict rejects a save that both sets and clears the key.
 	ErrServiceKeyConflict = errors.New("a new service key and clearing the service key cannot be combined")
+	// ErrSettingsChanged rejects a save based on settings that were changed
+	// since they were read: the save would write the old values back.
+	ErrSettingsChanged = errors.New("the settings were changed since they were loaded: review them and save again")
 )
 
 // SettingsError is a rejected settings save. Code is stable for clients;
@@ -66,7 +69,9 @@ type settingsStore interface {
 
 // SettingsInput is the body of a settings save. An empty ServiceKey keeps the
 // stored key; ClearServiceKey removes it. A nil IntervalMinutes means the
-// default interval.
+// default interval. Revision is the revision the change is based on; when
+// set, the save is refused with ErrSettingsChanged unless it is still the
+// stored one.
 type SettingsInput struct {
 	Enabled         bool   `json:"enabled"`
 	ReceiverBaseURL string `json:"receiver_base_url"`
@@ -74,9 +79,11 @@ type SettingsInput struct {
 	ClearServiceKey bool   `json:"clear_service_key"`
 	Source          string `json:"source"`
 	IntervalMinutes *int   `json:"interval_minutes"`
+	Revision        *int64 `json:"revision"`
 }
 
 // SettingsView is the public form of the settings. It never carries the key.
+// Revision changes with every save; a save passes it back.
 type SettingsView struct {
 	Enabled              bool   `json:"enabled"`
 	ReceiverBaseURL      string `json:"receiver_base_url"`
@@ -84,6 +91,7 @@ type SettingsView struct {
 	ServiceKeyUnreadable bool   `json:"service_key_unreadable"`
 	Source               string `json:"source"`
 	IntervalMinutes      int    `json:"interval_minutes"`
+	Revision             int64  `json:"revision"`
 }
 
 // viewSettings builds the public view of stored settings.
@@ -95,6 +103,7 @@ func viewSettings(s appmodel.UsageExportSettings) SettingsView {
 		ServiceKeyUnreadable: s.ServiceKeyUnreadable,
 		Source:               s.Source,
 		IntervalMinutes:      effectiveInterval(s.IntervalMinutes),
+		Revision:             s.Revision,
 	}
 }
 
@@ -168,8 +177,13 @@ func mergeSettings(stored appmodel.UsageExportSettings, in SettingsInput) (appmo
 	case submitted != "":
 		out.ServiceKey = submitted
 	default:
+		// Keep the stored key, also one that cannot be decrypted now: its
+		// ciphertext is written back, so restoring the data key recovers it.
 		out.ServiceKey = stored.ServiceKey
-		if strings.TrimSpace(stored.ServiceKey) != "" && out.ReceiverBaseURL != "" &&
+		out.UnreadableServiceKey = stored.UnreadableServiceKey
+		out.ServiceKeyUnreadable = stored.ServiceKeyUnreadable
+		hasStoredKey := strings.TrimSpace(stored.ServiceKey) != "" || stored.UnreadableServiceKey != ""
+		if hasStoredKey && out.ReceiverBaseURL != "" &&
 			receiverOrigin(out.ReceiverBaseURL) != receiverOrigin(stored.ReceiverBaseURL) {
 			return appmodel.UsageExportSettings{}, settingsError(CodeServiceKeyRequiredForNewReceiver, ErrServiceKeyRequiredForNewReceiver)
 		}

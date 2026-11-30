@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -49,16 +50,33 @@ func (g *gatedAnalytics) Analytics(ctx context.Context, _ monitoring.Request) (m
 
 func (g *gatedAnalytics) open() { g.once.Do(func() { close(g.release) }) }
 
-// newReceiver is a receiver with no cursor that accepts every upload.
+// newReceiver is a receiver with no cursor that acknowledges every upload and
+// answers its checkpoint as the cursor, as the real receiver does.
 func newReceiver(t *testing.T) *httptest.Server {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method == http.MethodGet {
-			_, _ = w.Write([]byte(`{"latestBucket":null}`))
+			_ = json.NewEncoder(w).Encode(map[string]any{"source": r.URL.Query().Get("source"), "latestBucket": nil, "lastUploadAt": nil})
 			return
 		}
-		_, _ = w.Write([]byte(`{"rowsReceived":0,"rowsChanged":0}`))
+		var upload struct {
+			Source     string  `json:"source"`
+			Checkpoint *string `json:"checkpoint"`
+			Buckets    []struct {
+				Keys []struct {
+					Models []json.RawMessage `json:"models"`
+				} `json:"keys"`
+			} `json:"buckets"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&upload)
+		rows := 0
+		for _, bucket := range upload.Buckets {
+			for _, key := range bucket.Keys {
+				rows += len(key.Models)
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "source": upload.Source, "rowsReceived": rows, "rowsChanged": 0, "latestBucket": upload.Checkpoint})
 	}))
 	t.Cleanup(server.Close)
 	return server
@@ -232,6 +250,39 @@ func TestSaveChangedOriginWithoutKeyIsRejected(t *testing.T) {
 	}
 }
 
+// TestSaveOnAStaleRevisionIsConflict covers a save based on settings another
+// save changed since: it answers 409 and changes nothing.
+func TestSaveOnAStaleRevisionIsConflict(t *testing.T) {
+	f := newFixture(t)
+	f.configure(t)
+	opened := decodeAnswer(t, f.do(t, http.MethodGet, "/usage-service/usage-export", "")).Settings.Revision
+
+	body := func(enabled bool, interval int, revision int64) string {
+		return fmt.Sprintf(`{"enabled":%t,"receiver_base_url":%q,"source":"cpa-test","interval_minutes":%d,"revision":%d}`,
+			enabled, f.receiver.URL, interval, revision)
+	}
+	res := f.do(t, http.MethodPut, "/usage-service/usage-export", body(false, 5, opened))
+	if res.Code != http.StatusOK {
+		t.Fatalf("disable: %d %s", res.Code, res.Body.String())
+	}
+	saved := decodeAnswer(t, res).Settings
+	if saved.Revision != opened+1 {
+		t.Fatalf("revision after the save = %d, want %d", saved.Revision, opened+1)
+	}
+
+	res = f.do(t, http.MethodPut, "/usage-service/usage-export", body(true, 30, opened))
+	if res.Code != http.StatusConflict {
+		t.Fatalf("stale save: %d %s", res.Code, res.Body.String())
+	}
+	if code, _ := decodeError(t, res); code != codeSettingsChanged {
+		t.Fatalf("code = %q, want %q", code, codeSettingsChanged)
+	}
+	got := decodeAnswer(t, f.do(t, http.MethodGet, "/usage-service/usage-export", "")).Settings
+	if got.Enabled || got.IntervalMinutes != 5 || got.Revision != saved.Revision {
+		t.Fatalf("a refused save changed the settings: %+v", got)
+	}
+}
+
 func TestRunAnswersAcceptedAndRejectsASecondRun(t *testing.T) {
 	f := newFixture(t)
 	f.configure(t)
@@ -304,6 +355,43 @@ func TestRunWhileStoppingIsConflict(t *testing.T) {
 	}
 	if code, _ := decodeError(t, res); code != codeStopping {
 		t.Fatalf("code = %q", code)
+	}
+}
+
+// TestBodiesMustBeOneJSONObject covers bodies that are not exactly one JSON
+// object: they are refused before the settings change or a run starts.
+func TestBodiesMustBeOneJSONObject(t *testing.T) {
+	f := newFixture(t)
+	f.configure(t)
+	before := decodeAnswer(t, f.do(t, http.MethodGet, "/usage-service/usage-export", ""))
+	for _, tc := range []struct{ name, method, path, body string }{
+		{"settings null", http.MethodPut, "/usage-service/usage-export", `null`},
+		{"settings array", http.MethodPut, "/usage-service/usage-export", `[]`},
+		{"settings empty", http.MethodPut, "/usage-service/usage-export", ``},
+		{"settings trailing garbage", http.MethodPut, "/usage-service/usage-export", `{"enabled":false} garbage`},
+		{"settings second object", http.MethodPut, "/usage-service/usage-export", `{"enabled":false}{"enabled":true}`},
+		{"run null", http.MethodPost, "/usage-service/usage-export/run", `null`},
+		{"run trailing garbage", http.MethodPost, "/usage-service/usage-export/run", `{} {`},
+		{"run trailing oversized", http.MethodPost, "/usage-service/usage-export/run", `{}` + strings.Repeat(" ", runBodyLimit) + `x`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := f.do(t, tc.method, tc.path, tc.body)
+			if res.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d %s", res.Code, res.Body.String())
+			}
+			if code, _ := decodeError(t, res); code != codeInvalidRequest {
+				t.Fatalf("code = %q, want %q", code, codeInvalidRequest)
+			}
+		})
+	}
+	after := decodeAnswer(t, f.do(t, http.MethodGet, "/usage-service/usage-export", ""))
+	if after.Settings != before.Settings || after.Status.Running || after.Status.LastRun != nil {
+		t.Fatalf("a refused body changed something: before %+v, after %+v", before, after)
+	}
+
+	res := f.do(t, http.MethodPut, "/usage-service/usage-export", "  "+`{"enabled":false,"receiver_base_url":"`+f.receiver.URL+`","source":"cpa-test"}`+"\n")
+	if res.Code != http.StatusOK {
+		t.Fatalf("a padded object was refused: %d %s", res.Code, res.Body.String())
 	}
 }
 

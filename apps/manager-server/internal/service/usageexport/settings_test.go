@@ -28,6 +28,18 @@ func storedSettings() appmodel.UsageExportSettings {
 	}
 }
 
+// unreadableSettings is a disabled export whose stored key could not be
+// decrypted with the current data key.
+func unreadableSettings() appmodel.UsageExportSettings {
+	return appmodel.UsageExportSettings{
+		ReceiverBaseURL:      "https://billing.example.com/base",
+		Source:               "cpa-main",
+		IntervalMinutes:      10,
+		ServiceKeyUnreadable: true,
+		UnreadableServiceKey: "enc:v1:nonce:ciphertext",
+	}
+}
+
 func TestMergeSettings(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -48,6 +60,45 @@ func TestMergeSettings(t *testing.T) {
 			stored: storedSettings(),
 			in:     SettingsInput{Enabled: true, ReceiverBaseURL: "https://billing.example.com/base", ServiceKey: "   ", Source: "cpa-main", IntervalMinutes: intPtr(10)},
 			want:   storedSettings(),
+		},
+		{
+			name:   "an empty key keeps an unreadable stored key for a later data key restore",
+			stored: unreadableSettings(),
+			in:     SettingsInput{ReceiverBaseURL: "https://billing.example.com/base", Source: "cpa-main", IntervalMinutes: intPtr(15)},
+			want: appmodel.UsageExportSettings{
+				ReceiverBaseURL: "https://billing.example.com/base", Source: "cpa-main", IntervalMinutes: 15,
+				ServiceKeyUnreadable: true, UnreadableServiceKey: "enc:v1:nonce:ciphertext",
+			},
+		},
+		{
+			name:     "an unreadable stored key counts as a key when the origin changes",
+			stored:   unreadableSettings(),
+			in:       SettingsInput{ReceiverBaseURL: "https://other.example.com/base", Source: "cpa-main"},
+			wantCode: CodeServiceKeyRequiredForNewReceiver,
+			wantErr:  ErrServiceKeyRequiredForNewReceiver,
+		},
+		{
+			name:   "clear removes an unreadable stored key",
+			stored: unreadableSettings(),
+			in:     SettingsInput{ReceiverBaseURL: "https://other.example.com/base", ClearServiceKey: true, Source: "cpa-main"},
+			want: appmodel.UsageExportSettings{
+				ReceiverBaseURL: "https://other.example.com/base", Source: "cpa-main", IntervalMinutes: defaultIntervalMinutes,
+			},
+		},
+		{
+			name:   "a submitted key replaces an unreadable stored key",
+			stored: unreadableSettings(),
+			in:     SettingsInput{ReceiverBaseURL: "https://billing.example.com/base", ServiceKey: "new-key", Source: "cpa-main"},
+			want: appmodel.UsageExportSettings{
+				ReceiverBaseURL: "https://billing.example.com/base", ServiceKey: "new-key", Source: "cpa-main", IntervalMinutes: defaultIntervalMinutes,
+			},
+		},
+		{
+			name:     "enabling with only an unreadable stored key is rejected",
+			stored:   unreadableSettings(),
+			in:       SettingsInput{Enabled: true, ReceiverBaseURL: "https://billing.example.com/base", Source: "cpa-main"},
+			wantCode: CodeServiceKeyRequired,
+			wantErr:  ErrServiceKeyRequired,
 		},
 		{
 			name:   "submitted key replaces the stored one",
@@ -286,10 +337,15 @@ type stateStore struct {
 	data    []byte
 	loadErr error
 	saveErr error
+	// onSave, when set, sees every state value before it is stored.
+	onSave func(data []byte)
+	// settings are the stored settings; settingsErr fails reading them.
+	settings    appmodel.UsageExportSettings
+	settingsErr error
 }
 
 func (s *stateStore) LoadUsageExportSettings(context.Context) (appmodel.UsageExportSettings, bool, error) {
-	return appmodel.UsageExportSettings{}, false, nil
+	return s.settings, false, s.settingsErr
 }
 func (s *stateStore) SaveUsageExportSettings(context.Context, appmodel.UsageExportSettings) error {
 	return nil
@@ -303,6 +359,9 @@ func (s *stateStore) LoadUsageExportState(ctx context.Context) ([]byte, error) {
 func (s *stateStore) SaveUsageExportState(ctx context.Context, data []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if s.onSave != nil {
+		s.onSave(data)
 	}
 	if s.saveErr != nil {
 		return s.saveErr

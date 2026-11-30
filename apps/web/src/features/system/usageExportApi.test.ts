@@ -36,6 +36,7 @@ const state = (): UsageExportState => ({
     service_key_unreadable: false,
     source: 'cpa-main',
     interval_minutes: 5,
+    revision: 3,
   },
   status: {
     running: false,
@@ -44,6 +45,8 @@ const state = (): UsageExportState => ({
     last_error: '',
     last_run: null,
     backfill_from: null,
+    backfill_until: null,
+    backfill_expired: false,
   },
 });
 
@@ -78,6 +81,7 @@ describe('usageExportApi', () => {
       service_key: 'svc-secret',
       source: 'cpa-main',
       interval_minutes: 10,
+      revision: 3,
     };
     await expect(saveUsageExport(BASE, KEY, input)).resolves.toEqual(state());
     expect(lastConfig()).toMatchObject({

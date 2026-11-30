@@ -33,7 +33,9 @@ func formatGeneratedAt(t time.Time) string {
 }
 
 // chunkUploads splits buckets (oldest first, idle ones included) into upload
-// requests of at most 200 rows.
+// requests of at most 200 rows and hands them to emit in order, one at a
+// time, so a long backfill is never held in memory a second time as
+// requests. It stops at the first error emit returns and returns it.
 //
 //   - An hour with more rows than fit is split across requests; consecutive
 //     rows of one key inside one request entry share a key entry.
@@ -45,13 +47,13 @@ func formatGeneratedAt(t time.Time) string {
 //     one request without buckets that moves the checkpoint.
 //   - GeneratedAt, Incomplete and ReadAt of an hour are copied onto every
 //     request entry of that hour.
-func chunkUploads(buckets []uploadBucket) []uploadRequest {
-	var requests []uploadRequest
+func chunkUploads(buckets []uploadBucket, emit func(uploadRequest) error) error {
 	current := uploadRequest{Buckets: []uploadBucket{}}
 
-	flush := func() {
-		requests = append(requests, current)
+	flush := func() error {
+		request := current
 		current = uploadRequest{Buckets: []uploadBucket{}}
+		return emit(request)
 	}
 
 	type flatRow struct {
@@ -69,7 +71,9 @@ func chunkUploads(buckets []uploadBucket) []uploadRequest {
 
 		for index := 0; index < len(rows); {
 			if current.RowCount == maxRowsPerUpload {
-				flush()
+				if err := flush(); err != nil {
+					return err
+				}
 			}
 			take := min(maxRowsPerUpload-current.RowCount, len(rows)-index)
 			entry := bucket
@@ -92,9 +96,9 @@ func chunkUploads(buckets []uploadBucket) []uploadRequest {
 
 	// A request with rows or a checkpoint is still unsent.
 	if current.RowCount > 0 || current.Checkpoint != "" {
-		flush()
+		return flush()
 	}
-	return requests
+	return nil
 }
 
 // requestGeneratedAt is the top-level generatedAt of a request: the earliest

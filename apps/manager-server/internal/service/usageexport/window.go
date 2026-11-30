@@ -5,6 +5,7 @@ package usageexport
 
 import (
 	"errors"
+	"regexp"
 	"time"
 )
 
@@ -39,27 +40,40 @@ func formatBucket(t time.Time) string {
 	return floorToHour(t).Format("2006-01-02T15:00:00Z")
 }
 
-// hourBucketLayouts are the accepted ISO instant forms: with seconds (and an
-// optional fraction, which time.Parse always allows) or with minutes only.
+// hourBucketPattern is the accepted spelling of an hour instant: two-digit
+// fields, minutes required, seconds optional with a fraction of zeros only
+// (an hour start has no other), and `Z` or a `±hh:mm` offset below 24:00.
+// It is checked before time.Parse, which is laxer: it takes a one-digit hour
+// and a comma before the fraction, drops fraction digits past the ninth (so
+// 12:00:00.0000000001 would read as 12:00) and adds offset hour 24 or minute
+// 60 up (so +00:60 would read as +01:00).
+var hourBucketPattern = regexp.MustCompile(
+	`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.0+)?)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$`)
+
+// hourBucketLayouts parse the forms hourBucketPattern admits: with seconds
+// (and a fraction) or with minutes only.
 var hourBucketLayouts = []string{time.RFC3339, "2006-01-02T15:04Z07:00"}
 
-// parseHourBucket parses an ISO instant with a `Z` or `±hh:mm` designator that
-// falls exactly on a UTC hour. Minutes are required; seconds and a fraction are
-// optional. Impossible calendar values (February 30, hour 24) are rejected.
+// parseHourBucket parses an ISO instant spelled as hourBucketPattern allows
+// that falls exactly on a UTC hour. Impossible calendar values (February 30,
+// hour 24) are rejected.
 func parseHourBucket(value string) (time.Time, bool) {
+	if !hourBucketPattern.MatchString(value) {
+		return time.Time{}, false
+	}
 	for _, layout := range hourBucketLayouts {
-		t, err := time.Parse(layout, value)
-		if err != nil {
-			continue
+		if t, err := time.Parse(layout, value); err == nil {
+			t = t.UTC()
+			return t, t.Equal(floorToHour(t))
 		}
-		// time.Parse allows offsets up to ±99:59; a real one is under a day.
-		if _, offset := t.Zone(); offset <= -24*3600 || offset >= 24*3600 {
-			return time.Time{}, false
-		}
-		t = t.UTC()
-		return t, t.Equal(floorToHour(t))
 	}
 	return time.Time{}, false
+}
+
+// earliestAcceptedHour is the oldest hour the receiver still accepts at now:
+// it refuses an hour 400 days old or older.
+func earliestAcceptedHour(now time.Time) time.Time {
+	return floorToHour(now).Add(-receiverMaxAge + time.Hour)
 }
 
 // bucketPlan is the set of hours one run sends.
@@ -68,22 +82,42 @@ type bucketPlan struct {
 	buckets []time.Time
 	// firstSkipped is the oldest hour the catch-up cap left out, or nil.
 	firstSkipped *time.Time
+	// keepCursor is set when a manual start hour lies after the first hour a
+	// scheduled run would send again, lookback hours before the receiver's
+	// cursor (or the oldest hour the receiver accepts, when that is later).
+	// Those hours, the cursor's own included, may still miss usage
+	// that arrived after they were read, so the run must send no checkpoint:
+	// a checkpoint would move the cursor, and with it every later run's
+	// lookback, past them.
+	keepCursor bool
 }
 
 // planBuckets decides which hours a run sends.
 //
 //   - from (an hour start) overrides the start entirely and is not capped; it
-//     must not be after the current hour nor 400 days old or older.
+//     must not be after the current hour nor 400 days old or older. When it
+//     starts after latestBucket - lookback, or after the oldest accepted hour
+//     when that is later, (or the cursor is malformed, so where the receiver
+//     stands is unknown), keepCursor is set so the run leaves the cursor in
+//     place, and scheduled runs still send the hours from
+//     latestBucket - lookback on.
 //   - Otherwise start = min(nowHour - lookback, latestBucket - lookback), or
 //     nowHour - lookback without a cursor, but never earlier than
 //     nowHour - 14 days. When the cap cut the range, firstSkipped names the
-//     oldest hour that was not sent so it can be backfilled with from.
+//     oldest hour that was not sent so it can be backfilled with from. A
+//     malformed cursor is an error.
 //
 // latestBucket is the receiver's cursor; nil means the receiver has none.
 func planBuckets(now time.Time, latestBucket *string, from *time.Time) (bucketPlan, error) {
 	nowHour := floorToHour(now)
 	var plan bucketPlan
 	var start time.Time
+
+	var latest time.Time
+	latestOK := false
+	if latestBucket != nil {
+		latest, latestOK = parseHourBucket(*latestBucket)
+	}
 
 	if from != nil {
 		f := from.UTC()
@@ -94,13 +128,22 @@ func planBuckets(now time.Time, latestBucket *string, from *time.Time) (bucketPl
 			return bucketPlan{}, ErrFromTooOld
 		}
 		start = floorToHour(f)
-	} else {
-		wanted := nowHour.Add(-lookback)
 		if latestBucket != nil {
-			latest, ok := parseHourBucket(*latestBucket)
-			if !ok {
-				return bucketPlan{}, ErrMalformedLatestBucket
+			// Hours the receiver no longer accepts cannot be sent again by any
+			// run, so a start at the oldest accepted hour covers a cursor whose
+			// lookback reaches past it.
+			resend := latest.Add(-lookback)
+			if earliest := earliestAcceptedHour(now); resend.Before(earliest) {
+				resend = earliest
 			}
+			plan.keepCursor = !latestOK || start.After(resend)
+		}
+	} else {
+		if latestBucket != nil && !latestOK {
+			return bucketPlan{}, ErrMalformedLatestBucket
+		}
+		wanted := nowHour.Add(-lookback)
+		if latestOK {
 			if byCursor := latest.Add(-lookback); byCursor.Before(wanted) {
 				wanted = byCursor
 			}

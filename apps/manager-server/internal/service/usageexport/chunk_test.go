@@ -3,6 +3,7 @@ package usageexport
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -91,7 +92,7 @@ func TestChunkUploadsSplitsAnOversizedHour(t *testing.T) {
 	// 450 rows: key 0 with 300 models, key 1 with 150 models.
 	b := testBucket(0, 300, 150)
 	b.Incomplete = true
-	got := chunkUploads([]uploadBucket{b})
+	got := collectUploads([]uploadBucket{b})
 	h := hourName(0)
 	assertShapes(t, got, []requestShape{
 		{checkpoint: "", rows: 200, buckets: []string{h}},
@@ -124,7 +125,7 @@ func TestChunkUploadsPacksSmallHours(t *testing.T) {
 	for h := range 10 {
 		buckets = append(buckets, testBucket(h, 45))
 	}
-	got := chunkUploads(buckets)
+	got := collectUploads(buckets)
 	assertShapes(t, got, []requestShape{
 		{checkpoint: hourName(3), rows: 200, buckets: []string{hourName(0), hourName(1), hourName(2), hourName(3), hourName(4)}},
 		{checkpoint: hourName(7), rows: 200, buckets: []string{hourName(4), hourName(5), hourName(6), hourName(7), hourName(8)}},
@@ -137,7 +138,7 @@ func TestChunkUploadsIdleHoursOnly(t *testing.T) {
 	for h := range 7 {
 		buckets = append(buckets, testBucket(h))
 	}
-	got := chunkUploads(buckets)
+	got := collectUploads(buckets)
 	assertShapes(t, got, []requestShape{{checkpoint: hourName(6), rows: 0, buckets: []string{}}})
 	if got[0].Buckets == nil {
 		t.Fatal("buckets must be an empty slice, not nil, so it marshals as []")
@@ -149,18 +150,40 @@ func TestChunkUploadsIdleHoursOnly(t *testing.T) {
 
 func TestChunkUploadsIdleHoursAfterRows(t *testing.T) {
 	// Idle hours complete at once in the request that is still open.
-	got := chunkUploads([]uploadBucket{testBucket(0, 200), testBucket(1), testBucket(2)})
+	got := collectUploads([]uploadBucket{testBucket(0, 200), testBucket(1), testBucket(2)})
 	assertShapes(t, got, []requestShape{{checkpoint: hourName(2), rows: 200, buckets: []string{hourName(0)}}})
 }
 
+// collectUploads gathers every request chunkUploads emits.
+func collectUploads(buckets []uploadBucket) []uploadRequest {
+	var requests []uploadRequest
+	_ = chunkUploads(buckets, func(request uploadRequest) error {
+		requests = append(requests, request)
+		return nil
+	})
+	return requests
+}
+
+func TestChunkUploadsStopsAtTheFirstEmitError(t *testing.T) {
+	boom := errors.New("upload failed")
+	calls := 0
+	err := chunkUploads([]uploadBucket{testBucket(0, 450), testBucket(1, 10)}, func(uploadRequest) error {
+		calls++
+		return boom
+	})
+	if !errors.Is(err, boom) || calls != 1 {
+		t.Fatalf("err = %v after %d emits, want the emit error after 1", err, calls)
+	}
+}
+
 func TestChunkUploadsNoBuckets(t *testing.T) {
-	if got := chunkUploads(nil); len(got) != 0 {
+	if got := collectUploads(nil); len(got) != 0 {
 		t.Fatalf("got %d requests for no buckets", len(got))
 	}
 }
 
 func TestChunkUploadsKeepsConsecutiveRowsOfOneKeyTogether(t *testing.T) {
-	got := chunkUploads([]uploadBucket{testBucket(0, 3, 2, 4)})
+	got := collectUploads([]uploadBucket{testBucket(0, 3, 2, 4)})
 	if len(got) != 1 || len(got[0].Buckets) != 1 {
 		t.Fatalf("unexpected requests: %+v", shapeOf(got))
 	}
@@ -177,7 +200,7 @@ func TestChunkUploadsKeepsConsecutiveRowsOfOneKeyTogether(t *testing.T) {
 
 func TestChunkUploadsDoesNotAliasInput(t *testing.T) {
 	in := testBucket(0, 2)
-	got := chunkUploads([]uploadBucket{in})
+	got := collectUploads([]uploadBucket{in})
 	got[0].Buckets[0].Keys[0].Models[0].Calls = 99
 	if in.Keys[0].Models[0].Calls != 1 {
 		t.Fatal("chunked entries share rows with the input")
@@ -279,7 +302,7 @@ func TestChunkUploadsContract(t *testing.T) {
 	buckets = append(buckets, testBucket(3, manyKeys...), testBucket(4), testBucket(5, 1), testBucket(6))
 	fallback := chunkBase.Add(10 * time.Hour)
 
-	requests := chunkUploads(buckets)
+	requests := collectUploads(buckets)
 	if len(requests) < 3 {
 		t.Fatalf("expected several requests, got %d", len(requests))
 	}

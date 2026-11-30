@@ -4,6 +4,7 @@ import { isRecord } from '@/utils/helpers';
 
 // Public settings of the usage export. The service key itself is never
 // returned: only whether one is stored and whether it can still be decrypted.
+// revision changes with every save; a save passes back the one it is based on.
 export interface UsageExportSettings {
   enabled: boolean;
   receiver_base_url: string;
@@ -11,6 +12,7 @@ export interface UsageExportSettings {
   service_key_unreadable: boolean;
   source: string;
   interval_minutes: number;
+  revision: number;
 }
 
 // The last finished run. The first_*_bucket values are UTC hour starts to
@@ -27,6 +29,10 @@ export interface UsageExportRunSummary {
   first_incomplete_bucket: string | null;
   // Set when the catch-up cap cut the range: the oldest hour that was not sent.
   first_skipped_bucket: string | null;
+  // Hours with usage that became 400 days old while the run was still reading
+  // or sending them; the receiver refuses them, so they were not sent, or not
+  // completely, and cannot be.
+  expired_hours: number;
 }
 
 export interface UsageExportStatus {
@@ -38,6 +44,12 @@ export interface UsageExportStatus {
   // The oldest hour a capped catch-up left unsent. Unlike last_run it outlives
   // later runs; a successful manual run from at or before it clears it.
   backfill_from: string | null;
+  // The first hour after that gap. Once it is 400 days old the whole gap is
+  // lost and backfill_from is no longer reported.
+  backfill_until: string | null;
+  // Hours of that gap before backfill_from are 400 days old or older; the
+  // receiver refuses them, so they can no longer be sent.
+  backfill_expired: boolean;
 }
 
 export interface UsageExportState {
@@ -46,7 +58,8 @@ export interface UsageExportState {
 }
 
 // A settings save. An empty or absent service_key keeps the stored key;
-// clear_service_key removes it.
+// clear_service_key removes it. With revision, the server refuses the save
+// (settings_changed) when the settings were saved again since that revision.
 export interface UsageExportSettingsInput {
   enabled: boolean;
   receiver_base_url: string;
@@ -54,11 +67,13 @@ export interface UsageExportSettingsInput {
   clear_service_key?: boolean;
   source: string;
   interval_minutes: number;
+  revision?: number;
 }
 
 // Error codes the server answers with; the page reacts to some of them.
 export const USAGE_EXPORT_ERROR_SERVICE_KEY_FOR_NEW_RECEIVER =
   'service_key_required_for_new_receiver';
+export const USAGE_EXPORT_ERROR_SETTINGS_CHANGED = 'settings_changed';
 
 // A rejected request with the server's own message, its HTTP status (absent
 // for a network failure) and its error code (empty when the server sent none).

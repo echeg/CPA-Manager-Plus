@@ -1,10 +1,16 @@
+import { StrictMode } from 'react';
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { USAGE_EXPORT_POLL_INTERVAL_MS, UsageExportPage } from './UsageExportPage';
+import {
+  USAGE_EXPORT_HOUR_TURN_DELAY_MS,
+  USAGE_EXPORT_POLL_INTERVAL_MS,
+  UsageExportPage,
+} from './UsageExportPage';
 import {
   UsageExportApiError,
   USAGE_EXPORT_ERROR_SERVICE_KEY_FOR_NEW_RECEIVER,
+  USAGE_EXPORT_ERROR_SETTINGS_CHANGED,
   type UsageExportState,
 } from './usageExportApi';
 
@@ -62,6 +68,7 @@ const state = (
     service_key_unreadable: false,
     source: 'cpa-main',
     interval_minutes: 10,
+    revision: 1,
     ...patch.settings,
   },
   status: {
@@ -71,6 +78,8 @@ const state = (
     last_error: '',
     last_run: null,
     backfill_from: null,
+    backfill_until: null,
+    backfill_expired: false,
     ...patch.status,
   },
 });
@@ -98,13 +107,16 @@ const button = (key: string) =>
 const inputComponent = (id: string) =>
   root().find((node) => typeof node.type === 'function' && node.props.id === id);
 
-async function renderPage() {
+// strict renders under StrictMode, as main.tsx does, so React runs every
+// state updater twice.
+async function renderPage({ strict = false } = {}) {
+  const page = (
+    <MemoryRouter initialEntries={['/system/usage-export']}>
+      <UsageExportPage />
+    </MemoryRouter>
+  );
   await act(async () => {
-    renderer = create(
-      <MemoryRouter initialEntries={['/system/usage-export']}>
-        <UsageExportPage />
-      </MemoryRouter>
-    );
+    renderer = create(strict ? <StrictMode>{page}</StrictMode> : page);
   });
 }
 async function type(id: string, value: string) {
@@ -116,6 +128,12 @@ async function submit() {
   await act(async () => {
     root().findByType('form').props.onSubmit({ preventDefault: vi.fn() });
   });
+}
+// Fake timers on a clock well inside a UTC hour, so the re-read at the turn
+// of the hour only happens when a test moves the clock there.
+function useFakeClock(now = '2026-11-30T12:10:00Z') {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(now));
 }
 async function advancePoll(ms = USAGE_EXPORT_POLL_INTERVAL_MS) {
   await act(async () => {
@@ -164,6 +182,7 @@ describe('UsageExportPage', () => {
       service_key: 'new-secret',
       source: 'cpa-main',
       interval_minutes: 15,
+      revision: 1,
     });
     expect(input('usage-export-service-key').props.value).toBe('');
     expect(input('usage-export-receiver-url').props.value).toBe('https://other.example.com');
@@ -185,6 +204,7 @@ describe('UsageExportPage', () => {
       receiver_base_url: 'https://billing.example.com',
       source: 'cpa-main',
       interval_minutes: 10,
+      revision: 1,
     });
     expect(sent).not.toHaveProperty('service_key');
     expect(sent).not.toHaveProperty('clear_service_key');
@@ -223,6 +243,7 @@ describe('UsageExportPage', () => {
             incomplete_hours: 1,
             first_incomplete_bucket: '2026-11-30T06:00:00Z',
             first_skipped_bucket: null,
+            expired_hours: 3,
           },
           backfill_from: '2026-11-15T04:00:00Z',
         },
@@ -235,6 +256,14 @@ describe('UsageExportPage', () => {
     expect(text(byTestId('usage-export-warning-skipped'))).toContain('"count":2');
     expect(text(byTestId('usage-export-warning-invalid'))).toContain('2026-11-30 05:00');
     expect(text(byTestId('usage-export-warning-incomplete'))).toContain('2026-11-30 06:00');
+    // Hours that can no longer be sent offer no start hour.
+    const expired = byTestId('usage-export-warning-expired');
+    expect(text(expired)).toContain('usage_export.warning_expired_hours:{"count":3}');
+    expect(
+      expired.findAll(
+        (node) => node.type === 'button' && text(node).includes('usage_export.use_as_start')
+      )
+    ).toHaveLength(0);
     expect(text(byTestId('usage-export-warning-capped'))).toContain('2026-11-15 04:00');
 
     const capped = byTestId('usage-export-warning-capped');
@@ -258,6 +287,672 @@ describe('UsageExportPage', () => {
     expect(text(byTestId('usage-export-key-badge'))).toBe(
       'usage_export.service_key_not_configured'
     );
+  });
+
+  it('offers the clear action for a stored key that cannot be decrypted', async () => {
+    mocks.get.mockResolvedValue(
+      state({ settings: { service_key_configured: false, service_key_unreadable: true } })
+    );
+    mocks.save.mockResolvedValue(state({ settings: { service_key_configured: false } }));
+    await renderPage();
+    await act(async () => {
+      button('usage_export.service_key_clear').props.onClick();
+    });
+    await submit();
+    expect(mocks.save.mock.calls[0][2]).toMatchObject({ clear_service_key: true });
+  });
+
+  it('adds the expired note to the capped catch-up warning', async () => {
+    mocks.get.mockResolvedValue(
+      state({ status: { backfill_from: '2025-11-01T01:00:00Z', backfill_expired: true } })
+    );
+    await renderPage();
+    const capped = text(byTestId('usage-export-warning-capped'));
+    expect(capped).toContain('usage_export.warning_capped_expired');
+    expect(capped).toContain('2025-11-01 01:00');
+  });
+
+  it('refreshes an unedited form with settings changed elsewhere', async () => {
+    await renderPage();
+    mocks.get.mockResolvedValueOnce(state({ settings: { enabled: false, interval_minutes: 30 } }));
+    const refresh = mocks.headerRefresh.mock.lastCall?.[0] as () => Promise<void>;
+    await act(async () => {
+      await refresh();
+    });
+    const toggle = root().find((node) => node.type === 'input' && node.props.type === 'checkbox');
+    expect(toggle.props.checked).toBe(false);
+    expect(input('usage-export-interval').props.value).toBe('30');
+
+    // An edited field stops following the server until a save; the others
+    // still follow it.
+    await type('usage-export-interval', '45');
+    mocks.get.mockResolvedValueOnce(state({ settings: { enabled: true, interval_minutes: 5 } }));
+    await act(async () => {
+      await refresh();
+    });
+    expect(input('usage-export-interval').props.value).toBe('45');
+    expect(
+      root().find((node) => node.type === 'input' && node.props.type === 'checkbox').props.checked
+    ).toBe(true);
+
+    mocks.save.mockResolvedValue(state({ settings: { enabled: false, interval_minutes: 45 } }));
+    await submit();
+    mocks.get.mockResolvedValueOnce(state({ settings: { enabled: false, interval_minutes: 20 } }));
+    await act(async () => {
+      await refresh();
+    });
+    expect(input('usage-export-interval').props.value).toBe('20');
+  });
+
+  it('follows the server again once an edit is undone', async () => {
+    await renderPage();
+    const refresh = mocks.headerRefresh.mock.lastCall?.[0] as () => Promise<void>;
+    const toggle = () =>
+      root().find((node) => node.type === 'input' && node.props.type === 'checkbox');
+
+    await type('usage-export-interval', '45');
+    await type('usage-export-interval', '10');
+    await type('usage-export-service-key', 'sk-typed');
+    await type('usage-export-service-key', '');
+    mocks.get.mockResolvedValueOnce(state({ settings: { enabled: false, interval_minutes: 10 } }));
+    await act(async () => {
+      await refresh();
+    });
+    expect(toggle().props.checked).toBe(false);
+
+    // A save now writes the server's values, not the stale enabled flag.
+    mocks.save.mockResolvedValue(state({ settings: { enabled: false } }));
+    await submit();
+    expect(mocks.save.mock.calls[0][2]).toMatchObject({ enabled: false, interval_minutes: 10 });
+  });
+
+  it('refills an undone edit with settings a refresh brought in during the edit', async () => {
+    await renderPage();
+    const refresh = mocks.headerRefresh.mock.lastCall?.[0] as () => Promise<void>;
+    const toggle = () =>
+      root().find((node) => node.type === 'input' && node.props.type === 'checkbox');
+
+    await type('usage-export-interval', '45');
+    mocks.get.mockResolvedValueOnce(state({ settings: { enabled: false, interval_minutes: 10 } }));
+    await act(async () => {
+      await refresh();
+    });
+    // The edit is kept while it lasts; the untouched toggle follows the
+    // server.
+    expect(input('usage-export-interval').props.value).toBe('45');
+    expect(toggle().props.checked).toBe(false);
+
+    await type('usage-export-interval', '10');
+    expect(input('usage-export-interval').props.value).toBe('10');
+    expect(toggle().props.checked).toBe(false);
+
+    // A save right after the undo writes the server's values, not the stale
+    // enabled flag.
+    mocks.save.mockResolvedValue(state({ settings: { enabled: false } }));
+    await submit();
+    expect(mocks.save.mock.calls[0][2]).toMatchObject({ enabled: false, interval_minutes: 10 });
+  });
+
+  it('saves an edit with the fields another operator changed meanwhile', async () => {
+    await renderPage();
+    const refresh = mocks.headerRefresh.mock.lastCall?.[0] as () => Promise<void>;
+
+    await type('usage-export-interval', '45');
+    mocks.get.mockResolvedValueOnce(
+      state({ settings: { enabled: false, source: 'cpa-other', interval_minutes: 10 } })
+    );
+    await act(async () => {
+      await refresh();
+    });
+
+    mocks.save.mockResolvedValue(state({ settings: { enabled: false, interval_minutes: 45 } }));
+    await submit();
+    expect(mocks.save.mock.calls[0][2]).toMatchObject({
+      enabled: false,
+      source: 'cpa-other',
+      interval_minutes: 45,
+    });
+  });
+
+  it('keeps an undone edit unedited under StrictMode', async () => {
+    await renderPage({ strict: true });
+    const refresh = mocks.headerRefresh.mock.lastCall?.[0] as () => Promise<void>;
+
+    await type('usage-export-interval', '45');
+    mocks.get.mockResolvedValueOnce(state({ settings: { enabled: false, interval_minutes: 10 } }));
+    await act(async () => {
+      await refresh();
+    });
+    await type('usage-export-interval', '10');
+
+    mocks.save.mockResolvedValue(state({ settings: { enabled: false } }));
+    await submit();
+    expect(mocks.save.mock.calls[0][2]).toMatchObject({ enabled: false, interval_minutes: 10 });
+  });
+
+  it('counts an edit that matches the latest settings as unedited', async () => {
+    await renderPage();
+    const refresh = mocks.headerRefresh.mock.lastCall?.[0] as () => Promise<void>;
+
+    await type('usage-export-interval', '4');
+    mocks.get.mockResolvedValueOnce(state({ settings: { interval_minutes: 45 } }));
+    await act(async () => {
+      await refresh();
+    });
+    expect(input('usage-export-interval').props.value).toBe('4');
+
+    await type('usage-export-interval', '45');
+    mocks.get.mockResolvedValueOnce(state({ settings: { interval_minutes: 20 } }));
+    await act(async () => {
+      await refresh();
+    });
+    expect(input('usage-export-interval').props.value).toBe('20');
+  });
+
+  it('follows a refreshed field that an edit had matched', async () => {
+    mocks.get.mockResolvedValueOnce(state({ settings: { enabled: false } }));
+    await renderPage();
+    const refresh = mocks.headerRefresh.mock.lastCall?.[0] as () => Promise<void>;
+    const toggle = () =>
+      root().find((node) => node.type === 'input' && node.props.type === 'checkbox');
+
+    await act(async () => {
+      toggle().props.onChange({ target: { checked: true } });
+    });
+    expect(toggle().props.checked).toBe(true);
+    // Someone else enables the export too: the edit is no edit any more.
+    mocks.get.mockResolvedValueOnce(state({ settings: { enabled: true } }));
+    await act(async () => {
+      await refresh();
+    });
+    // So their later disable reaches the form.
+    mocks.get.mockResolvedValueOnce(state({ settings: { enabled: false } }));
+    await act(async () => {
+      await refresh();
+    });
+    expect(toggle().props.checked).toBe(false);
+  });
+
+  it('discards a typed key when a refresh moves the receiver to another origin', async () => {
+    await renderPage();
+    const refresh = mocks.headerRefresh.mock.lastCall?.[0] as () => Promise<void>;
+
+    await type('usage-export-service-key', 'sk-for-billing');
+    // A path change on the same origin keeps the key.
+    mocks.get.mockResolvedValueOnce(
+      state({ settings: { receiver_base_url: 'https://billing.example.com/v2', revision: 2 } })
+    );
+    await act(async () => {
+      await refresh();
+    });
+    expect(input('usage-export-service-key').props.value).toBe('sk-for-billing');
+
+    // Another origin does not: saving would send the key to it.
+    mocks.get.mockResolvedValueOnce(
+      state({ settings: { receiver_base_url: 'https://other.example.com', revision: 3 } })
+    );
+    await act(async () => {
+      await refresh();
+    });
+    expect(input('usage-export-service-key').props.value).toBe('');
+    expect(inputComponent('usage-export-service-key').props.error).toBe(
+      'usage_export.service_key_receiver_changed'
+    );
+
+    mocks.save.mockResolvedValue(
+      state({ settings: { receiver_base_url: 'https://other.example.com' } })
+    );
+    await submit();
+    expect(mocks.save.mock.calls[0][2]).toMatchObject({
+      receiver_base_url: 'https://other.example.com',
+      revision: 3,
+    });
+    expect(mocks.save.mock.calls[0][2]).not.toHaveProperty('service_key');
+    expect(inputComponent('usage-export-service-key').props.error).toBeUndefined();
+  });
+
+  it('keeps a typed key for a receiver address the operator entered', async () => {
+    await renderPage();
+    const refresh = mocks.headerRefresh.mock.lastCall?.[0] as () => Promise<void>;
+
+    await type('usage-export-receiver-url', 'https://mine.example.com');
+    await type('usage-export-service-key', 'sk-for-mine');
+    mocks.get.mockResolvedValueOnce(
+      state({ settings: { receiver_base_url: 'https://other.example.com', revision: 2 } })
+    );
+    await act(async () => {
+      await refresh();
+    });
+    expect(input('usage-export-receiver-url').props.value).toBe('https://mine.example.com');
+    expect(input('usage-export-service-key').props.value).toBe('sk-for-mine');
+    expect(inputComponent('usage-export-service-key').props.error).toBeUndefined();
+  });
+
+  it('discards a typed key when undoing an address edit shows another receiver', async () => {
+    await renderPage();
+    const refresh = mocks.headerRefresh.mock.lastCall?.[0] as () => Promise<void>;
+
+    await type('usage-export-receiver-url', 'https://billing.example.com/v2');
+    await type('usage-export-service-key', 'sk-for-billing');
+    mocks.get.mockResolvedValueOnce(
+      state({ settings: { receiver_base_url: 'https://other.example.com', revision: 2 } })
+    );
+    await act(async () => {
+      await refresh();
+    });
+    // The edit still shows the operator's receiver, so the key stays.
+    expect(input('usage-export-service-key').props.value).toBe('sk-for-billing');
+
+    // Undoing it shows the other receiver: the key was not meant for it.
+    await type('usage-export-receiver-url', 'https://billing.example.com');
+    expect(input('usage-export-receiver-url').props.value).toBe('https://other.example.com');
+    expect(input('usage-export-service-key').props.value).toBe('');
+    expect(inputComponent('usage-export-service-key').props.error).toBe(
+      'usage_export.service_key_receiver_changed'
+    );
+
+    mocks.save.mockResolvedValue(
+      state({ settings: { receiver_base_url: 'https://other.example.com', revision: 3 } })
+    );
+    await submit();
+    expect(mocks.save.mock.calls[0][2]).toMatchObject({
+      receiver_base_url: 'https://other.example.com',
+      revision: 2,
+    });
+    expect(mocks.save.mock.calls[0][2]).not.toHaveProperty('service_key');
+  });
+
+  it('ends a pending key removal once a refresh reports no stored key', async () => {
+    await renderPage();
+    const refresh = mocks.headerRefresh.mock.lastCall?.[0] as () => Promise<void>;
+    const undoButtons = () =>
+      root().findAll(
+        (node) =>
+          node.type === 'button' && text(node).includes('usage_export.service_key_clear_undo')
+      );
+
+    await act(async () => {
+      button('usage_export.service_key_clear').props.onClick();
+    });
+    expect(input('usage-export-service-key').props.disabled).toBe(true);
+
+    // Another operator removed the key: the removal is done.
+    mocks.get.mockResolvedValueOnce(
+      state({ settings: { service_key_configured: false, revision: 2 } })
+    );
+    await act(async () => {
+      await refresh();
+    });
+    expect(input('usage-export-service-key').props.disabled).toBe(false);
+
+    // A key saved later is not removed by an unrelated save.
+    mocks.get.mockResolvedValueOnce(state({ settings: { revision: 3 } }));
+    await act(async () => {
+      await refresh();
+    });
+    expect(undoButtons()).toHaveLength(0);
+    await type('usage-export-interval', '45');
+    mocks.save.mockResolvedValue(state({ settings: { interval_minutes: 45, revision: 4 } }));
+    await submit();
+    expect(mocks.save.mock.calls[0][2]).toMatchObject({ interval_minutes: 45, revision: 3 });
+    expect(mocks.save.mock.calls[0][2]).not.toHaveProperty('clear_service_key');
+  });
+
+  it('counts a source edit that matches the latest settings once trimmed as unedited', async () => {
+    await renderPage();
+    const refresh = mocks.headerRefresh.mock.lastCall?.[0] as () => Promise<void>;
+
+    await type('usage-export-source', 'cpa-east ');
+    mocks.get.mockResolvedValueOnce(state({ settings: { source: 'cpa-east', revision: 2 } }));
+    await act(async () => {
+      await refresh();
+    });
+    mocks.get.mockResolvedValueOnce(state({ settings: { source: 'cpa-west', revision: 3 } }));
+    await act(async () => {
+      await refresh();
+    });
+    expect(input('usage-export-source').props.value).toBe('cpa-west');
+
+    await type('usage-export-interval', '45');
+    mocks.save.mockResolvedValue(state({ settings: { source: 'cpa-west', interval_minutes: 45 } }));
+    await submit();
+    expect(mocks.save.mock.calls[0][2]).toMatchObject({
+      source: 'cpa-west',
+      interval_minutes: 45,
+      revision: 3,
+    });
+  });
+
+  // U+0085 is white space to the server (Go's strings.TrimSpace) but not to
+  // String.prototype.trim, so an edit that only adds one saves the same
+  // settings.
+  it('follows a refreshed address once it changes when the edit only added white space the server trims', async () => {
+    mocks.get.mockResolvedValue(
+      state({ settings: { receiver_base_url: 'https://billing.example.com/v1' } })
+    );
+    await renderPage();
+    const refresh = mocks.headerRefresh.mock.lastCall?.[0] as () => Promise<void>;
+
+    await type('usage-export-receiver-url', 'https://billing.example.com/v1\u0085');
+    mocks.get.mockResolvedValueOnce(
+      state({ settings: { receiver_base_url: 'https://billing.example.com/v2', revision: 2 } })
+    );
+    await act(async () => {
+      await refresh();
+    });
+    expect(input('usage-export-receiver-url').props.value).toBe('https://billing.example.com/v2');
+
+    await type('usage-export-interval', '45');
+    mocks.save.mockResolvedValue(state({ settings: { revision: 3 } }));
+    await submit();
+    expect(mocks.save.mock.calls[0][2]).toMatchObject({
+      receiver_base_url: 'https://billing.example.com/v2',
+      interval_minutes: 45,
+      revision: 2,
+    });
+  });
+
+  it('counts a source edit that only adds white space the server trims as unedited', async () => {
+    await renderPage();
+    const refresh = mocks.headerRefresh.mock.lastCall?.[0] as () => Promise<void>;
+
+    await type('usage-export-source', 'cpa-main\u0085');
+    mocks.get.mockResolvedValueOnce(state({ settings: { source: 'cpa-west', revision: 2 } }));
+    await act(async () => {
+      await refresh();
+    });
+    expect(input('usage-export-source').props.value).toBe('cpa-west');
+  });
+
+  it('saves the fields without the white space either the browser or the server trims', async () => {
+    await renderPage();
+
+    await type('usage-export-receiver-url', '﻿https://billing.example.com/v3\u0085 ');
+    await type('usage-export-source', '\u0085cpa-east ');
+    await type('usage-export-service-key', '\u0085');
+    mocks.save.mockResolvedValue(state());
+    await submit();
+    const saved = mocks.save.mock.calls[0][2];
+    expect(saved).toMatchObject({
+      receiver_base_url: 'https://billing.example.com/v3',
+      source: 'cpa-east',
+    });
+    expect(saved).not.toHaveProperty('service_key');
+  });
+
+  it('follows a refreshed address that an edit only rewrote once it changes', async () => {
+    await renderPage();
+    const refresh = mocks.headerRefresh.mock.lastCall?.[0] as () => Promise<void>;
+
+    // A refresh while the operator types keeps the text as typed.
+    await type('usage-export-receiver-url', 'https://billing.example.com/');
+    await act(async () => {
+      await refresh();
+    });
+    expect(input('usage-export-receiver-url').props.value).toBe('https://billing.example.com/');
+
+    await type('usage-export-receiver-url', 'https://billing.example.com/v1/');
+    // Another operator saves the same receiver, which the server stores
+    // without the trailing slash.
+    mocks.get.mockResolvedValueOnce(
+      state({ settings: { receiver_base_url: 'https://billing.example.com/v1', revision: 2 } })
+    );
+    await act(async () => {
+      await refresh();
+    });
+    expect(input('usage-export-receiver-url').props.value).toBe('https://billing.example.com/v1/');
+
+    // Then moves it: saving the old address would move it back.
+    mocks.get.mockResolvedValueOnce(
+      state({ settings: { receiver_base_url: 'https://billing.example.com/v2', revision: 3 } })
+    );
+    await act(async () => {
+      await refresh();
+    });
+    expect(input('usage-export-receiver-url').props.value).toBe('https://billing.example.com/v2');
+
+    await type('usage-export-interval', '45');
+    mocks.save.mockResolvedValue(
+      state({ settings: { receiver_base_url: 'https://billing.example.com/v2', revision: 4 } })
+    );
+    await submit();
+    expect(mocks.save.mock.calls[0][2]).toMatchObject({
+      receiver_base_url: 'https://billing.example.com/v2',
+      interval_minutes: 45,
+      revision: 3,
+    });
+  });
+
+  it('follows a refreshed address once it changes when the edit only spelled its path unescaped', async () => {
+    mocks.get.mockResolvedValue(
+      state({ settings: { receiver_base_url: 'https://billing.example.com/caf%C3%A9' } })
+    );
+    await renderPage();
+    const refresh = mocks.headerRefresh.mock.lastCall?.[0] as () => Promise<void>;
+
+    // The server stores /café as /caf%C3%A9, so the edit saves the same
+    // address and is kept as typed while it stays.
+    await type('usage-export-receiver-url', 'https://billing.example.com/café');
+    await act(async () => {
+      await refresh();
+    });
+    expect(input('usage-export-receiver-url').props.value).toBe('https://billing.example.com/café');
+
+    mocks.get.mockResolvedValueOnce(
+      state({ settings: { receiver_base_url: 'https://billing.example.com/v2', revision: 2 } })
+    );
+    await act(async () => {
+      await refresh();
+    });
+    expect(input('usage-export-receiver-url').props.value).toBe('https://billing.example.com/v2');
+
+    await type('usage-export-interval', '45');
+    mocks.save.mockResolvedValue(state({ settings: { revision: 3 } }));
+    await submit();
+    expect(mocks.save.mock.calls[0][2]).toMatchObject({
+      receiver_base_url: 'https://billing.example.com/v2',
+      interval_minutes: 45,
+      revision: 2,
+    });
+  });
+
+  it('follows a refreshed address once it changes when the edit only added a slash to an IPv6 receiver the browser would shorten', async () => {
+    // The server keeps an IPv6 literal as typed, in lower case; the browser
+    // would write this one as [2001:db8::1].
+    mocks.get.mockResolvedValue(
+      state({ settings: { receiver_base_url: 'https://[2001:db8:0:0::1]/v1' } })
+    );
+    await renderPage();
+    const refresh = mocks.headerRefresh.mock.lastCall?.[0] as () => Promise<void>;
+
+    await type('usage-export-receiver-url', 'https://[2001:DB8:0:0::1]:0443/v1/');
+    mocks.get.mockResolvedValueOnce(
+      state({ settings: { receiver_base_url: 'https://[2001:db8:0:0::1]/v2', revision: 2 } })
+    );
+    await act(async () => {
+      await refresh();
+    });
+    expect(input('usage-export-receiver-url').props.value).toBe('https://[2001:db8:0:0::1]/v2');
+
+    await type('usage-export-interval', '45');
+    mocks.save.mockResolvedValue(state({ settings: { revision: 3 } }));
+    await submit();
+    expect(mocks.save.mock.calls[0][2]).toMatchObject({
+      receiver_base_url: 'https://[2001:db8:0:0::1]/v2',
+      interval_minutes: 45,
+      revision: 2,
+    });
+  });
+
+  it('keeps a typed key with an internationalized address the browser would map to the stored host', async () => {
+    // The browser writes İ.example as xn--i-9bb.example, but the server
+    // refuses it, so the edit is not the stored address and the key stays
+    // with it instead of moving to the refreshed one.
+    mocks.get.mockResolvedValue(
+      state({ settings: { receiver_base_url: 'https://xn--i-9bb.example/v1' } })
+    );
+    await renderPage();
+    const refresh = mocks.headerRefresh.mock.lastCall?.[0] as () => Promise<void>;
+
+    await type('usage-export-receiver-url', 'https://İ.example/v1');
+    await type('usage-export-service-key', 'sk-typed');
+    mocks.get.mockResolvedValueOnce(
+      state({ settings: { receiver_base_url: 'https://xn--i-9bb.example/v2', revision: 2 } })
+    );
+    await act(async () => {
+      await refresh();
+    });
+    expect(input('usage-export-receiver-url').props.value).toBe('https://İ.example/v1');
+    expect(input('usage-export-service-key').props.value).toBe('sk-typed');
+
+    mocks.save.mockResolvedValue(state({ settings: { revision: 3 } }));
+    await submit();
+    expect(mocks.save.mock.calls[0][2]).toMatchObject({
+      receiver_base_url: 'https://İ.example/v1',
+      service_key: 'sk-typed',
+      revision: 2,
+    });
+  });
+
+  it('counts an interval edit undone to its old value as unedited once a refresh moved it', async () => {
+    mocks.get.mockResolvedValue(state({ settings: { interval_minutes: 5 } }));
+    await renderPage();
+    const refresh = mocks.headerRefresh.mock.lastCall?.[0] as () => Promise<void>;
+
+    await type('usage-export-interval', '05');
+    await type('usage-export-interval', '45');
+    mocks.get.mockResolvedValueOnce(state({ settings: { interval_minutes: 20, revision: 2 } }));
+    await act(async () => {
+      await refresh();
+    });
+    expect(input('usage-export-interval').props.value).toBe('45');
+
+    // A cleared field is still being typed.
+    await type('usage-export-interval', '');
+    expect(input('usage-export-interval').props.value).toBe('');
+
+    // 05 saves as the 5 the field showed before the edit; saving it would
+    // put the old schedule back over the refreshed one.
+    await type('usage-export-interval', '05');
+    expect(input('usage-export-interval').props.value).toBe('20');
+
+    await type('usage-export-source', 'cpa-west');
+    mocks.save.mockResolvedValue(state({ settings: { source: 'cpa-west', revision: 3 } }));
+    await submit();
+    expect(mocks.save.mock.calls[0][2]).toMatchObject({
+      source: 'cpa-west',
+      interval_minutes: 20,
+      revision: 2,
+    });
+  });
+
+  it('follows a refreshed interval that an edit only rewrote once it changes', async () => {
+    await renderPage();
+    const refresh = mocks.headerRefresh.mock.lastCall?.[0] as () => Promise<void>;
+
+    await type('usage-export-interval', '05');
+    mocks.get.mockResolvedValueOnce(state({ settings: { interval_minutes: 5, revision: 2 } }));
+    await act(async () => {
+      await refresh();
+    });
+    expect(input('usage-export-interval').props.value).toBe('05');
+
+    mocks.get.mockResolvedValueOnce(state({ settings: { interval_minutes: 20, revision: 3 } }));
+    await act(async () => {
+      await refresh();
+    });
+    expect(input('usage-export-interval').props.value).toBe('20');
+  });
+
+  it('refreshes the form when the settings were saved elsewhere since it loaded', async () => {
+    await renderPage();
+    expect(mocks.get).toHaveBeenCalledTimes(1);
+
+    await type('usage-export-interval', '45');
+    mocks.save.mockRejectedValueOnce(
+      new UsageExportApiError(
+        'the settings were changed since they were loaded',
+        409,
+        USAGE_EXPORT_ERROR_SETTINGS_CHANGED
+      )
+    );
+    mocks.get.mockResolvedValueOnce(state({ settings: { enabled: false, revision: 2 } }));
+    await submit();
+    expect(mocks.save.mock.calls[0][2]).toMatchObject({
+      enabled: true,
+      interval_minutes: 45,
+      revision: 1,
+    });
+    expect(mocks.get).toHaveBeenCalledTimes(2);
+    expect(text(byTestId('usage-export-save-error'))).toContain('usage_export.settings_changed');
+    // The other save shows; the unsaved edit stays.
+    expect(
+      root().find((node) => node.type === 'input' && node.props.type === 'checkbox').props.checked
+    ).toBe(false);
+    expect(input('usage-export-interval').props.value).toBe('45');
+
+    mocks.save.mockResolvedValueOnce(state({ settings: { enabled: false, interval_minutes: 45 } }));
+    await submit();
+    expect(mocks.save.mock.calls[1][2]).toMatchObject({
+      enabled: false,
+      interval_minutes: 45,
+      revision: 2,
+    });
+  });
+
+  it('re-reads the status after the turn of the UTC hour', async () => {
+    useFakeClock('2026-11-30T12:59:50Z');
+    mocks.get.mockResolvedValueOnce(
+      state({
+        status: {
+          last_run: {
+            trigger: 'schedule',
+            hours: 7,
+            rows_sent: 1,
+            rows_changed: 1,
+            skipped_keys: 0,
+            invalid_rows: 1,
+            first_invalid_bucket: '2025-10-27T13:00:00Z',
+            incomplete_hours: 0,
+            first_incomplete_bucket: null,
+            first_skipped_bucket: null,
+            expired_hours: 0,
+          },
+        },
+      })
+    );
+    await renderPage();
+    expect(queryTestId('usage-export-warning-invalid')).toHaveLength(1);
+    expect(button('usage_export.use_as_start')).toBeTruthy();
+
+    // The hour turned: the server no longer names the aged hour.
+    await advancePoll(10_000);
+    expect(mocks.get).toHaveBeenCalledTimes(1);
+    await advancePoll(USAGE_EXPORT_HOUR_TURN_DELAY_MS);
+    expect(mocks.get).toHaveBeenCalledTimes(2);
+    expect(queryTestId('usage-export-warning-invalid')).toHaveLength(0);
+
+    // And again after the next turn.
+    await advancePoll(60 * 60 * 1000);
+    expect(mocks.get).toHaveBeenCalledTimes(3);
+  });
+
+  it('keeps the re-read after the hour turn when another read lands just after it', async () => {
+    useFakeClock('2026-11-30T12:59:50Z');
+    await renderPage();
+    const refresh = mocks.headerRefresh.mock.lastCall?.[0] as () => Promise<void>;
+    expect(mocks.get).toHaveBeenCalledTimes(1);
+
+    // A read answered at 13:00:01 may have been read before the turn.
+    await advancePoll(11_000);
+    mocks.get.mockResolvedValueOnce(state());
+    await act(async () => {
+      await refresh();
+    });
+    expect(mocks.get).toHaveBeenCalledTimes(2);
+
+    await advancePoll(USAGE_EXPORT_HOUR_TURN_DELAY_MS);
+    expect(mocks.get).toHaveBeenCalledTimes(3);
   });
 
   it('shows the server error when a changed receiver address needs the key again', async () => {
@@ -326,7 +1021,7 @@ describe('UsageExportPage', () => {
   });
 
   it('polls the status while a run is in progress and stops when it finishes', async () => {
-    vi.useFakeTimers();
+    useFakeClock();
     mocks.run.mockResolvedValue(state({ status: { running: true } }));
     await renderPage();
     expect(mocks.get).toHaveBeenCalledTimes(1);
@@ -362,7 +1057,7 @@ describe('UsageExportPage', () => {
   });
 
   it('keeps polling after a failed poll until the run finishes', async () => {
-    vi.useFakeTimers();
+    useFakeClock();
     mocks.get
       .mockResolvedValueOnce(running())
       .mockRejectedValueOnce(new UsageExportApiError('Network Error'))
@@ -392,7 +1087,7 @@ describe('UsageExportPage', () => {
   });
 
   it('applies a save answered after a poll and drops a read older than the save', async () => {
-    vi.useFakeTimers();
+    useFakeClock();
     mocks.get.mockResolvedValueOnce(running());
     await renderPage();
 
@@ -448,7 +1143,7 @@ describe('UsageExportPage', () => {
   });
 
   it('applies a run start answered after a refresh and keeps unsaved edits while polling', async () => {
-    vi.useFakeTimers();
+    useFakeClock();
     await renderPage();
     await type('usage-export-receiver-url', 'https://draft.example.com');
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"log"
 	"path/filepath"
 	"strings"
@@ -185,6 +186,52 @@ func TestUsageExportSettingsUnreadableKey(t *testing.T) {
 	if err != nil || got.ServiceKey != "lmx_svc_new_key" || got.ServiceKeyUnreadable {
 		t.Fatalf("after saving a new key: %+v err=%v", got, err)
 	}
+}
+
+// TestUsageExportSettingsSaveKeepsAnUnreadableKey covers saving other
+// settings while the stored key cannot be decrypted: the ciphertext is
+// written back unchanged, so restoring the original data key recovers it.
+func TestUsageExportSettingsSaveKeepsAnUnreadableKey(t *testing.T) {
+	ctx := context.Background()
+	db := openSettingsDB(t)
+	original := New(db, newTestProtector(t, 1))
+	if err := original.SaveUsageExportSettings(ctx, sampleUsageExportSettings()); err != nil {
+		t.Fatal(err)
+	}
+	ciphertext := storedUsageExportKey(t, db)
+
+	_ = captureLog(t)
+	other := New(db, newTestProtector(t, 2))
+	loaded, _, err := other.LoadUsageExportSettings(ctx)
+	if err != nil || !loaded.ServiceKeyUnreadable || loaded.UnreadableServiceKey != ciphertext {
+		t.Fatalf("load with another protector: %+v err=%v", loaded, err)
+	}
+	loaded.IntervalMinutes = 15
+	if err := other.SaveUsageExportSettings(ctx, loaded); err != nil {
+		t.Fatal(err)
+	}
+	if got := storedUsageExportKey(t, db); got != ciphertext {
+		t.Fatalf("the stored key changed from %q to %q", ciphertext, got)
+	}
+
+	got, _, err := original.LoadUsageExportSettings(ctx)
+	if err != nil || got.ServiceKey != usageExportTestKey || got.ServiceKeyUnreadable || got.IntervalMinutes != 15 {
+		t.Fatalf("after restoring the data key: %+v err=%v", got, err)
+	}
+}
+
+func storedUsageExportKey(t *testing.T, db *sql.DB) string {
+	t.Helper()
+	var stored struct {
+		ServiceKey string `json:"service_key"`
+	}
+	if err := json.Unmarshal([]byte(storedValue(t, db, usageExportSettingsKey)), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(stored.ServiceKey, "enc:v1:") {
+		t.Fatalf("the stored key is not protected: %q", stored.ServiceKey)
+	}
+	return stored.ServiceKey
 }
 
 func TestUsageExportStateRoundTrip(t *testing.T) {

@@ -167,8 +167,9 @@ func (s *Service) Settings(ctx context.Context) (SettingsView, error) {
 }
 
 // SaveSettings merges a settings change into the stored settings, validates
-// and saves the result. A rejected change is a *SettingsError. The scheduler
-// picks the change up at its next tick.
+// and saves the result. A rejected change is a *SettingsError; a change based
+// on an older revision than the stored one is ErrSettingsChanged. The
+// scheduler picks the change up at its next tick.
 func (s *Service) SaveSettings(ctx context.Context, in SettingsInput) error {
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
@@ -177,10 +178,16 @@ func (s *Service) SaveSettings(ctx context.Context, in SettingsInput) error {
 	if err != nil {
 		return fmt.Errorf("loading the usage export settings: %w", err)
 	}
+	// The change carries every field, so one made over settings that were
+	// changed meanwhile would silently write the old values back.
+	if in.Revision != nil && *in.Revision != stored.Revision {
+		return ErrSettingsChanged
+	}
 	merged, err := mergeSettings(stored, in)
 	if err != nil {
 		return err
 	}
+	merged.Revision = stored.Revision + 1
 	if err := s.store.SaveUsageExportSettings(ctx, merged); err != nil {
 		return fmt.Errorf("saving the usage export settings: %w", err)
 	}
@@ -197,6 +204,14 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 	if err != nil {
 		return Status{}, fmt.Errorf("loading the usage export status: %w", err)
 	}
+	// The pending backfill as of now, so the page never offers a start hour
+	// the receiver has meanwhile aged out.
+	// A gap that is lost entirely is not offered at all.
+	now := s.now()
+	gap, _ := pendingBackfill(state, now)
+	state.setBackfill(gap)
+	// Nor a warning's hour that aged out since the run.
+	state.LastRun.dropAgedStarts(now)
 	return Status{Running: running, storedState: state}, nil
 }
 

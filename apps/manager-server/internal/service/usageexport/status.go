@@ -14,7 +14,8 @@ const (
 )
 
 // RunSummary describes the last finished run. The first_*_bucket values name
-// the hour to pass as `from` in a manual run.
+// the hour to pass as `from` in a manual run; first_skipped_bucket is the
+// oldest hour a capped catch-up left unsent that the receiver still accepted.
 type RunSummary struct {
 	Trigger               string  `json:"trigger"`
 	Hours                 int     `json:"hours"`
@@ -26,6 +27,29 @@ type RunSummary struct {
 	IncompleteHours       int     `json:"incomplete_hours"`
 	FirstIncompleteBucket *string `json:"first_incomplete_bucket"`
 	FirstSkippedBucket    *string `json:"first_skipped_bucket"`
+	// ExpiredHours counts hours with usage of a client key that became older
+	// than the receiver accepts (400 days) while the run was still reading or
+	// sending them, and were therefore not sent, or not completely. They can
+	// no longer be sent.
+	ExpiredHours int `json:"expired_hours"`
+}
+
+// dropAgedStarts removes the warning hours the receiver no longer accepts at
+// now: offered as a manual start, they would be refused. The counts stay, and
+// backfill_from keeps naming the oldest skipped hour that can still be sent.
+func (r *RunSummary) dropAgedStarts(now time.Time) {
+	if r == nil {
+		return
+	}
+	earliest := earliestAcceptedHour(now)
+	for _, start := range []**string{&r.FirstInvalidBucket, &r.FirstIncompleteBucket, &r.FirstSkippedBucket} {
+		if *start == nil {
+			continue
+		}
+		if hour, ok := parseHourBucket(**start); ok && hour.Before(earliest) {
+			*start = nil
+		}
+	}
 }
 
 // storedState is the persisted part of the status, written once per run.
@@ -38,32 +62,137 @@ type storedState struct {
 	// run moves the receiver's cursor past the gap, so the next run's
 	// last_run no longer names it; this value outlives later runs and is
 	// cleared only by a successful manual run that starts at or before it.
+	// It is never older than the receiver accepts: see BackfillExpired.
 	BackfillFrom *string `json:"backfill_from"`
+	// BackfillUntil is the first hour after the gap, the first hour the
+	// capped run that left it did send; with several gaps, the end of the
+	// newest. A successful manual run that starts inside the gap sent its
+	// tail and moves it back to its start hour. Once it is older than the
+	// receiver accepts, the whole gap is lost and the backfill is dropped.
+	// Nil when unknown.
+	BackfillUntil *string `json:"backfill_until"`
+	// BackfillExpired reports that the gap began before BackfillFrom, at
+	// hours the receiver now refuses as 400 days old or older. Those hours
+	// can no longer be sent; BackfillFrom names the oldest one that still
+	// can. Cleared together with BackfillFrom.
+	BackfillExpired bool `json:"backfill_expired"`
 }
 
-// nextBackfillFrom returns the pending backfill hour after a run: a successful
-// run from at or before the pending hour sent it, and a capped run adds its
-// first skipped hour, keeping the oldest of the two. A stored value that is
-// not an hour is dropped.
-func nextBackfillFrom(pending *string, summary RunSummary, failed bool, from *time.Time) *string {
-	var oldest *time.Time
-	if pending != nil {
-		if hour, ok := parseHourBucket(*pending); ok {
-			oldest = &hour
+// backfillGap is a range of hours a capped catch-up left unsent.
+type backfillGap struct {
+	// from is the oldest hour still to send.
+	from time.Time
+	// until is the first hour after the gap; nil when unknown.
+	until *time.Time
+	// expired reports that hours before from were lost to the receiver's
+	// 400-day limit.
+	expired bool
+}
+
+// pendingBackfill reads the stored gap as of now: hours the receiver no longer
+// accepts are cut off its front and reported as expired. It returns nil when
+// nothing is left to send: no gap, a stored value that is not an hour, or a
+// gap whose every hour is now older than the receiver accepts, which lost
+// reports.
+func pendingBackfill(state storedState, now time.Time) (gap *backfillGap, lost bool) {
+	if state.BackfillFrom == nil {
+		return nil, false
+	}
+	from, ok := parseHourBucket(*state.BackfillFrom)
+	if !ok {
+		return nil, false
+	}
+	stored := backfillGap{from: from, expired: state.BackfillExpired}
+	if state.BackfillUntil != nil {
+		if until, ok := parseHourBucket(*state.BackfillUntil); ok {
+			stored.until = &until
 		}
 	}
-	if oldest != nil && !failed && from != nil && !from.After(*oldest) {
-		oldest = nil
+	return clampGap(stored, now)
+}
+
+// clampGap cuts the hours the receiver no longer accepts at now off the front
+// of gap. It returns nil, true when that leaves no hour of the gap.
+func clampGap(gap backfillGap, now time.Time) (*backfillGap, bool) {
+	earliest := earliestAcceptedHour(now)
+	if !gap.from.Before(earliest) {
+		return &gap, false
 	}
-	if summary.FirstSkippedBucket != nil {
-		if hour, ok := parseHourBucket(*summary.FirstSkippedBucket); ok && (oldest == nil || hour.Before(*oldest)) {
-			oldest = &hour
+	if gap.until != nil && !gap.until.After(earliest) {
+		return nil, true
+	}
+	gap.from, gap.expired = earliest, true
+	return &gap, false
+}
+
+// nextBackfill returns the pending gap after a run. sentFrom is the start hour
+// of a successful manual run to the receiver still configured; one at or
+// before the pending gap sent it, and one inside it sent its tail, so the gap
+// then ends at sentFrom. A capped run's newGap is merged in, keeping the
+// oldest start and the newest end, so one manual run from the start sends
+// every gap. lost reports a pending gap that was dropped because every hour of
+// it is now older than the receiver accepts.
+func nextBackfill(state storedState, newGap *backfillGap, sentFrom *time.Time, now time.Time) (gap *backfillGap, lost bool) {
+	pending, lost := pendingBackfill(state, now)
+	if pending != nil && sentFrom != nil {
+		switch {
+		case !sentFrom.After(pending.from):
+			pending = nil
+		case pending.until == nil || sentFrom.Before(*pending.until):
+			until := *sentFrom
+			pending.until = &until
 		}
 	}
-	if oldest == nil {
-		return nil
+	var added *backfillGap
+	if newGap != nil {
+		added, _ = clampGap(*newGap, now)
 	}
-	return bucketRef(*oldest)
+	switch {
+	case added == nil:
+		return pending, lost
+	case pending == nil:
+		return added, lost
+	}
+	merged := *pending
+	if added.from.Before(merged.from) {
+		merged.from = added.from
+	}
+	merged.expired = pending.expired || added.expired
+	if pending.until == nil || added.until == nil {
+		merged.until = nil
+	} else if added.until.After(*pending.until) {
+		merged.until = added.until
+	}
+	return &merged, lost
+}
+
+// setBackfill stores gap, or clears the backfill when gap is nil.
+func (st *storedState) setBackfill(gap *backfillGap) {
+	st.BackfillFrom, st.BackfillUntil, st.BackfillExpired = nil, nil, false
+	if gap == nil {
+		return
+	}
+	st.BackfillFrom = bucketRef(gap.from)
+	if gap.until != nil {
+		st.BackfillUntil = bucketRef(*gap.until)
+	}
+	st.BackfillExpired = gap.expired
+}
+
+// applyBackfill updates the stored gap after a run (see nextBackfill) and logs
+// hours that became unsendable on the way.
+func (st *storedState) applyBackfill(newGap *backfillGap, sentFrom *time.Time, now time.Time) {
+	before := *st
+	gap, lost := nextBackfill(before, newGap, sentFrom, now)
+	st.setBackfill(gap)
+	if lost {
+		log.Printf("[usage-export] every hour from %s to before %s that the catch-up left unsent is now older than the receiver accepts (400 days); the hours are lost and the backfill notice is dropped",
+			bucketOrNone(before.BackfillFrom), bucketOrNone(before.BackfillUntil))
+	}
+	if st.BackfillExpired && !before.BackfillExpired {
+		log.Printf("[usage-export] hours before %s that the catch-up left unsent are now older than the receiver accepts (400 days) and can no longer be sent",
+			bucketOrNone(st.BackfillFrom))
+	}
 }
 
 // Status is the public status: the stored state plus whether a run is in

@@ -68,6 +68,8 @@ func TestParseHourBucket(t *testing.T) {
 		{"2026-11-29T12:00Z", testNowHour},
 		{"2026-11-29T12:00:00.000Z", testNowHour},
 		{"2026-11-29T12:00:00.000000000Z", testNowHour},
+		{"2026-11-29T12:00:00.0000000000Z", testNowHour}, // a zero fraction of any length
+		{"2026-11-29T21:00:00+09:00", testNowHour},
 		{"2026-11-29T13:00:00+01:00", testNowHour},
 		{"2026-11-29T07:00:00-05:00", testNowHour},
 		{"2026-11-29T12:30:00+00:30", testNowHour},
@@ -102,6 +104,20 @@ func TestParseHourBucket(t *testing.T) {
 		"2026-11-29T12:60:00Z", // minute 60
 		"2026-11-29T12:00:60Z", // second 60
 		"2026-11-29T12:00:00+24:00",
+		"2026-11-29T13:00:00+00:60", // minute 60, read by time.Parse as +01:00
+		"2026-11-29T13:00+00:60",
+		"2026-11-29T11:00:00-00:60",
+		"2026-11-29T12:00:00+23:60",
+		// time.Parse drops fraction digits past the ninth: this instant is
+		// a tenth of a nanosecond after the hour.
+		"2026-11-29T12:00:00.0000000001Z",
+		"2026-11-29T12:00:00.Z",
+		"2026-11-29T12:00:00,0Z", // comma before the fraction
+		"2026-11-29T9:00:00Z",    // one-digit hour
+		"2026-11-29T9:00Z",
+		"2026-11-29T09:00:00.000+1:00",
+		"+2026-11-29T12:00:00Z",
+		"२०२६-11-29T12:00:00Z", // non-ASCII digits
 		" 2026-11-29T12:00:00Z",
 		"2026-11-29T12:00:00Z ",
 		"not a date",
@@ -122,6 +138,7 @@ func TestPlanBuckets(t *testing.T) {
 		wantFirst   string
 		wantLen     int
 		wantSkipped string
+		wantKeep    bool
 		wantErr     error
 	}{
 		{
@@ -181,11 +198,58 @@ func TestPlanBuckets(t *testing.T) {
 			wantLen:   int(testNowHour.Sub(mustTime("2026-10-01T00:00:00Z"))/time.Hour) + 1,
 		},
 		{
-			name:      "from ignores a malformed cursor",
+			name:      "from at the start of the cursor's lookback moves it",
+			latest:    strPtr("2026-11-29T09:00:00Z"),
+			from:      timePtr(mustTime("2026-11-29T03:00:00Z")),
+			wantFirst: "2026-11-29T03:00:00Z",
+			wantLen:   10,
+		},
+		{
+			name:      "from before the cursor's lookback moves it",
+			latest:    strPtr("2026-11-29T09:00:00Z"),
+			from:      timePtr(mustTime("2026-11-28T09:00:00Z")),
+			wantFirst: "2026-11-28T09:00:00Z",
+			wantLen:   28,
+		},
+		{
+			name:      "from inside the cursor's lookback keeps it",
+			latest:    strPtr("2026-11-29T09:00:00Z"),
+			from:      timePtr(mustTime("2026-11-29T04:00:00Z")),
+			wantFirst: "2026-11-29T04:00:00Z",
+			wantLen:   9,
+			wantKeep:  true,
+		},
+		{
+			// The cursor's own hour was read before it ended; moving the
+			// cursor now would never read its final totals.
+			name:      "from right after the cursor keeps it",
+			latest:    strPtr("2026-11-29T09:00:00Z"),
+			from:      timePtr(mustTime("2026-11-29T10:00:00Z")),
+			wantFirst: "2026-11-29T10:00:00Z",
+			wantLen:   3,
+			wantKeep:  true,
+		},
+		{
+			name:      "from past the hour after the cursor keeps it",
+			latest:    strPtr("2026-11-29T08:00:00Z"),
+			from:      timePtr(mustTime("2026-11-29T10:00:00Z")),
+			wantFirst: "2026-11-29T10:00:00Z",
+			wantLen:   3,
+			wantKeep:  true,
+		},
+		{
+			name:      "from without a cursor moves it",
+			from:      timePtr(mustTime("2026-11-29T10:00:00Z")),
+			wantFirst: "2026-11-29T10:00:00Z",
+			wantLen:   3,
+		},
+		{
+			name:      "from does not fail on a malformed cursor but keeps it",
 			latest:    strPtr("yesterday"),
 			from:      timePtr(mustTime("2026-11-29T10:00:00Z")),
 			wantFirst: "2026-11-29T10:00:00Z",
 			wantLen:   3,
+			wantKeep:  true,
 		},
 		{
 			name:      "from at the current hour sends one hour",
@@ -198,6 +262,24 @@ func TestPlanBuckets(t *testing.T) {
 			from:      timePtr(testNowHour.Add(-receiverMaxAge + time.Hour)),
 			wantFirst: formatBucket(testNowHour.Add(-receiverMaxAge + time.Hour)),
 			wantLen:   400 * 24,
+		},
+		{
+			// The hours from the cursor's lookback up to the oldest accepted
+			// one can no longer be sent, so the run covers every hour a
+			// scheduled run could still resend and may move the cursor.
+			name:      "from the oldest accepted hour moves a cursor older than the receiver accepts",
+			latest:    strPtr(formatBucket(testNowHour.Add(-receiverMaxAge - 24*time.Hour))),
+			from:      timePtr(testNowHour.Add(-receiverMaxAge + time.Hour)),
+			wantFirst: formatBucket(testNowHour.Add(-receiverMaxAge + time.Hour)),
+			wantLen:   400 * 24,
+		},
+		{
+			name:      "from after the oldest accepted hour keeps a cursor older than the receiver accepts",
+			latest:    strPtr(formatBucket(testNowHour.Add(-receiverMaxAge - 24*time.Hour))),
+			from:      timePtr(testNowHour.Add(-receiverMaxAge + 2*time.Hour)),
+			wantFirst: formatBucket(testNowHour.Add(-receiverMaxAge + 2*time.Hour)),
+			wantLen:   400*24 - 1,
+			wantKeep:  true,
 		},
 		{
 			name:    "from in the future is refused",
@@ -262,6 +344,9 @@ func TestPlanBuckets(t *testing.T) {
 				if i > 0 && b.Sub(plan.buckets[i-1]) != time.Hour {
 					t.Fatalf("bucket %d = %s does not follow %s by one hour", i, b, plan.buckets[i-1])
 				}
+			}
+			if plan.keepCursor != tc.wantKeep {
+				t.Errorf("keepCursor = %v, want %v", plan.keepCursor, tc.wantKeep)
 			}
 			switch {
 			case tc.wantSkipped == "" && plan.firstSkipped != nil:

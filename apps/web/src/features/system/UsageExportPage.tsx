@@ -18,6 +18,7 @@ import {
   saveUsageExport,
   UsageExportApiError,
   USAGE_EXPORT_ERROR_SERVICE_KEY_FOR_NEW_RECEIVER,
+  USAGE_EXPORT_ERROR_SETTINGS_CHANGED,
   type UsageExportRunSummary,
   type UsageExportSettings,
   type UsageExportSettingsInput,
@@ -34,6 +35,11 @@ import styles from './UsageExportPage.module.scss';
 
 // How often the status is re-read while a run is in progress.
 export const USAGE_EXPORT_POLL_INTERVAL_MS = 2_000;
+// How long after the turn of a UTC hour the status is re-read, so a warning
+// hour the receiver no longer accepts is not offered; the delay leaves room
+// for the server's clock to turn the hour too.
+export const USAGE_EXPORT_HOUR_TURN_DELAY_MS = 30_000;
+const HOUR_MS = 3_600_000;
 const DEFAULT_INTERVAL_MINUTES = 5;
 
 interface FormState {
@@ -76,20 +82,36 @@ function toRequestError(error: unknown): RequestError {
   return { message: String(error), code: '' };
 }
 
+// The interval Save sends for the field's text: an empty or non-numeric one
+// sends the default.
+function intervalToSave(text: string): number {
+  const interval = Math.trunc(Number(text));
+  return text.trim() === '' || !Number.isFinite(interval) ? DEFAULT_INTERVAL_MINUTES : interval;
+}
+
+// White space at either end of a text field, as the browser or the server
+// counts it: String.prototype.trim's (\s) and Go's strings.TrimSpace's, which
+// adds U+0085. The server trims the receiver address, the source and the key,
+// so Save sends them trimmed of both and the form compares them that way;
+// the server's own trimming then leaves them as the form saw them.
+const FIELD_SPACE = /^[\s\u0085]+|[\s\u0085]+$/g;
+
+function trimField(text: string): string {
+  return text.replace(FIELD_SPACE, '');
+}
+
 // The save request: an empty key field keeps the stored key, the clear
-// action removes it.
-function toSettingsInput(form: FormState): UsageExportSettingsInput {
-  const interval = Math.trunc(Number(form.interval));
+// action removes it. revision is that of the settings the form shows, so the
+// server refuses the save if they were saved again since.
+function toSettingsInput(form: FormState, revision: number): UsageExportSettingsInput {
   const input: UsageExportSettingsInput = {
+    revision,
     enabled: form.enabled,
-    receiver_base_url: form.receiverUrl.trim(),
-    source: form.source.trim(),
-    interval_minutes:
-      form.interval.trim() === '' || !Number.isFinite(interval)
-        ? DEFAULT_INTERVAL_MINUTES
-        : interval,
+    receiver_base_url: trimField(form.receiverUrl),
+    source: trimField(form.source),
+    interval_minutes: intervalToSave(form.interval),
   };
-  const key = form.serviceKey.trim();
+  const key = trimField(form.serviceKey);
   if (form.clearKey) input.clear_service_key = true;
   else if (key) input.service_key = key;
   return input;
@@ -108,7 +130,9 @@ function statusWarnings(status: UsageExportStatus, t: TFunction) {
   if (status.backfill_from) {
     warnings.push({
       id: 'capped',
-      text: t('usage_export.warning_capped'),
+      text: status.backfill_expired
+        ? t('usage_export.warning_capped') + ' ' + t('usage_export.warning_capped_expired')
+        : t('usage_export.warning_capped'),
       bucket: status.backfill_from,
     });
   }
@@ -138,7 +162,216 @@ function runWarnings(run: UsageExportRunSummary, t: TFunction) {
       bucket: run.first_incomplete_bucket,
     });
   }
+  // These hours can no longer be sent, so there is no start hour to offer.
+  if (run.expired_hours > 0) {
+    warnings.push({
+      id: 'expired',
+      text: t('usage_export.warning_expired_hours', { count: run.expired_hours }),
+      bucket: null,
+    });
+  }
   return warnings;
+}
+
+// The form: the latest settings the server reported and the operator's
+// unsaved edits over them, field by field. A field without an edit shows the
+// latest settings, so a refresh shows what another operator changed; a save
+// based on settings that were saved again since is refused by the server.
+// bases holds what an edited field showed before its first edit. keyDropped
+// reports a typed key that a refresh discarded (see followServer).
+interface FormModel {
+  server: FormState;
+  edits: Partial<FormState>;
+  bases: Partial<FormState>;
+  keyDropped: boolean;
+}
+
+const emptyModel: FormModel = { server: emptyForm, edits: {}, bases: {}, keyDropped: false };
+
+// scheme://host[:port] of a receiver address, the unit the server binds the
+// service key to; the address itself when the server would refuse it.
+function receiverOrigin(url: string): string {
+  return canonicalReceiver(url)?.origin ?? trimField(url);
+}
+
+// Whether two values of a field read the same: Save trims the receiver
+// address and the source (see trimField), neither of which may hold a space.
+function sameValue<K extends keyof FormState>(field: K, a: FormState[K], b: FormState[K]) {
+  if ((field === 'receiverUrl' || field === 'source') && typeof a === 'string') {
+    return trimField(a) === trimField(b as string);
+  }
+  return a === b;
+}
+
+// Whether Go's net/url leaves a path byte unescaped: letters, digits and
+// -_.~$&+,/:;= and @.
+function goKeepsPathByte(byte: number): boolean {
+  return (
+    (byte >= 0x30 && byte <= 0x39) ||
+    (byte >= 0x41 && byte <= 0x5a) ||
+    (byte >= 0x61 && byte <= 0x7a) ||
+    (byte < 0x80 && '-_.~$&+,/:;=@'.includes(String.fromCharCode(byte)))
+  );
+}
+
+// A receiver path as the server writes it back (Go's URL.EscapedPath): as
+// typed when it holds only characters a path may carry unescaped, %XX
+// sequences included; otherwise decoded and escaped again byte by byte, so
+// /café is stored as /caf%C3%A9. null for a path the server refuses: a
+// stray %, or a query or fragment.
+function goEscapedPath(path: string): string | null {
+  if (/[?#]|%(?![0-9a-fA-F]{2})/.test(path)) return null;
+  if (/^[\w\-.~$&+,/:;=@!'()*[\]%]*$/.test(path)) return path;
+  const bytes: number[] = [];
+  const utf8 = new TextEncoder().encode(path);
+  for (let i = 0; i < utf8.length; i++) {
+    if (utf8[i] === 0x25) {
+      bytes.push(parseInt(String.fromCharCode(utf8[i + 1], utf8[i + 2]), 16));
+      i += 2;
+    } else {
+      bytes.push(utf8[i]);
+    }
+  }
+  return bytes
+    .map((byte) =>
+      goKeepsPathByte(byte)
+        ? String.fromCharCode(byte)
+        : '%' + byte.toString(16).toUpperCase().padStart(2, '0')
+    )
+    .join('');
+}
+
+// The scheme, the host and an optional port of a receiver address in the
+// forms the server accepts: a host name of ASCII letters, digits, dots, dashes
+// and underscores, or a bracketed IPv6 address without a zone. Their
+// canonical form is only lower casing, so it is derived here as the server
+// does it; the browser's URL parser is not used, since it maps hosts the
+// server refuses or keeps as typed (İ.example, a zone, an IPv6 or IPv4
+// literal spelled long) to other addresses.
+const RECEIVER_AUTHORITY = /^(https?):\/\/(\[[0-9a-f:.]+\]|[a-z0-9._-]+)(?::(\d*))?(?=[/?#]|$)/i;
+
+// A receiver address as the server stores it, split into origin and path:
+// scheme and host in lower case, the port as a plain number and none when it
+// is the default, the path escaped as Go escapes it, trailing slashes
+// trimmed. null for an address the server refuses.
+function canonicalReceiver(url: string): { origin: string; path: string } | null {
+  const trimmed = trimField(url);
+  // Go refuses any control character.
+  if ([...trimmed].some((char) => char < ' ' || char === '\x7f')) return null;
+  const match = RECEIVER_AUTHORITY.exec(trimmed);
+  if (!match) return null;
+  const [authority, scheme, host, port = ''] = match;
+  const path = goEscapedPath(trimmed.slice(authority.length));
+  if (path === null) return null;
+  const lowerScheme = scheme.toLowerCase();
+  let shownPort = '';
+  if (port !== '') {
+    const number = Number(port);
+    if (number < 1 || number > 65535) return null;
+    const isDefault =
+      (lowerScheme === 'https' && number === 443) || (lowerScheme === 'http' && number === 80);
+    if (!isDefault) shownPort = ':' + number;
+  }
+  return {
+    origin: `${lowerScheme}://${host.toLowerCase()}${shownPort}`,
+    path: path.replace(/\/+$/, ''),
+  };
+}
+
+// The receiver address as the server stores it (see canonicalReceiver). An
+// address the server refuses stays as typed, trimmed.
+function savedReceiver(url: string): string {
+  const parts = canonicalReceiver(url);
+  return parts ? parts.origin + parts.path : trimField(url);
+}
+
+// Whether two values of a field are saved as the same setting: the server
+// stores the receiver address in its canonical form, and Save sends the
+// interval as a whole number.
+function savesSame<K extends keyof FormState>(field: K, a: FormState[K], b: FormState[K]) {
+  if (field === 'receiverUrl') return savedReceiver(a as string) === savedReceiver(b as string);
+  if (field === 'interval') return intervalToSave(a as string) === intervalToSave(b as string);
+  return sameValue(field, a, b);
+}
+
+const shownReceiver = (model: FormModel) => model.edits.receiverUrl ?? model.server.receiverUrl;
+
+// A typed key, or a pending removal, was meant for the receiver the form
+// showed then. When the shown receiver moves to another origin without the
+// operator entering it, saving would pair the key edit with that receiver, so
+// it is discarded and must be made again.
+function dropKeyEditIfReceiverMoved(model: FormModel, shownBefore: string): FormModel {
+  if (!('serviceKey' in model.edits || 'clearKey' in model.edits)) return model;
+  if (receiverOrigin(shownBefore) === receiverOrigin(shownReceiver(model))) return model;
+  const edits = { ...model.edits };
+  const bases = { ...model.bases };
+  delete edits.serviceKey;
+  delete bases.serviceKey;
+  delete edits.clearKey;
+  delete bases.clearKey;
+  return { ...model, edits, bases, keyDropped: true };
+}
+
+// Applies the latest settings a read reported under the unsaved edits.
+//   - An edit the latest settings now match is no edit any more: the field
+//     follows the server again, also when it changes later.
+//   - An edit that is saved as the previous settings were, such as an
+//     address with a trailing slash or an interval of 05, is kept as typed
+//     while they stay; once they change, the field follows them, since
+//     saving the edit would put the previous settings back.
+//   - A pending key removal is done once no key is stored.
+//   - A key edit is discarded when the shown receiver moves to another
+//     origin (see dropKeyEditIfReceiverMoved).
+function followServer(model: FormModel, server: FormState, keyStored: boolean): FormModel {
+  const edits = { ...model.edits };
+  const bases = { ...model.bases };
+  for (const field of Object.keys(edits) as (keyof FormState)[]) {
+    const edit = edits[field]!;
+    const previous = model.server[field];
+    const rewrotePrevious =
+      savesSame(field, edit, previous) && !savesSame(field, server[field], previous);
+    if (sameValue(field, edit, server[field]) || rewrotePrevious) {
+      delete edits[field];
+      delete bases[field];
+    }
+  }
+  if (!keyStored) {
+    delete edits.clearKey;
+    delete bases.clearKey;
+  }
+  return dropKeyEditIfReceiverMoved({ ...model, server, edits, bases }, shownReceiver(model));
+}
+
+// Records one field's edit. An edit back to the value the field showed before
+// it, or to the latest settings, is no edit: the field follows the server
+// again. Once a refresh has moved the setting away from that value, an edit
+// saved as it, such as an interval of 05 for 5, is an undo too: saving it
+// would put the previous setting back. A cleared field is still being typed.
+function editField<K extends keyof FormState>(
+  model: FormModel,
+  field: K,
+  value: FormState[K]
+): FormModel {
+  const base = field in model.bases ? model.bases[field]! : model.server[field];
+  const edits = { ...model.edits };
+  const bases = { ...model.bases };
+  const rewritesBase =
+    typeof value === 'string' &&
+    trimField(value) !== '' &&
+    !savesSame(field, base, model.server[field]) &&
+    savesSame(field, value, base);
+  if (
+    sameValue(field, value, base) ||
+    rewritesBase ||
+    sameValue(field, value, model.server[field])
+  ) {
+    delete edits[field];
+    delete bases[field];
+  } else {
+    edits[field] = value;
+    bases[field] = base;
+  }
+  return { ...model, edits, bases };
 }
 
 export function UsageExportPage() {
@@ -155,7 +388,8 @@ export function UsageExportPage() {
 
   const [data, setData] = useState<UsageExportState | null>(null);
   const [loadError, setLoadError] = useState('');
-  const [form, setForm] = useState<FormState>(emptyForm);
+  const [model, setModel] = useState<FormModel>(emptyModel);
+  const form: FormState = { ...model.server, ...model.edits };
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<RequestError | null>(null);
   const [runFrom, setRunFrom] = useState('');
@@ -165,7 +399,6 @@ export function UsageExportPage() {
   // no data.
   const [readFailures, setReadFailures] = useState(0);
   const titleRef = useRef<HTMLHeadingElement>(null);
-  const formLoaded = useRef(false);
   // Only the latest read may apply its answer.
   const reads = useRef(0);
   // Bumped when the page leaves or the server changes; a save or run start
@@ -176,15 +409,17 @@ export function UsageExportPage() {
     titleRef.current?.focus({ preventScroll: true });
   }, []);
 
-  // Applies a server answer. The form is filled from the first answer and
-  // after a save; later reads (polling, header refresh) keep the operator's
-  // unsaved edits.
+  // Applies a server answer. Unedited fields follow it; unsaved edits are
+  // kept until a save, which resets them.
   const apply = useCallback((next: UsageExportState, resetForm: boolean) => {
     setData(next);
-    if (resetForm || !formLoaded.current) {
-      formLoaded.current = true;
-      setForm(formFromSettings(next.settings));
-    }
+    const server = formFromSettings(next.settings);
+    const keyStored = next.settings.service_key_configured || next.settings.service_key_unreadable;
+    setModel((old) =>
+      resetForm
+        ? { server, edits: {}, bases: {}, keyDropped: false }
+        : followServer(old, server, keyStored)
+    );
   }, []);
 
   const refresh = useCallback(async () => {
@@ -232,8 +467,41 @@ export function UsageExportPage() {
     return () => clearTimeout(timer);
   }, [available, running, data, readFailures, refresh]);
 
+  // The status names only warning hours the receiver accepts when it is
+  // read. An idle page is not polled, so it re-reads the status after every
+  // turn of the UTC hour, when such an hour may age out. The timer is not
+  // re-armed by other reads: one answered just after the turn may have been
+  // read before it.
+  useEffect(() => {
+    if (!available) return;
+    let timer: ReturnType<typeof setTimeout>;
+    const arm = () => {
+      const delay = HOUR_MS - (Date.now() % HOUR_MS) + USAGE_EXPORT_HOUR_TURN_DELAY_MS;
+      timer = setTimeout(() => {
+        void refresh();
+        arm();
+      }, delay);
+    };
+    arm();
+    return () => clearTimeout(timer);
+  }, [available, refresh]);
+
+  // The updater reads only its argument: React may run it twice.
   const update = (patch: Partial<FormState>) => {
-    setForm((old) => ({ ...old, ...patch }));
+    setModel((old) => {
+      let next = old;
+      for (const field of Object.keys(patch) as (keyof FormState)[]) {
+        next = editField(next, field, patch[field]!);
+      }
+      // An address edit undone back to its base shows the latest address,
+      // which may be another receiver than the one the operator typed.
+      if (patch.receiverUrl !== undefined) {
+        next = dropKeyEditIfReceiverMoved(next, patch.receiverUrl);
+      }
+      // A new key edit answers the notice of a discarded one.
+      if ('serviceKey' in patch || 'clearKey' in patch) next = { ...next, keyDropped: false };
+      return next;
+    });
     setSaveError(null);
   };
 
@@ -241,16 +509,28 @@ export function UsageExportPage() {
     event?.preventDefault();
     // A save and a run start answer with the whole state; one at a time, so
     // the older answer never lands last.
-    if (!available || saving || starting) return;
+    if (!available || !data || saving || starting) return;
     setSaving(true);
     setSaveError(null);
     const started = session.current;
     try {
-      const next = await saveUsageExport(base, managementKey, toSettingsInput(form));
+      const next = await saveUsageExport(
+        base,
+        managementKey,
+        toSettingsInput(form, data.settings.revision)
+      );
       applyChange(started, next, true);
       showNotification(t('usage_export.saved'), 'success');
     } catch (error) {
-      setSaveError(toRequestError(error));
+      const failure = toRequestError(error);
+      if (failure.code === USAGE_EXPORT_ERROR_SETTINGS_CHANGED) {
+        // Show the settings saved meanwhile under the unsaved edits, so the
+        // next save is based on them.
+        setSaveError({ ...failure, message: t('usage_export.settings_changed') });
+        void refresh();
+      } else {
+        setSaveError(failure);
+      }
     } finally {
       setSaving(false);
     }
@@ -278,6 +558,9 @@ export function UsageExportPage() {
   const settings = data?.settings;
   const status = data?.status;
   const keyConfigured = !!settings?.service_key_configured;
+  // An unreadable key is still stored (it may be recoverable with the
+  // original data key), so it can be cleared like a configured one.
+  const keyStored = keyConfigured || !!settings?.service_key_unreadable;
   const newReceiverError = saveError?.code === USAGE_EXPORT_ERROR_SERVICE_KEY_FOR_NEW_RECEIVER;
   const formDisabled = !available || !data || saving;
 
@@ -368,7 +651,7 @@ export function UsageExportPage() {
                         : 'usage_export.service_key_not_configured'
                     )}
                   </span>
-                  {keyConfigured && (
+                  {keyStored && (
                     <Button
                       type="button"
                       variant="ghost"
@@ -398,7 +681,13 @@ export function UsageExportPage() {
                         ? t('usage_export.service_key_keep_hint')
                         : undefined
                   }
-                  error={newReceiverError ? t('usage_export.service_key_new_receiver') : undefined}
+                  error={
+                    newReceiverError
+                      ? t('usage_export.service_key_new_receiver')
+                      : model.keyDropped
+                        ? t('usage_export.service_key_receiver_changed')
+                        : undefined
+                  }
                   value={form.serviceKey}
                   onChange={(event) => update({ serviceKey: event.target.value })}
                   disabled={formDisabled || form.clearKey}

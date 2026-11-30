@@ -28,7 +28,7 @@ The rows go only to the receiver URL configured on the page. Every request to th
 | Field                    | Meaning                                                                                                                                                                                                                                             |
 | ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Send usage automatically | Runs the export on a schedule. When off, nothing is sent on schedule, but a manual run is still possible.                                                                                                                                           |
-| Receiver URL             | Base address of the receiver, for example `https://billing.example.com`. HTTPS is required; plain HTTP is accepted only for `localhost`, `127.0.0.1` and `::1`. The address must not contain a user name or password, a query string or a fragment. |
+| Receiver URL             | Base address of the receiver, for example `https://billing.example.com`. HTTPS is required; plain HTTP is accepted only for `localhost`, `127.0.0.1` and `::1`. The address must not contain a user name or password, a query string or a fragment. The host must be a name of ASCII letters, digits, dots, dashes or underscores (enter an internationalized domain in its `xn--` form) or an IP address; an IPv6 zone such as `%25en0` is refused. |
 | Service key              | The bearer key issued by the receiver. Leave the field empty to keep the stored key; **Remove key** deletes it.                                                                                                                                     |
 | Source name              | A stable name of this instance at the receiver: lowercase letters, digits and dashes, starting with a letter or digit, up to 32 characters (for example `cpa-main`). Do not change it once data has been sent.                                      |
 | Interval, minutes        | How often a scheduled run starts: 1 to 60, default 5.                                                                                                                                                                                               |
@@ -37,8 +37,10 @@ Notes:
 
 - The service key is encrypted in SQLite with `data.key`, like the CPA Management Key. It is never returned by the API, never written to the status and never logged. Back up `data.key` together with the database; see [Backup And Restore](./backup.md).
 - **A changed receiver address needs the key again.** When a key is stored and the scheme, host or port of the receiver URL changes, the save is rejected with `service_key_required_for_new_receiver` until you enter the key again or remove it. A changed path on the same origin keeps the key. This prevents the key from being sent to a server it was not issued for.
-- If `data.key` is lost or replaced, the stored key can no longer be decrypted: the page warns that it is unreadable, shows it as not configured, and the export does not run until the key is entered again.
+- If `data.key` is lost or replaced, the stored key can no longer be decrypted: the page warns that it is unreadable, shows it as not configured, and the export does not run until the key is entered again. Saving other settings with the key field empty keeps the encrypted key as it is, so restoring the original `data.key` makes it readable again; entering a new key or **Remove key** replaces it. An unreadable key still counts as stored when the receiver address changes.
 - Enabling the export requires a valid receiver URL, a service key and a valid source name. A disabled export may be saved partially filled.
+- **A save is refused when the settings were saved elsewhere meanwhile.** If another tab or operator saved the settings after the page loaded them, the save answers `settings_changed` instead of writing the old values back. The page then shows the latest settings with your unsaved edits; review them and save again. A field you changed to the value the latest settings already have, leading and trailing spaces aside, stops counting as edited and follows later changes again. A field that only writes the latest settings differently, such as the receiver URL with a trailing slash or an interval of `05` for `5`, keeps your text while they stay, and follows them once they change: saving it would put the previous value back. A pending **Remove key** ends once the page shows that no key is stored, for example because someone else removed it.
+- When the page refreshes while you are typing a service key and the shown receiver address changes to another scheme, host or port, the typed key is discarded and the page asks for the key of the new address, because saving would otherwise pair your key with a receiver it was not entered for. A receiver address you typed yourself keeps your key; undoing that edit while the latest settings name a receiver on another origin discards the key the same way.
 - Settings changes apply within 30 seconds; no restart is needed. The first scheduled run starts about 1 minute after Manager Server starts.
 
 ## Status And Warnings
@@ -52,16 +54,17 @@ The **Status** block shows:
 
 Warnings are not errors. A run with warnings still counts as a success:
 
-| Warning          | Meaning                                                                                                                                  |
-| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| Skipped keys     | Rows without a valid key hash, that is traffic that did not use a client API key.                                                        |
-| Dropped rows     | Rows that broke the receiver's limits (a negative or too large counter, a cost below 0 or above 10 000 USD). They are not sent.          |
-| Incomplete hours | Hours whose raw events were already removed and could not be fully read. They are sent as `incomplete`, so the figures are lower bounds. |
-| Capped catch-up  | The receiver was more than 14 days behind; older hours were not sent automatically.                                                      |
+| Warning          | Meaning                                                                                                                                                                |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Skipped keys     | Rows without a valid key hash, that is traffic that did not use a client API key.                                                                                      |
+| Dropped rows     | Rows that broke the receiver's limits (a negative or too large counter, a cost below 0 or above 10 000 USD). They are not sent.                                        |
+| Incomplete hours | Hours whose raw events were already removed and could not be fully read. They are sent as `incomplete`, so the figures are lower bounds.                               |
+| Capped catch-up  | The receiver was more than 14 days behind; older hours were not sent automatically.                                                                                    |
+| Expired hours    | Hours with usage that turned 400 days old while a long manual run was still reading or sending them. The receiver refuses them; they were not sent, or not completely. |
 
-Dropped rows, incomplete hours and capped catch-up name the first affected hour; **Send from this hour** fills that hour into the manual run. Skipped keys do not name an hour.
+Dropped rows, incomplete hours and capped catch-up name the first affected hour; **Send from this hour** fills that hour into the manual run. Skipped keys and expired hours do not name an hour. Neither do dropped rows or incomplete hours whose first hour has since turned 400 days old: the receiver would refuse it as a start hour. Their counts stay. The page re-reads the status shortly after every full UTC hour, so an open page stops offering such an hour too.
 
-Skipped keys, dropped rows and incomplete hours describe the last run only. The capped catch-up warning stays through later runs until a manual run from that hour or an earlier one succeeds. Each capped run also writes the hour to the Manager Server log.
+Skipped keys, dropped rows, incomplete hours and expired hours describe the last run only. The capped catch-up warning stays through later runs until a manual run from that hour or an earlier one succeeds. A successful manual run from a later hour inside the gap sends the rest of it, so the gap then ends at that run's start hour. It is stored before the run's first upload, so it survives a crash in the middle of the run. Each capped run also writes the hour to the Manager Server log. Once hours of the gap are 400 days old the receiver refuses them: the warning then names the oldest hour that can still be sent and says that earlier hours are lost. Once every hour of the gap is that old, nothing of it can be sent any more: the warning disappears and the next run writes the lost hours to the Manager Server log. A manual run that clears the warning must send to the receiver and source name that are still configured when it finishes; if they were changed during the run, the warning stays for the new receiver.
 
 ## How A Run Works
 
@@ -71,6 +74,8 @@ Skipped keys, dropped rows and incomplete hours describe the last run only. The 
 
 Values are absolute totals of the hour, so sending the same hour again is always safe. A failed run changes nothing locally; the next run starts again from the receiver's position. On shutdown a running export is stopped and resumes on the next start.
 
+An upload counts as delivered only when the receiver acknowledges it with `success: true`, the same source name and the number of rows sent, and, when the request marks hours complete, with a `latestBucket` at or after the last of them. Any other answer, also with status 200, fails the run. The position request likewise must answer for the same source name with `latestBucket` set to an hour or `null`. Only a manual run with a start hour accepts a `latestBucket` text that is not an hour, because it does not need the position: it sends its hours without marking them complete, so the position does not move, and scheduled runs keep failing until the receiver answers with an hour or `null`.
+
 Requests that the receiver rejects for rate limits (`429`) or marks as retryable (`503` with `retryable: true`) are retried up to 5 times. Any other error, a redirect or a timeout (60 seconds per request) fails the run.
 
 ## Manual Run
@@ -79,6 +84,8 @@ Requests that the receiver rejects for rate limits (`429`) or marks as retryable
 
 - Leave **Start hour** empty to continue from where the receiver left off.
 - Enter a start hour to re-send from that hour. The hour is read as UTC and rounded down to the full hour. It may not be in the future and must be less than 400 days old; it is not limited to 14 days.
+- A start hour later than 6 hours before the receiver's position skips hours that scheduled runs still send again, the receiver's last hour among them, which may have been read before it ended. Such a run sends its hours without marking them complete, so the receiver's position does not move and the next scheduled runs still send the hours before the start hour. When those 6 hours are already older than the receiver accepts, a start at the oldest accepted hour counts as covering them and moves the receiver's position.
+- Reading and sending a long backfill, waits before a retry included, can take longer than the rest of the current hour. Hours that turn 400 days old meanwhile are not sent, or the rest of such an hour is not sent, because the receiver would refuse the whole request; the run reports them as expired hours, also when it fails or is stopped before sending them, and its other warnings do not name them. A start hour that turns 400 days old before the run starts reading moves to the oldest hour the receiver still accepts.
 
 A manual run is refused while another run is in progress, while the receiver URL, service key or source name is missing, or while Manager Server is shutting down.
 

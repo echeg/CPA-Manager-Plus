@@ -591,7 +591,7 @@ func TestServiceSettingsSaveAndStatus(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("save: %v", err)
 	}
-	want := SettingsView{Enabled: true, ReceiverBaseURL: "https://billing.example.com", ServiceKeyConfigured: true, Source: "cpa-main", IntervalMinutes: 15}
+	want := SettingsView{Enabled: true, ReceiverBaseURL: "https://billing.example.com", ServiceKeyConfigured: true, Source: "cpa-main", IntervalMinutes: 15, Revision: 1}
 	if view, err := svc.Settings(ctx); err != nil || view != want {
 		t.Fatalf("reloaded view = %+v, %v", view, err)
 	}
@@ -616,5 +616,44 @@ func TestServiceSettingsSaveAndStatus(t *testing.T) {
 	}
 	if stored, _, _ := db.Settings.LoadUsageExportSettings(ctx); stored.ReceiverBaseURL != "https://billing.example.com/v2" {
 		t.Fatalf("a rejected save changed the stored URL to %q", stored.ReceiverBaseURL)
+	}
+}
+
+// TestServiceSaveSettingsRefusesAStaleRevision covers two forms opened on the
+// same settings: once one saves, the other's save, based on the older
+// revision, is refused instead of writing the old values back.
+func TestServiceSaveSettingsRefusesAStaleRevision(t *testing.T) {
+	ctx := context.Background()
+	db := testutil.NewStore(t, testutil.NewConfig(t))
+	svc := New(db.Settings, nil)
+	enabled := SettingsInput{Enabled: true, ReceiverBaseURL: "https://billing.example.com", ServiceKey: testServiceKey, Source: "cpa-main", IntervalMinutes: intPtr(5)}
+	if err := svc.SaveSettings(ctx, enabled); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	view, _ := svc.Settings(ctx)
+	opened := view.Revision
+
+	// One operator disables the export.
+	disable := SettingsInput{Enabled: false, ReceiverBaseURL: "https://billing.example.com", Source: "cpa-main", IntervalMinutes: intPtr(5), Revision: &opened}
+	if err := svc.SaveSettings(ctx, disable); err != nil {
+		t.Fatalf("disable: %v", err)
+	}
+	// The other, still on the enabled settings, changes only the interval.
+	stale := SettingsInput{Enabled: true, ReceiverBaseURL: "https://billing.example.com", Source: "cpa-main", IntervalMinutes: intPtr(30), Revision: &opened}
+	if err := svc.SaveSettings(ctx, stale); !errors.Is(err, ErrSettingsChanged) {
+		t.Fatalf("stale save: err = %v, want ErrSettingsChanged", err)
+	}
+	view, _ = svc.Settings(ctx)
+	if view.Enabled || view.IntervalMinutes != 5 || view.Revision != opened+1 {
+		t.Fatalf("after the refused save: %+v", view)
+	}
+
+	// Based on the latest revision, the same change is saved.
+	stale.Enabled, stale.Revision = false, &view.Revision
+	if err := svc.SaveSettings(ctx, stale); err != nil {
+		t.Fatalf("save on the latest revision: %v", err)
+	}
+	if view, _ := svc.Settings(ctx); view.IntervalMinutes != 30 || view.Revision != opened+2 {
+		t.Fatalf("after the save: %+v", view)
 	}
 }

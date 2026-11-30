@@ -3,6 +3,7 @@
 package usageexport
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -28,13 +29,14 @@ const (
 // Error codes of rejected requests that are not settings validation errors
 // (those carry the service's SettingsError code).
 const (
-	codeInvalidRequest = "invalid_request"
-	codeRunInProgress  = "run_in_progress"
-	codeNotConfigured  = "not_configured"
-	codeStopping       = "stopping"
-	codeFromMalformed  = "from_malformed"
-	codeFromInFuture   = "from_in_future"
-	codeFromTooOld     = "from_too_old"
+	codeInvalidRequest  = "invalid_request"
+	codeSettingsChanged = "settings_changed"
+	codeRunInProgress   = "run_in_progress"
+	codeNotConfigured   = "not_configured"
+	codeStopping        = "stopping"
+	codeFromMalformed   = "from_malformed"
+	codeFromInFuture    = "from_in_future"
+	codeFromTooOld      = "from_too_old"
 )
 
 // Handler serves the usage export endpoints. Every path needs the panel
@@ -77,7 +79,7 @@ func (h *Handler) Handle(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) save(w http.ResponseWriter, r *http.Request, svc *usageexportsvc.Service) {
 	var input usageexportsvc.SettingsInput
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, settingsBodyLimit)).Decode(&input); err != nil {
+	if err := decodeBody(http.MaxBytesReader(w, r.Body, settingsBodyLimit), &input, false); err != nil {
 		writeError(w, http.StatusBadRequest, codeInvalidRequest, "invalid request body")
 		return
 	}
@@ -85,6 +87,10 @@ func (h *Handler) save(w http.ResponseWriter, r *http.Request, svc *usageexports
 		var settingsErr *usageexportsvc.SettingsError
 		if errors.As(err, &settingsErr) {
 			writeError(w, http.StatusBadRequest, settingsErr.Code, settingsErr.Error())
+			return
+		}
+		if errors.Is(err, usageexportsvc.ErrSettingsChanged) {
+			writeError(w, http.StatusConflict, codeSettingsChanged, err.Error())
 			return
 		}
 		// Storage failures carry no key: the service key is only ever in
@@ -99,7 +105,7 @@ func (h *Handler) save(w http.ResponseWriter, r *http.Request, svc *usageexports
 func (h *Handler) run(w http.ResponseWriter, r *http.Request, svc *usageexportsvc.Service) {
 	var input runInput
 	// The body is optional: an empty one runs from the receiver's cursor.
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, runBodyLimit)).Decode(&input); err != nil && !errors.Is(err, io.EOF) {
+	if err := decodeBody(http.MaxBytesReader(w, r.Body, runBodyLimit), &input, true); err != nil {
 		writeError(w, http.StatusBadRequest, codeInvalidRequest, "invalid request body")
 		return
 	}
@@ -114,6 +120,35 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, svc *usageexportsv
 		return
 	}
 	h.respond(w, r, svc, http.StatusAccepted, true)
+}
+
+// errBodyNotObject rejects a body that is not one JSON object.
+var errBodyNotObject = errors.New("the body must be one JSON object")
+
+// decodeBody reads the whole body before anything acts on it: exactly one
+// JSON object and nothing after it but whitespace, within the reader's size
+// limit. A `null` or any other non-object is refused, so it can never stand
+// for zero-valued settings. allowEmpty accepts an empty body and leaves v
+// unchanged.
+func decodeBody(body io.Reader, v any, allowEmpty bool) error {
+	dec := json.NewDecoder(body)
+	var raw json.RawMessage
+	if err := dec.Decode(&raw); err != nil {
+		if allowEmpty && errors.Is(err, io.EOF) {
+			return nil
+		}
+		return err
+	}
+	if trimmed := bytes.TrimSpace(raw); len(trimmed) == 0 || trimmed[0] != '{' {
+		return errBodyNotObject
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return errBodyNotObject
+		}
+		return err
+	}
+	return json.Unmarshal(raw, v)
 }
 
 // triggerErrorStatus maps a rejected manual run to its HTTP status and code.

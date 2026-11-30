@@ -15,10 +15,14 @@ const usageExportSettingsKey = "usage_export_settings_v1"
 const usageExportStateKey = "usage_export_state_v1"
 
 // SaveUsageExportSettings persists the usage export settings with the service
-// key protected the same way as the CPA management key.
+// key protected the same way as the CPA management key. Without a new key, a
+// stored key that could not be decrypted is written back as it was stored.
 func (r *repository) SaveUsageExportSettings(ctx context.Context, settings model.UsageExportSettings) error {
 	settings.UpdatedAtMS = time.Now().UnixMilli()
-	if r.protector != nil {
+	switch {
+	case settings.ServiceKey == "" && settings.UnreadableServiceKey != "":
+		settings.ServiceKey = settings.UnreadableServiceKey
+	case r.protector != nil:
 		value, err := r.protector.ProtectString(settings.ServiceKey)
 		if err != nil {
 			return err
@@ -53,6 +57,7 @@ func (r *repository) LoadUsageExportSettings(ctx context.Context) (model.UsageEx
 		value, err := r.protector.UnprotectString(settings.ServiceKey)
 		if err != nil {
 			r.logUnreadableUsageExportKey(settings.ServiceKey, err)
+			settings.UnreadableServiceKey = settings.ServiceKey
 			settings.ServiceKey = ""
 			settings.ServiceKeyUnreadable = true
 		} else {

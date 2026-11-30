@@ -65,9 +65,6 @@ func TestFetchState(t *testing.T) {
 	}{
 		{name: "with cursor", body: `{"source":"cpa-main","latestBucket":"2026-11-29T10:00:00Z","lastUploadAt":"2026-11-29T10:05:00.000Z"}`, latest: ptr("2026-11-29T10:00:00Z")},
 		{name: "without cursor", body: `{"source":"cpa-main","latestBucket":null,"lastUploadAt":null}`},
-		{name: "cursor field absent", body: `{"source":"cpa-main"}`},
-		// Like the reference exporter, only a string is a cursor.
-		{name: "a non-string cursor is no cursor", body: `{"source":"cpa-main","latestBucket":123}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var gotReq *http.Request
@@ -96,6 +93,36 @@ func TestFetchState(t *testing.T) {
 }
 
 func ptr[T any](v T) *T { return &v }
+
+// TestFetchStateRejectsAnUnexpectedAnswer covers 200 answers that are not the
+// contract's state: they fail instead of reading as "no cursor yet", which
+// would restart from the lookback.
+func TestFetchStateRejectsAnUnexpectedAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, wantErr string
+	}{
+		{name: "empty object", body: `{}`, wantErr: "answered for another source"},
+		{name: "another source", body: `{"source":"other","latestBucket":null}`, wantErr: "answered for another source"},
+		{name: "cursor field absent", body: `{"source":"cpa-main"}`, wantErr: "answered without latestBucket"},
+		{name: "a non-string cursor", body: `{"source":"cpa-main","latestBucket":123}`, wantErr: "neither an hour nor null"},
+		{name: "the source only in another case", body: `{"Source":"cpa-main","latestBucket":null}`, wantErr: "answered for another source"},
+		{name: "the cursor only in another case", body: `{"source":"cpa-main","LatestBucket":null}`, wantErr: "answered without latestBucket"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				writeJSON(w, http.StatusOK, tc.body)
+			}))
+			defer srv.Close()
+			c, _ := newTestClient(t, srv, testServiceKey)
+
+			_, err := c.fetchState(context.Background())
+			var rerr *ReceiverError
+			if !errors.As(err, &rerr) || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %v, want a ReceiverError with %q", err, tc.wantErr)
+			}
+		})
+	}
+}
 
 func TestFetchStateUnreadableBody(t *testing.T) {
 	for _, body := range []string{`not json`, `null`, `["2026-11-29T10:00:00Z"]`} {
@@ -126,8 +153,8 @@ func TestUploadSendsBodyAndReadsCounts(t *testing.T) {
 	defer srv.Close()
 	c, _ := newTestClient(t, srv, testServiceKey)
 
-	req := uploadRequest{Source: "cpa-main", GeneratedAt: "2026-11-29T12:00:00.000Z", Checkpoint: "2026-11-29T11:00:00Z", Buckets: []uploadBucket{}}
-	res, err := c.upload(context.Background(), req)
+	req := uploadRequest{Source: "cpa-main", GeneratedAt: "2026-11-29T12:00:00.000Z", Checkpoint: "2026-11-29T11:00:00Z", Buckets: []uploadBucket{}, RowCount: 3}
+	res, err := c.upload(context.Background(), sendAs(req))
 	if err != nil {
 		t.Fatalf("upload: %v", err)
 	}
@@ -142,6 +169,97 @@ func TestUploadSendsBodyAndReadsCounts(t *testing.T) {
 	}
 	if gotBody["source"] != "cpa-main" || gotBody["checkpoint"] != "2026-11-29T11:00:00Z" {
 		t.Fatalf("body = %v", gotBody)
+	}
+}
+
+// TestUploadRejectsAnUnacknowledgedAnswer covers 200 answers that are not the
+// contract's acknowledgement of this upload: none of them may count as sent.
+func TestUploadRejectsAnUnacknowledgedAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, wantErr string
+	}{
+		{name: "an error answered with 200", body: `{"success":false,"error":"maintenance"}`, wantErr: "receiver upload was not acknowledged (maintenance)"},
+		{name: "empty object", body: `{}`, wantErr: "receiver upload was not acknowledged"},
+		{name: "success as a string", body: `{"success":"true","source":"cpa-main","rowsReceived":3,"rowsChanged":0}`, wantErr: "receiver upload was not acknowledged"},
+		{name: "another source", body: `{"success":true,"source":"other","rowsReceived":3,"rowsChanged":0}`, wantErr: "acknowledged for another source"},
+		{name: "missing rowsReceived", body: `{"success":true,"source":"cpa-main","rowsChanged":0}`, wantErr: "acknowledged no rows of the 3 sent"},
+		{name: "fewer rows received", body: `{"success":true,"source":"cpa-main","rowsReceived":2,"rowsChanged":0}`, wantErr: "acknowledged 2 rows of the 3 sent"},
+		{name: "missing rowsChanged", body: `{"success":true,"source":"cpa-main","rowsReceived":3}`, wantErr: "without a valid rowsChanged"},
+		{name: "negative rowsChanged", body: `{"success":true,"source":"cpa-main","rowsReceived":3,"rowsChanged":-1}`, wantErr: "without a valid rowsChanged"},
+		{name: "more rows changed than received", body: `{"success":true,"source":"cpa-main","rowsReceived":3,"rowsChanged":4}`, wantErr: "reported 4 rows changed of the 3 received"},
+		{name: "fractional count", body: `{"success":true,"source":"cpa-main","rowsReceived":2.5,"rowsChanged":0}`, wantErr: "unreadable body"},
+		// encoding/json matches struct fields case-insensitively, so a struct
+		// would let "Success" overwrite the contract's "success".
+		{name: "a failure followed by another-case success", body: `{"success":false,"Success":true,"source":"cpa-main","rowsReceived":3,"rowsChanged":0}`, wantErr: "receiver upload was not acknowledged"},
+		{name: "success only in another case", body: `{"SUCCESS":true,"source":"cpa-main","rowsReceived":3,"rowsChanged":0}`, wantErr: "receiver upload was not acknowledged"},
+		{name: "the source only in another case", body: `{"success":true,"Source":"cpa-main","rowsReceived":3,"rowsChanged":0}`, wantErr: "acknowledged for another source"},
+		{name: "rowsReceived overwritten in another case", body: `{"success":true,"source":"cpa-main","rowsReceived":2,"RowsReceived":3,"rowsChanged":0}`, wantErr: "acknowledged 2 rows of the 3 sent"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, hits := sequenceServer(t, answer(http.StatusOK, tc.body))
+			c, rec := newTestClient(t, srv, testServiceKey)
+
+			_, err := c.upload(context.Background(), sendAs(uploadRequest{Source: "cpa-main", Buckets: []uploadBucket{}, RowCount: 3}))
+			var rerr *ReceiverError
+			if !errors.As(err, &rerr) || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %v, want a ReceiverError with %q", err, tc.wantErr)
+			}
+			if hits.Load() != 1 || len(rec.got()) != 0 {
+				t.Fatalf("an unacknowledged upload was retried: hits = %d, sleeps = %v", hits.Load(), rec.got())
+			}
+		})
+	}
+}
+
+// TestUploadRequiresTheCursorAtTheCheckpoint covers the acknowledgement of a
+// checkpoint: the receiver moves its cursor to it and never back, so an
+// answer whose latestBucket is missing, null or older did not record it.
+func TestUploadRequiresTheCursorAtTheCheckpoint(t *testing.T) {
+	const checkpoint = "2026-11-29T11:00:00Z"
+	for _, tc := range []struct {
+		name, checkpoint, latest string
+		wantErr                  bool
+	}{
+		{name: "the checkpoint", checkpoint: checkpoint, latest: `"2026-11-29T11:00:00Z"`},
+		{name: "a later cursor", checkpoint: checkpoint, latest: `"2026-11-29T12:00:00Z"`},
+		{name: "the checkpoint with an offset", checkpoint: checkpoint, latest: `"2026-11-29T12:00:00+01:00"`},
+		{name: "no checkpoint, null cursor", latest: `null`},
+		{name: "no checkpoint, no cursor field"},
+		{name: "null cursor", checkpoint: checkpoint, latest: `null`, wantErr: true},
+		{name: "no cursor field", checkpoint: checkpoint, wantErr: true},
+		{name: "an older cursor", checkpoint: checkpoint, latest: `"2026-11-29T10:00:00Z"`, wantErr: true},
+		{name: "a cursor that is not an hour", checkpoint: checkpoint, latest: `"2026-11-29T11:30:00Z"`, wantErr: true},
+		{name: "a non-string cursor", checkpoint: checkpoint, latest: `123`, wantErr: true},
+		// time.Parse reads the impossible offset +00:60 as +01:00.
+		{name: "a cursor with offset minute 60", checkpoint: checkpoint, latest: `"2026-11-29T12:00:00+00:60"`, wantErr: true},
+		// time.Parse drops fraction digits past the ninth, so this instant,
+		// after the hour, would read as the hour itself.
+		{name: "a cursor a tenth of a nanosecond after the hour", checkpoint: checkpoint, latest: `"2026-11-29T11:00:00.0000000001Z"`, wantErr: true},
+		{name: "a cursor with a one-digit hour", checkpoint: "2026-11-29T09:00:00Z", latest: `"2026-11-29T9:00:00Z"`, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"success":true,"source":"cpa-main","rowsReceived":0,"rowsChanged":0`
+			if tc.latest != "" {
+				body += `,"latestBucket":` + tc.latest
+			}
+			srv, hits := sequenceServer(t, answer(http.StatusOK, body+`}`))
+			c, _ := newTestClient(t, srv, testServiceKey)
+
+			_, err := c.upload(context.Background(), sendAs(uploadRequest{Source: "cpa-main", Checkpoint: tc.checkpoint, Buckets: []uploadBucket{}}))
+			if !tc.wantErr {
+				if err != nil {
+					t.Fatalf("upload: %v", err)
+				}
+				return
+			}
+			var rerr *ReceiverError
+			if !errors.As(err, &rerr) || !strings.Contains(err.Error(), "did not move its cursor to the checkpoint "+tc.checkpoint) {
+				t.Fatalf("err = %v, want a ReceiverError about the cursor", err)
+			}
+			if hits.Load() != 1 {
+				t.Fatalf("the upload was retried: hits = %d", hits.Load())
+			}
+		})
 	}
 }
 
@@ -171,7 +289,7 @@ func answer(status int, body string, headers ...string) func(w http.ResponseWrit
 	}
 }
 
-var okUpload = answer(http.StatusOK, `{"success":true,"rowsReceived":1,"rowsChanged":1}`)
+var okUpload = answer(http.StatusOK, `{"success":true,"source":"cpa-main","rowsReceived":0,"rowsChanged":0}`)
 
 func TestRetryPolicy(t *testing.T) {
 	httpDate := clientNow.Add(7 * time.Second).Format(http.TimeFormat)
@@ -207,6 +325,11 @@ func TestRetryPolicy(t *testing.T) {
 				okUpload,
 			},
 			wantHits: 4, wantSleep: []time.Duration{2 * time.Second, 4 * time.Second, 6 * time.Second},
+		},
+		{
+			name:      "503 marked retryable only in another case fails at once",
+			responses: []func(http.ResponseWriter){answer(503, `{"error":"not configured","retryable":false,"Retryable":true}`)},
+			wantHits:  1, wantErr: "receiver upload answered 503 (not configured)", status: 503,
 		},
 		{
 			name:      "non-retryable 503 fails at once",
@@ -257,7 +380,7 @@ func TestRetryPolicy(t *testing.T) {
 			srv, hits := sequenceServer(t, tc.responses...)
 			c, rec := newTestClient(t, srv, testServiceKey)
 
-			_, err := c.upload(context.Background(), uploadRequest{Source: "cpa-main", Buckets: []uploadBucket{}})
+			_, err := c.upload(context.Background(), sendAs(uploadRequest{Source: "cpa-main", Buckets: []uploadBucket{}}))
 			if tc.wantErr == "" && err != nil {
 				t.Fatalf("upload: %v", err)
 			}
@@ -333,12 +456,81 @@ func TestContextCancelledDuringRetryWait(t *testing.T) {
 		return sleepContext(ctx, d) // returns at once: ctx is already done
 	}
 
-	_, err := c.upload(ctx, uploadRequest{Source: "cpa-main", Buckets: []uploadBucket{}})
+	_, err := c.upload(ctx, sendAs(uploadRequest{Source: "cpa-main", Buckets: []uploadBucket{}}))
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
 	}
 	if hits.Load() != 1 || len(waited) != 1 || waited[0] != 5*time.Second {
 		t.Fatalf("hits = %d, waited = %v", hits.Load(), waited)
+	}
+}
+
+// TestUploadPreparesEveryAttempt covers a retry whose wait outlasts the hour:
+// the request is built again before the retry, and the acknowledgement is
+// checked against the request that retry sent, not the first one.
+func TestUploadPreparesEveryAttempt(t *testing.T) {
+	var bodies []map[string]any
+	var mu sync.Mutex
+	posts := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		_ = json.Unmarshal(data, &body)
+		mu.Lock()
+		bodies = append(bodies, body)
+		posts++
+		first := posts == 1
+		mu.Unlock()
+		if first {
+			writeJSON(w, http.StatusTooManyRequests, `{}`)
+			return
+		}
+		writeJSON(w, http.StatusOK, `{"success":true,"source":"cpa-main","rowsReceived":2,"rowsChanged":2,"latestBucket":"2026-11-29T12:00:00Z"}`)
+	}))
+	defer srv.Close()
+	c, _ := newTestClient(t, srv, testServiceKey)
+
+	prepared := []uploadRequest{
+		{Source: "cpa-main", Checkpoint: "2026-11-29T12:00:00Z", Buckets: []uploadBucket{{Bucket: "2026-11-29T11:00:00Z"}}, RowCount: 5},
+		{Source: "cpa-main", Checkpoint: "2026-11-29T12:00:00Z", Buckets: []uploadBucket{{Bucket: "2026-11-29T12:00:00Z"}}, RowCount: 2},
+	}
+	calls := 0
+	res, err := c.upload(context.Background(), func() (uploadRequest, bool) {
+		request := prepared[min(calls, len(prepared)-1)]
+		calls++
+		return request, true
+	})
+	if err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+	if calls != 2 || res.RowsReceived != 2 {
+		t.Fatalf("prepare calls = %d, result = %+v", calls, res)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	retried, _ := bodies[1]["buckets"].([]any)
+	if len(bodies) != 2 || len(retried) != 1 || retried[0].(map[string]any)["bucket"] != "2026-11-29T12:00:00Z" {
+		t.Fatalf("bodies = %v, want the retry to carry the prepared again request", bodies)
+	}
+}
+
+// TestUploadStopsWhenARetryHasNothingLeft covers a retry whose request has
+// nothing left to send once prepared again: nothing more is sent, and the
+// upload is not an error.
+func TestUploadStopsWhenARetryHasNothingLeft(t *testing.T) {
+	srv, hits := sequenceServer(t, answer(http.StatusTooManyRequests, `{}`), okUpload)
+	c, rec := newTestClient(t, srv, testServiceKey)
+
+	calls := 0
+	res, err := c.upload(context.Background(), func() (uploadRequest, bool) {
+		calls++
+		return uploadRequest{Source: "cpa-main", Buckets: []uploadBucket{}}, calls == 1
+	})
+	if err != nil || res != (uploadResult{}) {
+		t.Fatalf("upload = %+v, %v", res, err)
+	}
+	if hits.Load() != 1 || calls != 2 || len(rec.got()) != 1 {
+		t.Fatalf("hits = %d, prepare calls = %d, sleeps = %v", hits.Load(), calls, rec.got())
 	}
 }
 
@@ -463,6 +655,11 @@ func TestNormalizeReceiverBaseURL(t *testing.T) {
 		{in: "http://[::1]:8787", want: "http://[::1]:8787"},
 		{in: "http://[::1]", want: "http://[::1]"},
 		{in: "http://LOCALHOST:80", want: "http://localhost"},
+		{in: "https://billing.example.com:0443/", want: "https://billing.example.com"},
+		{in: "https://billing.example.com:08443/x", want: "https://billing.example.com:8443/x"},
+		{in: "https://billing.example.com:/x", want: "https://billing.example.com/x"},
+		{in: "https://Bill_ing-1.xn--i-9bb.example./x", want: "https://bill_ing-1.xn--i-9bb.example./x"},
+		{in: "https://[2001:DB8::1]:8443/", want: "https://[2001:db8::1]:8443"},
 		{in: "", err: ErrReceiverURLRequired},
 		{in: "   ", err: ErrReceiverURLRequired},
 		{in: "billing.example.com", err: ErrReceiverURLInvalid},
@@ -481,6 +678,15 @@ func TestNormalizeReceiverBaseURL(t *testing.T) {
 		{in: "https://billing.example.com/?", err: ErrReceiverURLQuery},
 		{in: "https://billing.example.com/#top", err: ErrReceiverURLQuery},
 		{in: "https://billing.example.com/#", err: ErrReceiverURLQuery},
+		// Lower casing would store İ.example as i.example, another host
+		// than the one typed (xn--i-9bb.example).
+		{in: "https://İ.example/v1", err: ErrReceiverURLHost},
+		{in: "https://bill%C3%A9.example.com", err: ErrReceiverURLHost},
+		{in: "https://Kelvin.example.com", err: ErrReceiverURLHost},
+		{in: "https://bill%25ing.example.com", err: ErrReceiverURLHost},
+		{in: "https://a<b.example.com", err: ErrReceiverURLHost},
+		{in: "https://bill$ing.example.com", err: ErrReceiverURLHost},
+		{in: "https://[fe80::1%25en0]/v1/", err: ErrReceiverURLHost},
 	} {
 		got, err := normalizeReceiverBaseURL(tc.in)
 		if tc.err != nil {
@@ -583,7 +789,7 @@ func TestKeyEchoedByServerIsRedacted(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			srv, _ := sequenceServer(t, answer(400, tc.body))
 			c, _ := newTestClient(t, srv, longKey)
-			_, err := c.upload(context.Background(), uploadRequest{Source: "cpa-main", Buckets: []uploadBucket{}})
+			_, err := c.upload(context.Background(), sendAs(uploadRequest{Source: "cpa-main", Buckets: []uploadBucket{}}))
 			if err == nil {
 				t.Fatal("want an error")
 			}
@@ -619,7 +825,7 @@ func TestKeyInTransportErrorIsRedacted(t *testing.T) {
 	}
 
 	c, _ = newReceiverClient("https://billing.example.com", testServiceKey, "cpa-main", &http.Client{Transport: failingTransport{key: testServiceKey}})
-	_, err = c.upload(context.Background(), uploadRequest{Source: "cpa-main", Buckets: []uploadBucket{}})
+	_, err = c.upload(context.Background(), sendAs(uploadRequest{Source: "cpa-main", Buckets: []uploadBucket{}}))
 	if err == nil || strings.Contains(err.Error(), testServiceKey) || !strings.Contains(err.Error(), "[redacted]") {
 		t.Fatalf("err = %v", err)
 	}
@@ -642,4 +848,9 @@ func TestDescribeReceiverError(t *testing.T) {
 			t.Errorf("describeReceiverError(%v, %v) = %q, want %q", tc.errValue, tc.details, got, tc.want)
 		}
 	}
+}
+
+// sendAs prepares the same request for every attempt.
+func sendAs(request uploadRequest) func() (uploadRequest, bool) {
+	return func() (uploadRequest, bool) { return request, true }
 }

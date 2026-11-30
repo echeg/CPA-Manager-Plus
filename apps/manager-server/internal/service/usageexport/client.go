@@ -58,6 +58,9 @@ var (
 	ErrReceiverURLUserinfo = errors.New("the receiver URL must not carry a user name or password")
 	// ErrReceiverURLQuery rejects a query or a fragment in the base URL.
 	ErrReceiverURLQuery = errors.New("the receiver URL must not carry a query or fragment")
+	// ErrReceiverURLHost rejects a host outside the plain forms: an
+	// internationalized name, one with other characters, or an IPv6 zone.
+	ErrReceiverURLHost = errors.New("the receiver host must be a name of ASCII letters, digits, dots, dashes or underscores (an internationalized name in its xn-- form) or an IP address without a zone")
 	// ErrInvalidSource rejects a source name outside the receiver's pattern.
 	ErrInvalidSource = errors.New("the source must be 1 to 32 lowercase letters, digits or dashes, starting with a letter or digit")
 	// ErrServiceKeyRequired rejects a client without a service key.
@@ -70,6 +73,11 @@ var (
 
 var sourcePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 
+// receiverNamePattern is the host name form a receiver URL may use. Lower
+// casing it is its whole canonical form, so the panel, whose browser would
+// map an internationalized or unusual host differently, predicts it exactly.
+var receiverNamePattern = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
 // validateSource checks a source name against the receiver's pattern.
 func validateSource(source string) error {
 	if !sourcePattern.MatchString(source) {
@@ -79,9 +87,12 @@ func validateSource(source string) error {
 }
 
 // normalizeReceiverBaseURL validates a receiver base URL and returns its
-// canonical form: lowercase scheme and host, no default port, trailing
-// slashes trimmed. HTTPS is required except on localhost, 127.0.0.1 and
-// [::1]; userinfo, a query and a fragment are refused.
+// canonical form: lowercase scheme and host, the port as a plain number and
+// none when it is the default, trailing slashes trimmed. HTTPS is required
+// except on localhost, 127.0.0.1 and [::1]; userinfo, a query and a fragment
+// are refused. The host must be an ASCII name (receiverNamePattern) or an IP
+// literal without a zone: Go's lower casing would turn a name such as
+// İ.example into another host (i.example) than the one typed.
 func normalizeReceiverBaseURL(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -101,7 +112,13 @@ func normalizeReceiverBaseURL(raw string) (string, error) {
 	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(trimmed, "#") {
 		return "", ErrReceiverURLQuery
 	}
-	host := strings.ToLower(u.Hostname())
+	host := u.Hostname()
+	// net/url has already checked that a bracketed host is an IP address.
+	if bracketed := strings.HasPrefix(u.Host, "["); (bracketed && strings.Contains(host, "%")) ||
+		(!bracketed && !receiverNamePattern.MatchString(host)) {
+		return "", ErrReceiverURLHost
+	}
+	host = strings.ToLower(host)
 	if scheme == "http" && host != "localhost" && host != "127.0.0.1" && host != "::1" {
 		return "", ErrReceiverURLInsecure
 	}
@@ -111,6 +128,7 @@ func normalizeReceiverBaseURL(raw string) (string, error) {
 		if perr != nil || n < 1 || n > 65535 {
 			return "", ErrReceiverURLInvalid
 		}
+		port = strconv.Itoa(n)
 	}
 	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
 		port = ""
@@ -256,44 +274,158 @@ func isDigits(s string) bool {
 	return s != ""
 }
 
-// fetchState reads the receiver's cursor for the client's source.
+// fetchState reads the receiver's cursor for the client's source. The answer
+// must echo the source and carry latestBucket as a string or an explicit
+// null: anything else (an endpoint that is not the receiver, a changed
+// contract) fails the run instead of being read as "no cursor yet".
 func (c *receiverClient) fetchState(ctx context.Context) (receiverState, error) {
 	target := c.baseURL + receiverPath + "?source=" + url.QueryEscape(c.source)
 	data, err := c.call(ctx, http.MethodGet, target, nil, "state request")
 	if err != nil {
 		return receiverState{}, err
 	}
-	var body *struct {
-		LatestBucket any `json:"latestBucket"`
+	var body struct {
+		Source       any
+		LatestBucket json.RawMessage
 	}
-	if err := json.Unmarshal(data, &body); err != nil || body == nil {
+	if !decodeMembers(data, map[string]any{"source": &body.Source, "latestBucket": &body.LatestBucket}) {
 		return receiverState{}, c.fail(0, nil, "receiver state request returned an unreadable body")
 	}
+	if source, ok := body.Source.(string); !ok || source != c.source {
+		return receiverState{}, c.fail(0, nil, "receiver state request answered for another source")
+	}
 	var state receiverState
-	if latest, ok := body.LatestBucket.(string); ok {
+	switch {
+	case len(body.LatestBucket) == 0:
+		return receiverState{}, c.fail(0, nil, "receiver state request answered without latestBucket")
+	case string(body.LatestBucket) == "null":
+	default:
+		var latest string
+		if err := json.Unmarshal(body.LatestBucket, &latest); err != nil {
+			return receiverState{}, c.fail(0, nil, "receiver state request answered a latestBucket that is neither an hour nor null")
+		}
 		state.LatestBucket = &latest
 	}
 	return state, nil
 }
 
-// upload sends one request body and returns the receiver's counts.
-func (c *receiverClient) upload(ctx context.Context, request uploadRequest) (uploadResult, error) {
-	payload, err := json.Marshal(request)
-	if err != nil {
-		return uploadResult{}, c.fail(0, nil, "encoding the upload failed: %v", err)
+// errNothingToSend ends an upload whose request, prepared again for a retry,
+// has nothing left to send.
+var errNothingToSend = errors.New("nothing left to send")
+
+// upload sends the request prepare builds and returns the receiver's counts.
+// prepare runs before every attempt, so a retry that waits past an hour
+// boundary sends only what the receiver still accepts then; when it reports
+// nothing to send, upload sends nothing and returns zero counts. A 2xx answer
+// counts only as the contract's acknowledgement of the request that attempt
+// sent: `success: true`, the request's source, rowsReceived equal to the rows
+// sent, rowsChanged no more than those and, for a request with a checkpoint,
+// a latestBucket at or after it
+// (the receiver moves its cursor to the checkpoint and never back). Anything
+// else fails the run, so a wrong endpoint or an error answered with 200 never
+// reads as a delivered upload, and a cursor that did not move is never
+// reported as success.
+func (c *receiverClient) upload(ctx context.Context, prepare func() (uploadRequest, bool)) (uploadResult, error) {
+	var request uploadRequest
+	data, err := c.call(ctx, http.MethodPost, c.baseURL+receiverPath, func() ([]byte, error) {
+		var send bool
+		if request, send = prepare(); !send {
+			return nil, errNothingToSend
+		}
+		payload, err := json.Marshal(request)
+		if err != nil {
+			return nil, c.fail(0, nil, "encoding the upload failed: %v", err)
+		}
+		return payload, nil
+	}, "upload")
+	if errors.Is(err, errNothingToSend) {
+		return uploadResult{}, nil
 	}
-	data, err := c.call(ctx, http.MethodPost, c.baseURL+receiverPath, payload, "upload")
 	if err != nil {
 		return uploadResult{}, err
 	}
-	var body *struct {
-		RowsReceived int64 `json:"rowsReceived"`
-		RowsChanged  int64 `json:"rowsChanged"`
+	var body struct {
+		Success, Source, LatestBucket, Error, Details any
+		RowsReceived, RowsChanged                     *int64
 	}
-	if err := json.Unmarshal(data, &body); err != nil || body == nil {
+	if !decodeMembers(data, map[string]any{
+		"success":      &body.Success,
+		"source":       &body.Source,
+		"rowsReceived": &body.RowsReceived,
+		"rowsChanged":  &body.RowsChanged,
+		"latestBucket": &body.LatestBucket,
+		"error":        &body.Error,
+		"details":      &body.Details,
+	}) {
 		return uploadResult{}, c.fail(0, nil, "receiver upload returned an unreadable body")
 	}
-	return uploadResult{RowsReceived: body.RowsReceived, RowsChanged: body.RowsChanged}, nil
+	if body.Success != true {
+		if detail := describeReceiverError(body.Error, body.Details); detail != "" {
+			return uploadResult{}, c.fail(0, nil, "receiver upload was not acknowledged (%s)", detail)
+		}
+		return uploadResult{}, c.fail(0, nil, "receiver upload was not acknowledged")
+	}
+	if source, ok := body.Source.(string); !ok || source != request.Source {
+		return uploadResult{}, c.fail(0, nil, "receiver upload was acknowledged for another source")
+	}
+	if body.RowsReceived == nil || *body.RowsReceived != int64(request.RowCount) {
+		return uploadResult{}, c.fail(0, nil, "receiver upload acknowledged %s rows of the %d sent", countOrNone(body.RowsReceived), request.RowCount)
+	}
+	if body.RowsChanged == nil || *body.RowsChanged < 0 {
+		return uploadResult{}, c.fail(0, nil, "receiver upload answered without a valid rowsChanged")
+	}
+	// rowsChanged counts the uploaded rows the receiver inserted or updated.
+	if *body.RowsChanged > *body.RowsReceived {
+		return uploadResult{}, c.fail(0, nil, "receiver upload reported %d rows changed of the %d received", *body.RowsChanged, *body.RowsReceived)
+	}
+	if request.Checkpoint != "" && !cursorReaches(body.LatestBucket, request.Checkpoint) {
+		return uploadResult{}, c.fail(0, nil, "receiver upload did not move its cursor to the checkpoint %s", request.Checkpoint)
+	}
+	return uploadResult{RowsReceived: *body.RowsReceived, RowsChanged: *body.RowsChanged}, nil
+}
+
+// decodeMembers decodes a receiver answer, which must be one JSON object, by
+// the exact names of its members: each member named in targets that the
+// answer carries is decoded into its target, and any other is ignored. It
+// reports false for an answer that is not an object or a member that does not
+// decode into its target. A tagged struct would not do: encoding/json matches
+// its fields case-insensitively, so a "Success" member would overwrite the
+// contract's "success". A repeated name keeps its last value, as in JSON.parse.
+func decodeMembers(data []byte, targets map[string]any) bool {
+	var members map[string]json.RawMessage
+	if json.Unmarshal(data, &members) != nil || members == nil {
+		return false
+	}
+	for name, target := range targets {
+		if raw, ok := members[name]; ok && json.Unmarshal(raw, target) != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// cursorReaches reports whether an acknowledged latestBucket is an hour at or
+// after checkpoint. Null, a missing value or anything that is not an hour
+// does not reach it.
+func cursorReaches(latestBucket any, checkpoint string) bool {
+	value, ok := latestBucket.(string)
+	if !ok {
+		return false
+	}
+	latest, ok := parseHourBucket(value)
+	if !ok {
+		return false
+	}
+	want, ok := parseHourBucket(checkpoint)
+	return ok && !latest.Before(want)
+}
+
+// countOrNone renders an optional count for an error text.
+func countOrNone(n *int64) string {
+	if n == nil {
+		return "no"
+	}
+	return strconv.FormatInt(*n, 10)
 }
 
 // attemptResult is one answered attempt.
@@ -309,9 +441,18 @@ type attemptResult struct {
 // Retry-After, a 503 with `retryable: true` waits 2 s x (attempt + 1), at most
 // five retries. Any other non-2xx answer, a redirect, a network error, a
 // timeout or an unreadable 2xx body fails at once. It returns the 2xx body.
-func (c *receiverClient) call(ctx context.Context, method, target string, payload []byte, what string) ([]byte, error) {
+// payload, nil for a request without a body, builds the body before every
+// attempt; its error ends the call and is returned as is.
+func (c *receiverClient) call(ctx context.Context, method, target string, payload func() ([]byte, error), what string) ([]byte, error) {
 	for attempt := 0; ; attempt++ {
-		res, err := c.attempt(ctx, method, target, payload)
+		var body []byte
+		if payload != nil {
+			var err error
+			if body, err = payload(); err != nil {
+				return nil, err
+			}
+		}
+		res, err := c.attempt(ctx, method, target, body)
 		if err != nil {
 			return nil, c.transportError(ctx, err, what)
 		}
@@ -322,13 +463,14 @@ func (c *receiverClient) call(ctx context.Context, method, target string, payloa
 			return res.body, nil
 		}
 
-		var errBody struct {
-			Error     any `json:"error"`
-			Details   any `json:"details"`
-			Retryable any `json:"retryable"`
-		}
+		var errBody struct{ Error, Details, Retryable any }
 		if res.bodyErr == nil {
-			_ = json.Unmarshal(res.body, &errBody)
+			// Best effort: a body that is not an object leaves all three unset.
+			_ = decodeMembers(res.body, map[string]any{
+				"error":     &errBody.Error,
+				"details":   &errBody.Details,
+				"retryable": &errBody.Retryable,
+			})
 		}
 		var delay time.Duration
 		switch {
@@ -372,7 +514,9 @@ func (c *receiverClient) attempt(ctx context.Context, method, target string, pay
 	if err != nil {
 		return attemptResult{}, err
 	}
-	defer resp.Body.Close()
+	// The body was read or the read error recorded; a failed close adds
+	// nothing.
+	defer func() { _ = resp.Body.Close() }()
 	res := attemptResult{status: resp.StatusCode, retryAfter: resp.Header.Get("Retry-After")}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	switch {
