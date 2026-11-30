@@ -32,6 +32,7 @@ import { PluginsPage } from '@/pages/PluginsPage';
 import { SystemPage } from '@/pages/SystemPage';
 import { GuidePage } from '@/pages/GuidePage';
 import { ManagerUpdatePage } from '@/pages/ManagerUpdatePage';
+import { UsageExportPage } from '@/pages/UsageExportPage';
 import { LoadingSpinner } from '@/components/ui/LoadingSpinner';
 import { usePanelFeatureAvailability } from '@/hooks/usePanelFeatureAvailability';
 import { ensureRouteBasePathname, isDemoMode } from '@/features/demo/demoMode';
@@ -272,6 +273,7 @@ const mainRoutes: RouteObject[] = [
   },
   { path: '/system', element: <SystemPage /> },
   { path: '/system/updates', element: <ManagerUpdatePage /> },
+  { path: '/system/usage-export', element: <UsageExportPage /> },
   { path: '/guide', element: <GuidePage /> },
   { path: '*', element: <Navigate to="/" replace /> },
 ];

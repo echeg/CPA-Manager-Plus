@@ -237,14 +237,15 @@
 - [x] run `npm run type-check`, `npm run lint`, `npm run test:web` - must pass before task 10
 
 ### Task 10: Panel page, route and link
-- [ ] add `apps/web/src/features/system/UsageExportPage.tsx` with its SCSS module: the form (enabled toggle, receiver URL, service key as a password field with a "configured" badge and a clear action, source, interval) and Save
-- [ ] show the status block (last success, last error, warnings: skipped keys, dropped rows, incomplete hours, capped catch-up, each with its first affected hour where the status has one), a notice when the stored key is unreadable, and the server's message when a changed receiver address needs the key again
-- [ ] add "Send now" with an optional start hour, shown as the UTC hour that will be sent; poll the status while a run is in progress and stop when it finishes; wire `useHeaderRefresh`
-- [ ] render nothing network-bound when Manager Server is unavailable or in demo mode (the guard from `ManagerUpdates.tsx:57`)
-- [ ] add `apps/web/src/pages/UsageExportPage.tsx`, the route `/system/usage-export` in `router/MainRoutes.tsx`, and a link on `SystemPage.tsx` shown when Manager Server is available
-- [ ] write page tests that mock `./usageExportApi` and `@/hooks/useHeaderRefresh` as `ManagerUpdatePage.test.tsx` does: loads and shows settings without the key; saves; keeps the stored key when the field is left empty; shows the last error and warnings; shows the unreadable-key notice; shows the server error for a changed address without a key; disabled state when Manager Server is unavailable
-- [ ] write a polling test with `vi.useFakeTimers()`: "Send now" triggers a run, the page polls until `running` is false and then stops
-- [ ] run `npm run type-check`, `npm run lint`, `npm run test:web` - must pass before task 11
+- [x] add `apps/web/src/features/system/UsageExportPage.tsx` with its SCSS module: the form (enabled toggle, receiver URL, service key as a password field with a "configured" badge and a clear action, source, interval) and Save
+- [x] show the status block (last success, last error, warnings: skipped keys, dropped rows, incomplete hours, capped catch-up, each with its first affected hour where the status has one), a notice when the stored key is unreadable, and the server's message when a changed receiver address needs the key again
+- [x] add "Send now" with an optional start hour, shown as the UTC hour that will be sent; poll the status while a run is in progress and stop when it finishes; wire `useHeaderRefresh`
+- [x] render nothing network-bound when Manager Server is unavailable or in demo mode (the guard from `ManagerUpdates.tsx:57`)
+- [x] add `apps/web/src/pages/UsageExportPage.tsx`, the route `/system/usage-export` in `router/MainRoutes.tsx`, and a link on `SystemPage.tsx` shown when Manager Server is available
+- [x] write page tests that mock `./usageExportApi` and `@/hooks/useHeaderRefresh` as `ManagerUpdatePage.test.tsx` does: loads and shows settings without the key; saves; keeps the stored key when the field is left empty; shows the last error and warnings; shows the unreadable-key notice; shows the server error for a changed address without a key; disabled state when Manager Server is unavailable
+- [x] write a polling test with `vi.useFakeTimers()`: "Send now" triggers a run, the page polls until `running` is false and then stops
+- [x] run `npm run type-check`, `npm run lint`, `npm run test:web` - must pass before task 11
+- ➕ the start-hour helpers live in `features/system/usageExportHours.ts` (datetime-local value read as UTC, floored to the hour, tested in `usageExportHours.test.ts`). The page polls every 2 s (`USAGE_EXPORT_POLL_INTERVAL_MS`); the form is filled from the first answer and after a save, so polling and header refresh keep unsaved edits. A changed-address save error shows the server message plus a localized error on the key field. The System page link is a quick-link card shown when `useManagerUpdates().available` (same Manager Server and demo guard). The locale key `usage_export.open` is unused.
 
 ### Task 11: Verify acceptance criteria
 - [ ] verify every item of "Success criteria" in Technical Details against the code and tests
