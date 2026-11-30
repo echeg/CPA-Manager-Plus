@@ -230,11 +230,11 @@
 - ➕ errors answer `{"error","code"}`: 400 settings errors carry the service `SettingsError.Code`; `invalid_request` for an unreadable body; `/run` uses `run_in_progress`, `not_configured`, `stopping` (409) and `from_malformed`, `from_in_future`, `from_too_old` (400). An empty `/run` body is allowed. Storage failures answer 503 with a generic text. The 202 answer reports `status.running: true` even if the run already finished, so the page always polls at least once. Shutdown uses `stopUsageExportService` (10 s bound) right after the codex inspection worker stops.
 
 ### Task 9: Panel API client and locale strings
-- [ ] add `apps/web/src/features/system/usageExportApi.ts` (response and request types, `getUsageExport`, `saveUsageExport`, `runUsageExport`) following `managerUpdateApi.ts`
-- [ ] add a top-level `usage_export` object with the page's strings to all four locale files (`en`, `ru`, `zh-CN`, `zh-TW`)
-- [ ] write tests for the API client with `vi.mock('axios')`: URL, method, Bearer header and body for each call, and that an error response is surfaced with its server message
-- [ ] write a test that imports the four locale files (as `DatabaseMaintenanceBanner.test.tsx` does) and asserts the flattened key paths under `usage_export` are identical
-- [ ] run `npm run type-check`, `npm run lint`, `npm run test:web` - must pass before task 10
+- [x] add `apps/web/src/features/system/usageExportApi.ts` (response and request types, `getUsageExport`, `saveUsageExport`, `runUsageExport`) following `managerUpdateApi.ts`
+- [x] add a top-level `usage_export` object with the page's strings to all four locale files (`en`, `ru`, `zh-CN`, `zh-TW`)
+- [x] write tests for the API client with `vi.mock('axios')`: URL, method, Bearer header and body for each call, and that an error response is surfaced with its server message
+- [x] write a test that imports the four locale files (as `DatabaseMaintenanceBanner.test.tsx` does) and asserts the flattened key paths under `usage_export` are identical
+- [x] run `npm run type-check`, `npm run lint`, `npm run test:web` - must pass before task 10
 
 ### Task 10: Panel page, route and link
 - [ ] add `apps/web/src/features/system/UsageExportPage.tsx` with its SCSS module: the form (enabled toggle, receiver URL, service key as a password field with a "configured" badge and a clear action, source, interval) and Save
