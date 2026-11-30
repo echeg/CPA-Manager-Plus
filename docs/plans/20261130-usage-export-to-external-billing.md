@@ -257,12 +257,12 @@
 - ➕ verified: service key reaches no API response (`SettingsView` has no key field; `SettingsError` texts are fixed), no status blob (`last_error` is `sanitizeError` output) and no log line (run/outcome/status-save logs are sanitized; retry, settings, decrypt and storage logs carry no key; protector errors are fixed strings). A changed receiver origin needs the key again (`mergeSettings`), and redirects are refused (`newReceiverClient`). Go tests, `-race`, type-check, lint, test (5838 + 266), build, demo-isolation and gofmt all pass
 
 ### Task 12: [Final] Update documentation
-- [ ] add `apps/docs/en/operations/usage-export.md`: what the feature sends and to whom, the settings (including that a changed receiver address needs the key again), the status and warnings, the manual run with a start hour, the receiver contract in brief
-- [ ] list the known limitations there: all keys are exported; events the collector never received are not exported; events imported or arriving outside the 6-hour lookback need a manual run from their hour; cost is an estimate from the current price table, the receiver bills the highest cost it saw, so a later price increase inside the lookback is charged and a decrease is not refunded; a model without a price is exported with cost 0; `incomplete` hours are rare
-- [ ] add the Chinese counterpart `apps/docs/operations/usage-export.md`
-- [ ] add both pages to the sidebar in `apps/docs/.vitepress/config.ts` next to the update pages
-- [ ] mention the feature in `README.md` and `README_CN.md` where Manager Server features are listed, if such a list exists
-- [ ] run `npm run test:repo` and `npm run docs:build` - must pass
+- [x] add `apps/docs/en/operations/usage-export.md`: what the feature sends and to whom, the settings (including that a changed receiver address needs the key again), the status and warnings, the manual run with a start hour, the receiver contract in brief
+- [x] list the known limitations there: all keys are exported; events the collector never received are not exported; events imported or arriving outside the 6-hour lookback need a manual run from their hour; cost is an estimate from the current price table, the receiver bills the highest cost it saw, so a later price increase inside the lookback is charged and a decrease is not refunded; a model without a price is exported with cost 0; `incomplete` hours are rare
+- [x] add the Chinese counterpart `apps/docs/operations/usage-export.md`
+- [x] add both pages to the sidebar in `apps/docs/.vitepress/config.ts` next to the update pages
+- [x] mention the feature in `README.md` and `README_CN.md` where Manager Server features are listed, if such a list exists
+- [x] run `npm run test:repo` and `npm run docs:build` - must pass
 
 *Note: loopai automatically moves completed plans to `docs/plans/completed/`*
 
