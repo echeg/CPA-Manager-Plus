@@ -159,13 +159,13 @@
 - [x] run `cd apps/manager-server && go test ./internal/service/usageexport/...` - must pass before task 2
 
 ### Task 2: Map an analytics response to upload rows
-- [ ] add `mapping.go` with `toUploadModelID(model string) string` per "Long model ids" in Technical Details (UTF-16 code-unit semantics, SHA-256 over the UTF-8 bytes of the whole id)
-- [ ] add the upload row types (`uploadModelRow`, `uploadKeyEntry`, `uploadBucket`) with the exact JSON field names of the contract
-- [ ] implement `toUploadBucket(bucket string, stats []monitoring.APIKeyStatRow, limitations []string)` per "Mapping" in Technical Details: merge rows of one key hash, sum a model that repeats across the merged rows, skip and count keys without a 64-hex hash, drop and count invalid rows without bringing a dropped key+model back, set `incomplete`
-- [ ] sort the result: key entries by key hash, models by upload model id (byte order), so equal inputs give equal request bodies
-- [ ] write tests for `toUploadModelID` against the golden values in Technical Details (unchanged at 200 units, ASCII, CJK, astral with the dropped high surrogate, mixed)
-- [ ] write table tests for `toUploadBucket`: several models; two rows of one key hash sharing a model are summed; the `"-"` model is sent as is; invalid hash skipped; no stats is an idle hour; incomplete flag kept with rows; invalid cost variants (NaN, Inf, negative, above 10000); invalid counter (negative, above 2^53-1); a sum that breaks the contract and is not brought back; a key left without rows is omitted; input order does not change the output
-- [ ] run the package tests - must pass before task 3
+- [x] add `mapping.go` with `toUploadModelID(model string) string` per "Long model ids" in Technical Details (UTF-16 code-unit semantics, SHA-256 over the UTF-8 bytes of the whole id)
+- [x] add the upload row types (`uploadModelRow`, `uploadKeyEntry`, `uploadBucket`) with the exact JSON field names of the contract
+- [x] implement `toUploadBucket(bucket string, stats []monitoring.APIKeyStatRow, limitations []string)` per "Mapping" in Technical Details: merge rows of one key hash, sum a model that repeats across the merged rows, skip and count keys without a 64-hex hash, drop and count invalid rows without bringing a dropped key+model back, set `incomplete`
+- [x] sort the result: key entries by key hash, models by upload model id (byte order), so equal inputs give equal request bodies
+- [x] write tests for `toUploadModelID` against the golden values in Technical Details (unchanged at 200 units, ASCII, CJK, astral with the dropped high surrogate, mixed)
+- [x] write table tests for `toUploadBucket`: several models; two rows of one key hash sharing a model are summed; the `"-"` model is sent as is; invalid hash skipped; no stats is an idle hour; incomplete flag kept with rows; invalid cost variants (NaN, Inf, negative, above 10000); invalid counter (negative, above 2^53-1); a sum that breaks the contract and is not brought back; a key left without rows is omitted; input order does not change the output
+- [x] run the package tests - must pass before task 3
 
 ### Task 3: Chunk buckets into upload requests
 - [ ] add `chunk.go` with `chunkUploads(buckets []uploadBucket) []uploadRequest` per "Chunking" in Technical Details: at most 200 rows per request, an oversized hour split across requests, `checkpoint` only on a request that completes a bucket, idle hours complete immediately, `generatedAt` and `incomplete` copied onto every entry of the hour
