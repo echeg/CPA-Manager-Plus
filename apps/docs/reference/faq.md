@@ -298,6 +298,8 @@ data.key
 
 通过 setup 或面板保存的 CPA 连接会把 CPA Management Key 用 `data.key` 加密后写入 SQLite。丢失 `data.key` 后，已加密的 CPA Management Key 无法恢复，只能重新保存 CPA 连接。
 
+[用量导出](../operations/usage-export.md) 的服务密钥同样用 `data.key` 加密。`data.key` 丢失或被替换后，用量导出页面会显示服务密钥无法读取，在该页面重新输入密钥之前导出不会运行。
+
 一键安装器成功导入后，CPA Management Key 位于 SQLite 的加密配置中，`data.key` 与 SQLite 必须成对备份；安装器临时的 `secrets/cpa-management-key` 通常会被删除，但升级失败或跳过执行时可能仍需保留以便重试。手工 env/secret 部署则仍需备份对应的 secret 文件和数据目录。
 
 ## Manager Server 返回 401
@@ -382,6 +384,8 @@ rm static/management.html
 ## CPAMP 会上传数据吗？
 
 不会回传遥测。CPAMP 不包含分析 SDK，也不需要云账号。默认只连接你配置的 CPA 网关；模型价格同步、OAuth、提供商检查等可选功能只会在你明确配置或触发时访问对应外部服务。
+
+[用量导出](../operations/usage-export.md) 默认关闭。启用或手动运行后，它会把按 API 密钥哈希汇总的每小时用量（调用次数、Token 和按模型估算的费用）发送到你配置的计费接收端。原始 API 密钥和请求内容永远不会被发送。
 
 ## 在线演示站会连接真实后端吗？
 

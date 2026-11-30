@@ -18,7 +18,6 @@ const usageExportStateKey = "usage_export_state_v1"
 // key protected the same way as the CPA management key.
 func (r *repository) SaveUsageExportSettings(ctx context.Context, settings model.UsageExportSettings) error {
 	settings.UpdatedAtMS = time.Now().UnixMilli()
-	settings.ServiceKeyUnreadable = false
 	if r.protector != nil {
 		value, err := r.protector.ProtectString(settings.ServiceKey)
 		if err != nil {
@@ -50,13 +49,10 @@ func (r *repository) LoadUsageExportSettings(ctx context.Context) (model.UsageEx
 	if err := json.Unmarshal([]byte(raw), &settings); err != nil {
 		return model.UsageExportSettings{}, false, err
 	}
-	settings.ServiceKeyUnreadable = false
 	if r.protector != nil {
 		value, err := r.protector.UnprotectString(settings.ServiceKey)
 		if err != nil {
-			// The error text is fixed by the protector and never carries the
-			// stored value; the value itself is not logged.
-			log.Printf("[usage-export] the stored service key cannot be decrypted and must be entered again: %v", err)
+			r.logUnreadableUsageExportKey(settings.ServiceKey, err)
 			settings.ServiceKey = ""
 			settings.ServiceKeyUnreadable = true
 		} else {
@@ -83,4 +79,20 @@ func (r *repository) LoadUsageExportState(ctx context.Context) ([]byte, error) {
 		return nil, err
 	}
 	return []byte(raw), nil
+}
+
+// logUnreadableUsageExportKey logs an undecryptable service key once per
+// stored value: the scheduler and the panel read the settings every few
+// seconds, and the key stays unreadable until a new one is saved. The error
+// text is fixed by the protector and never carries the stored value; the
+// value itself is not logged.
+func (r *repository) logUnreadableUsageExportKey(stored string, err error) {
+	r.unreadableKeyMu.Lock()
+	defer r.unreadableKeyMu.Unlock()
+	if r.unreadableKeyLogged && r.unreadableKey == stored {
+		return
+	}
+	r.unreadableKeyLogged = true
+	r.unreadableKey = stored
+	log.Printf("[usage-export] the stored service key cannot be decrypted and must be entered again: %v", err)
 }

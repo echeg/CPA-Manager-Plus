@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -556,6 +557,99 @@ func TestRunOnceFromOverridesTheWindow(t *testing.T) {
 	}
 }
 
+// TestRunOnceSeveralUploads covers a run that needs more than one request:
+// 150 rows in each of the hours 07, 08 and 09 make three requests of 200, 200
+// and 50 rows. Requests are sent in order, each dated by its own earliest
+// read, and a failed request stops the run before the next one, so the
+// receiver's checkpoint never passes an hour that was not uploaded.
+func TestRunOnceSeveralUploads(t *testing.T) {
+	busy := func(i int) (monitoring.Response, error) {
+		if i < 1 || i > 3 {
+			return monitoring.Response{}, nil
+		}
+		models := make([]monitoring.AccountModelStatRow, 150)
+		for m := range models {
+			models[m] = model(fmt.Sprintf("model-%03d", m), 1, 0.01)
+		}
+		return monitoring.Response{APIKeyStats: statRows(hashOf('a'), models...)}, nil
+	}
+	rowCount := func(req contractRequest) int {
+		rows := 0
+		for _, b := range req.Buckets {
+			for _, k := range b.Keys {
+				rows += len(k.Models)
+			}
+		}
+		return rows
+	}
+
+	t.Run("all requests succeed", func(t *testing.T) {
+		clock := newFakeClock(runNow)
+		rcv := newFakeReceiver(t)
+		st := &stateStore{}
+		analytics := &recordingAnalytics{inner: hourlyStub(windowStart, busy), clock: clock}
+		svc := newTestService(st, analytics, rcv, clock)
+
+		if err := svc.runOnce(context.Background(), rcv.settings(), TriggerSchedule, nil); err != nil {
+			t.Fatalf("runOnce: %v", err)
+		}
+		uploads := rcv.gotUploads()
+		if len(uploads) != 3 {
+			t.Fatalf("uploads = %d, want 3", len(uploads))
+		}
+		wantRows := []int{200, 200, 50}
+		wantCheckpoints := []string{"2026-03-10T07:00:00Z", "2026-03-10T08:00:00Z", "2026-03-10T12:00:00Z"}
+		wantDated := []string{"2026-03-10T07:00:00Z", "2026-03-10T08:00:00Z", "2026-03-10T09:00:00Z"}
+		for i, up := range uploads {
+			if got := rowCount(up); got != wantRows[i] {
+				t.Errorf("request %d rows = %d, want %d", i+1, got, wantRows[i])
+			}
+			if got := derefOr(up.Checkpoint); got != wantCheckpoints[i] {
+				t.Errorf("request %d checkpoint = %s, want %s", i+1, got, wantCheckpoints[i])
+			}
+			if want := formatGeneratedAt(analytics.readTime(t, wantDated[i])); up.GeneratedAt != want {
+				t.Errorf("request %d generatedAt = %s, want the read time of %s (%s)", i+1, up.GeneratedAt, wantDated[i], want)
+			}
+		}
+		state := loadStatus(t, st)
+		if state.LastSuccessAt == nil || state.LastError != "" ||
+			state.LastRun.RowsSent != 450 || state.LastRun.RowsChanged != 450 {
+			t.Fatalf("status = %+v / %+v", state, state.LastRun)
+		}
+	})
+
+	t.Run("a failed request stops the run", func(t *testing.T) {
+		clock := newFakeClock(runNow)
+		rcv := newFakeReceiver(t)
+		posts := 0
+		rcv.failUpload = func(w http.ResponseWriter) bool {
+			posts++
+			if posts != 2 {
+				return false
+			}
+			writeJSON(w, http.StatusBadRequest, `{"error":"invalid upload"}`)
+			return true
+		}
+		st := &stateStore{}
+		svc := newTestService(st, hourlyStub(windowStart, busy), rcv, clock)
+
+		if err := svc.runOnce(context.Background(), rcv.settings(), TriggerSchedule, nil); err == nil {
+			t.Fatal("runOnce succeeded, want the second request's error")
+		}
+		uploads := rcv.gotUploads()
+		if len(uploads) != 2 {
+			t.Fatalf("uploads = %d, want 2: nothing may be sent after a failed request", len(uploads))
+		}
+		state := loadStatus(t, st)
+		if !strings.Contains(state.LastError, "400") || state.LastSuccessAt != nil {
+			t.Fatalf("status = %+v", state)
+		}
+		if state.LastRun.RowsSent != 200 || state.LastRun.RowsChanged != 200 {
+			t.Fatalf("only the accepted request counts: %+v", state.LastRun)
+		}
+	})
+}
+
 func TestRunOnceReceiver401RecordsLastError(t *testing.T) {
 	logs := captureLogs(t)
 	clock := newFakeClock(runNow)
@@ -591,6 +685,47 @@ func TestRunOnceReceiver401RecordsLastError(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "[usage-export] schedule run:") {
 		t.Fatalf("missing run log line: %q", logs.String())
+	}
+}
+
+func TestRunOnceMalformedCursorRecordsLastError(t *testing.T) {
+	clock := newFakeClock(runNow)
+	rcv := newFakeReceiver(t)
+	rcv.setLatest("2026-03-10T11:30:00Z")
+	st := &stateStore{}
+	analytics := &recordingAnalytics{inner: hourlyStub(windowStart, idleHours), clock: clock}
+	svc := newTestService(st, analytics, rcv, clock)
+
+	if err := svc.runOnce(context.Background(), rcv.settings(), TriggerSchedule, nil); !errors.Is(err, ErrMalformedLatestBucket) {
+		t.Fatalf("err = %v, want ErrMalformedLatestBucket", err)
+	}
+	if len(analytics.requests) != 0 || len(rcv.gotUploads()) != 0 {
+		t.Fatal("a run with a malformed cursor read or sent hours")
+	}
+	if state := loadStatus(t, st); state.LastError == "" || state.LastSuccessAt != nil {
+		t.Fatalf("status = %+v", state)
+	}
+}
+
+func TestRunOnceUnreadablePreviousStatusIsOverwritten(t *testing.T) {
+	logs := captureLogs(t)
+	clock := newFakeClock(runNow)
+	rcv := newFakeReceiver(t)
+	st := &stateStore{loadErr: errors.New("database is locked")}
+	svc := newTestService(st, hourlyStub(windowStart, idleHours), rcv, clock)
+
+	if err := svc.runOnce(context.Background(), rcv.settings(), TriggerSchedule, nil); err != nil {
+		t.Fatalf("runOnce: %v", err)
+	}
+	var state storedState
+	if err := json.Unmarshal(st.data, &state); err != nil {
+		t.Fatalf("no status was written: %v (%q)", err, st.data)
+	}
+	if state.LastSuccessAt == nil || state.LastRun == nil || state.LastRun.Hours != 7 {
+		t.Fatalf("status = %+v", state)
+	}
+	if !strings.Contains(logs.String(), "reading the previous run status failed") {
+		t.Fatalf("the failed read was not logged: %q", logs.String())
 	}
 }
 

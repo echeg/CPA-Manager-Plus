@@ -114,7 +114,7 @@ CPA / CLIProxyAPI 可以在 `:8317` 直接托管官方 Management Center，也�
 
 - 使用单 Docker 容器，或 Linux、macOS、Windows 的 amd64/arm64 原生包运行；完整栈可以与 CPA 一起部署。
 - 请求历史、Manager 配置、账号自动化和模型价格都保存在本地文件，不需要注册账号，也不包含遥测 SDK。
-- 备份 SQLite 时同时保存 `data.key`，才能恢复加密后的 CPA Management Key。
+- 备份 SQLite 时同时保存 `data.key`，才能恢复加密后的 CPA Management Key 和用量导出服务密钥。
 - 可选：将每个客户端 API 密钥的每小时用量（调用次数、Token、按模型估算的费用）发送到外部计费接收端，默认关闭；参见[用量导出](https://seakee.github.io/CPA-Manager-Plus/docs/operations/usage-export.html)。
 - 如果用只读根文件系统或非 root 用户加固运行环境，需要给 SQLite 提供可写的临时目录和可写的数据库文件；参见[只读根文件系统](https://seakee.github.io/CPA-Manager-Plus/docs/deployment/docker.html)。
 
@@ -207,7 +207,7 @@ docker run -d \
 - CPAMP 不会回传遥测，不包含分析 SDK，也不要求注册账号。
 - 外部请求只限于 CPA Gateway 及你明确配置或主动触发的 OAuth、Provider 检查、插件 Release、模型价格同步和发往计费接收端的用量导出。
 - 请求历史、配置、模型价格、巡检历史和自动化状态都保存在本地文件。
-- CPA Management Key 入库前会加密；备份需要同时保存 SQLite 文件和 `data.key`。
+- CPA Management Key 和用量导出服务密钥入库前会加密；备份需要同时保存 SQLite 文件和 `data.key`。
 - 普通 API 和 JSONL 导出只暴露脱敏失败摘要，不返回原始失败体或保存的原始 JSON。
 - CPAMP 只应用于你有权管理的流量和凭证。
 

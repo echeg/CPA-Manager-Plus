@@ -81,7 +81,7 @@ beforeEach(() => {
 afterEach(async () => {
   if (renderer) await act(async () => renderer?.unmount());
   renderer = undefined;
-  vi.clearAllMocks();
+  vi.resetAllMocks();
   vi.useRealTimers();
 });
 
@@ -116,6 +116,21 @@ async function submit() {
     root().findByType('form').props.onSubmit({ preventDefault: vi.fn() });
   });
 }
+async function advancePoll(ms = USAGE_EXPORT_POLL_INTERVAL_MS) {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+}
+// A request answered when the test says so.
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+const running = (settings: Partial<UsageExportState['settings']> = {}) =>
+  state({ settings, status: { running: true } });
 
 describe('UsageExportPage', () => {
   it('loads and shows the settings without the key', async () => {
@@ -342,5 +357,124 @@ describe('UsageExportPage', () => {
       await vi.advanceTimersByTimeAsync(USAGE_EXPORT_POLL_INTERVAL_MS * 5);
     });
     expect(mocks.get).toHaveBeenCalledTimes(3);
+  });
+
+  it('keeps polling after a failed poll until the run finishes', async () => {
+    vi.useFakeTimers();
+    mocks.get
+      .mockResolvedValueOnce(running())
+      .mockRejectedValueOnce(new UsageExportApiError('Network Error'))
+      .mockResolvedValueOnce(running())
+      .mockResolvedValueOnce(
+        state({ status: { running: false, last_success_at: '2026-11-30T12:00:00Z' } })
+      );
+    await renderPage();
+    expect(text(byTestId('usage-export-running'))).toBe('usage_export.running');
+
+    await advancePoll();
+    expect(mocks.get).toHaveBeenCalledTimes(2);
+    expect(text(byTestId('usage-export-load-error'))).toContain('Network Error');
+    expect(text(byTestId('usage-export-running'))).toBe('usage_export.running');
+
+    await advancePoll();
+    expect(mocks.get).toHaveBeenCalledTimes(3);
+    expect(queryTestId('usage-export-load-error')).toHaveLength(0);
+    expect(text(byTestId('usage-export-running'))).toBe('usage_export.running');
+
+    await advancePoll();
+    expect(mocks.get).toHaveBeenCalledTimes(4);
+    expect(text(byTestId('usage-export-running'))).toBe('usage_export.idle');
+
+    await advancePoll(USAGE_EXPORT_POLL_INTERVAL_MS * 5);
+    expect(mocks.get).toHaveBeenCalledTimes(4);
+  });
+
+  it('applies a save answered after a poll and drops a read older than the save', async () => {
+    vi.useFakeTimers();
+    mocks.get.mockResolvedValueOnce(running());
+    await renderPage();
+
+    // Remove the key and edit the source; a poll answers while the save is open.
+    const firstSave = deferred<UsageExportState>();
+    mocks.save.mockReturnValueOnce(firstSave.promise);
+    await act(async () => {
+      button('usage_export.service_key_clear').props.onClick();
+    });
+    await type('usage-export-source', ' cpa-new ');
+    await submit();
+    expect(mocks.save.mock.calls[0][2]).toMatchObject({
+      clear_service_key: true,
+      source: 'cpa-new',
+    });
+    mocks.get.mockResolvedValueOnce(running());
+    await advancePoll();
+    expect(mocks.get).toHaveBeenCalledTimes(2);
+    expect(input('usage-export-source').props.value).toBe(' cpa-new ');
+
+    await act(async () => {
+      firstSave.resolve(running({ service_key_configured: false, source: 'cpa-new' }));
+    });
+    expect(text(byTestId('usage-export-key-badge'))).toBe(
+      'usage_export.service_key_not_configured'
+    );
+    expect(input('usage-export-source').props.value).toBe('cpa-new');
+    expect(input('usage-export-service-key').props.disabled).toBe(false);
+    expect(inputComponent('usage-export-service-key').props.hint).toBeUndefined();
+
+    // A poll that started before the next save answers after it: the save wins.
+    await type('usage-export-service-key', 'new-secret');
+    const stalePoll = deferred<UsageExportState>();
+    mocks.get.mockReturnValueOnce(stalePoll.promise);
+    await advancePoll();
+    expect(mocks.get).toHaveBeenCalledTimes(3);
+    mocks.save.mockResolvedValueOnce(running({ source: 'cpa-new' }));
+    await submit();
+    expect(mocks.save.mock.calls[1][2]).toMatchObject({ service_key: 'new-secret' });
+    expect(input('usage-export-service-key').props.value).toBe('');
+    expect(text(byTestId('usage-export-key-badge'))).toBe('usage_export.service_key_configured');
+
+    await act(async () => {
+      stalePoll.resolve(running({ service_key_configured: false, source: 'cpa-new' }));
+    });
+    expect(text(byTestId('usage-export-key-badge'))).toBe('usage_export.service_key_configured');
+
+    // The dropped read does not end the polling.
+    mocks.get.mockResolvedValueOnce(state({ settings: { source: 'cpa-new' } }));
+    await advancePoll();
+    expect(mocks.get).toHaveBeenCalledTimes(4);
+    expect(text(byTestId('usage-export-running'))).toBe('usage_export.idle');
+  });
+
+  it('applies a run start answered after a refresh and keeps unsaved edits while polling', async () => {
+    vi.useFakeTimers();
+    await renderPage();
+    await type('usage-export-receiver-url', 'https://draft.example.com');
+
+    const started = deferred<UsageExportState>();
+    mocks.run.mockReturnValueOnce(started.promise);
+    await act(async () => {
+      button('usage_export.send_now').props.onClick();
+    });
+    // The header refresh answers before the run start does.
+    const refresh = mocks.headerRefresh.mock.lastCall?.[0] as () => Promise<void>;
+    await act(async () => {
+      await refresh();
+    });
+    expect(mocks.get).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      started.resolve(running());
+    });
+    expect(text(byTestId('usage-export-running'))).toBe('usage_export.running');
+
+    mocks.get.mockResolvedValueOnce(running());
+    await advancePoll();
+    expect(mocks.get).toHaveBeenCalledTimes(3);
+    expect(text(byTestId('usage-export-running'))).toBe('usage_export.running');
+    expect(input('usage-export-receiver-url').props.value).toBe('https://draft.example.com');
+
+    await advancePoll();
+    expect(mocks.get).toHaveBeenCalledTimes(4);
+    expect(text(byTestId('usage-export-running'))).toBe('usage_export.idle');
+    expect(input('usage-export-receiver-url').props.value).toBe('https://draft.example.com');
   });
 });

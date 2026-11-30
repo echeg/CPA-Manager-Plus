@@ -92,7 +92,7 @@ func viewSettings(s appmodel.UsageExportSettings) SettingsView {
 		Enabled:              s.Enabled,
 		ReceiverBaseURL:      s.ReceiverBaseURL,
 		ServiceKeyConfigured: strings.TrimSpace(s.ServiceKey) != "",
-		ServiceKeyUnreadable: s.ServiceKeyUnreadable && strings.TrimSpace(s.ServiceKey) == "",
+		ServiceKeyUnreadable: s.ServiceKeyUnreadable,
 		Source:               s.Source,
 		IntervalMinutes:      effectiveInterval(s.IntervalMinutes),
 	}

@@ -153,6 +153,29 @@ func TestUsageExportSettingsUnreadableKey(t *testing.T) {
 		t.Fatalf("log line carries the stored value: %q", out)
 	}
 
+	// The scheduler and the panel keep reading the settings; the same
+	// unreadable value is not logged again.
+	for range 3 {
+		if _, _, err := other.LoadUsageExportSettings(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := strings.Count(logs.String(), "[usage-export]"); got != 1 {
+		t.Fatalf("repeated loads must not log again, got %d lines: %q", got, logs.String())
+	}
+
+	// Another unreadable value (a key saved under yet another data.key) is
+	// logged once more.
+	if err := New(db, newTestProtector(t, 3)).SaveUsageExportSettings(ctx, sampleUsageExportSettings()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := other.LoadUsageExportSettings(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(logs.String(), "[usage-export]"); got != 2 {
+		t.Fatalf("a different unreadable value must be logged, got %d lines: %q", got, logs.String())
+	}
+
 	replaced := sampleUsageExportSettings()
 	replaced.ServiceKey = "lmx_svc_new_key"
 	if err := other.SaveUsageExportSettings(ctx, replaced); err != nil {

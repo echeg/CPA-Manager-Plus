@@ -167,25 +167,24 @@ func (s *Service) Settings(ctx context.Context) (SettingsView, error) {
 }
 
 // SaveSettings merges a settings change into the stored settings, validates
-// and saves the result, and returns its public view. A rejected change is a
-// *SettingsError. The scheduler picks the change up at its next tick.
-func (s *Service) SaveSettings(ctx context.Context, in SettingsInput) (SettingsView, error) {
+// and saves the result. A rejected change is a *SettingsError. The scheduler
+// picks the change up at its next tick.
+func (s *Service) SaveSettings(ctx context.Context, in SettingsInput) error {
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
 
 	stored, _, err := s.store.LoadUsageExportSettings(ctx)
 	if err != nil {
-		return SettingsView{}, fmt.Errorf("loading the usage export settings: %w", err)
+		return fmt.Errorf("loading the usage export settings: %w", err)
 	}
 	merged, err := mergeSettings(stored, in)
 	if err != nil {
-		return SettingsView{}, err
+		return err
 	}
-	merged.UpdatedAtMS = s.now().UnixMilli()
 	if err := s.store.SaveUsageExportSettings(ctx, merged); err != nil {
-		return SettingsView{}, fmt.Errorf("saving the usage export settings: %w", err)
+		return fmt.Errorf("saving the usage export settings: %w", err)
 	}
-	return viewSettings(merged), nil
+	return nil
 }
 
 // Status returns the stored status of the last run plus whether a run is in
@@ -198,7 +197,7 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 	if err != nil {
 		return Status{}, fmt.Errorf("loading the usage export status: %w", err)
 	}
-	return state.status(running), nil
+	return Status{Running: running, storedState: state}, nil
 }
 
 func (s *Service) isRunning() bool {

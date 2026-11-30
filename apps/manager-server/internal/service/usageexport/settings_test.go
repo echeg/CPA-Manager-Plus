@@ -193,7 +193,12 @@ func TestMergeSettings(t *testing.T) {
 			wantErr:  ErrIntervalInvalid,
 		},
 		{
-			name: "interval bounds are accepted",
+			name: "interval lower bound is accepted",
+			in:   SettingsInput{IntervalMinutes: intPtr(1)},
+			want: appmodel.UsageExportSettings{IntervalMinutes: 1},
+		},
+		{
+			name: "interval upper bound is accepted",
 			in:   SettingsInput{IntervalMinutes: intPtr(60)},
 			want: appmodel.UsageExportSettings{IntervalMinutes: 60},
 		},
@@ -275,7 +280,8 @@ func TestViewSettingsNeverCarriesTheKey(t *testing.T) {
 	}
 }
 
-// stateStore is a settingsStore with a fixed stored state.
+// stateStore is a settingsStore with a fixed stored state. Like the SQLite
+// repository, its state methods fail on a done context.
 type stateStore struct {
 	data    []byte
 	loadErr error
@@ -288,8 +294,16 @@ func (s *stateStore) LoadUsageExportSettings(context.Context) (appmodel.UsageExp
 func (s *stateStore) SaveUsageExportSettings(context.Context, appmodel.UsageExportSettings) error {
 	return nil
 }
-func (s *stateStore) LoadUsageExportState(context.Context) ([]byte, error) { return s.data, s.loadErr }
-func (s *stateStore) SaveUsageExportState(_ context.Context, data []byte) error {
+func (s *stateStore) LoadUsageExportState(ctx context.Context) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return s.data, s.loadErr
+}
+func (s *stateStore) SaveUsageExportState(ctx context.Context, data []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if s.saveErr != nil {
 		return s.saveErr
 	}
@@ -362,7 +376,7 @@ func TestLoadStateRoundTripsTheStatusShape(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	status := got.status(true)
+	status := Status{Running: true, storedState: got}
 	if !status.Running || status.LastRun == nil || status.LastRun.RowsSent != 12 ||
 		*status.LastRun.FirstInvalidBucket != bucket || !status.LastSuccessAt.Equal(finished) {
 		t.Fatalf("status = %+v", status)

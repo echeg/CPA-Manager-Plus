@@ -610,9 +610,7 @@ func readUsageEventsSummaryFromDB(t testing.TB, db *sql.DB) startupUsageEventsSu
 	return summary
 }
 
-func TestStopUsageExportServiceIsBoundedAndToleratesNil(t *testing.T) {
-	stopUsageExportService(nil, time.Millisecond)
-
+func TestStopUsageExportServiceIsBounded(t *testing.T) {
 	stopper := &recordingInspectionStopper{firstErr: context.DeadlineExceeded}
 	stopUsageExportService(stopper, time.Millisecond)
 	if stopper.calls != 1 || !stopper.hasDeadline {

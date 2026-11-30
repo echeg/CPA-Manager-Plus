@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
@@ -40,6 +41,12 @@ type Repository interface {
 type repository struct {
 	db        *sql.DB
 	protector *security.Protector
+
+	// unreadableKeyMu guards the stored usage export service key whose
+	// decrypt failure was last logged, so it is logged once, not per read.
+	unreadableKeyMu     sync.Mutex
+	unreadableKeyLogged bool
+	unreadableKey       string
 }
 
 func New(db *sql.DB, protector ...*security.Protector) Repository {

@@ -5,9 +5,6 @@ package usageexport
 
 import (
 	"errors"
-	"regexp"
-	"strconv"
-	"strings"
 	"time"
 )
 
@@ -42,54 +39,27 @@ func formatBucket(t time.Time) string {
 	return floorToHour(t).Format("2006-01-02T15:00:00Z")
 }
 
-var hourBucketPattern = regexp.MustCompile(
-	`^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|([+-])(\d{2}):(\d{2}))$`,
-)
+// hourBucketLayouts are the accepted ISO instant forms: with seconds (and an
+// optional fraction, which time.Parse always allows) or with minutes only.
+var hourBucketLayouts = []string{time.RFC3339, "2006-01-02T15:04Z07:00"}
 
 // parseHourBucket parses an ISO instant with a `Z` or `±hh:mm` designator that
 // falls exactly on a UTC hour. Minutes are required; seconds and a fraction are
 // optional. Impossible calendar values (February 30, hour 24) are rejected.
 func parseHourBucket(value string) (time.Time, bool) {
-	m := hourBucketPattern.FindStringSubmatch(value)
-	if m == nil {
-		return time.Time{}, false
-	}
-	num := func(s string) int {
-		n, _ := strconv.Atoi(s) // the pattern guarantees digits
-		return n
-	}
-	year, month, day := num(m[1]), num(m[2]), num(m[3])
-	hour, minute, second := num(m[4]), num(m[5]), 0
-	if m[6] != "" {
-		second = num(m[6])
-	}
-	if strings.Trim(m[7], "0") != "" {
-		return time.Time{}, false // a non-zero fraction is never hour-aligned
-	}
-	if month < 1 || month > 12 || day < 1 || hour > 23 || minute > 59 || second > 59 {
-		return time.Time{}, false
-	}
-	zone := time.UTC
-	if m[8] != "Z" {
-		offHour, offMinute := num(m[10]), num(m[11])
-		if offHour > 23 || offMinute > 59 {
+	for _, layout := range hourBucketLayouts {
+		t, err := time.Parse(layout, value)
+		if err != nil {
+			continue
+		}
+		// time.Parse allows offsets up to ±99:59; a real one is under a day.
+		if _, offset := t.Zone(); offset <= -24*3600 || offset >= 24*3600 {
 			return time.Time{}, false
 		}
-		offset := offHour*3600 + offMinute*60
-		if m[9] == "-" {
-			offset = -offset
-		}
-		zone = time.FixedZone("", offset)
+		t = t.UTC()
+		return t, t.Equal(floorToHour(t))
 	}
-	t := time.Date(year, time.Month(month), day, hour, minute, second, 0, zone)
-	if t.Day() != day {
-		return time.Time{}, false // time.Date normalised an impossible day
-	}
-	t = t.UTC()
-	if !t.Equal(floorToHour(t)) {
-		return time.Time{}, false
-	}
-	return t, true
+	return time.Time{}, false
 }
 
 // bucketPlan is the set of hours one run sends.

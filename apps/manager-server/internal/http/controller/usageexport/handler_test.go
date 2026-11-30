@@ -3,6 +3,7 @@ package usageexport
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/app"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	adminauthsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/adminauth"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/monitoring"
 	usageexportsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/usageexport"
@@ -302,6 +304,74 @@ func TestRunWhileStoppingIsConflict(t *testing.T) {
 	}
 	if code, _ := decodeError(t, res); code != codeStopping {
 		t.Fatalf("code = %q", code)
+	}
+}
+
+func TestOversizedBodiesAreRejected(t *testing.T) {
+	f := newFixture(t)
+	for _, tc := range []struct{ name, method, path, body string }{
+		{"settings", http.MethodPut, "/usage-service/usage-export", `{"source":"` + strings.Repeat("a", settingsBodyLimit) + `"}`},
+		{"run", http.MethodPost, "/usage-service/usage-export/run", `{"from":"` + strings.Repeat("a", runBodyLimit) + `"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := f.do(t, tc.method, tc.path, tc.body)
+			if res.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d %s", res.Code, res.Body.String())
+			}
+			if code, _ := decodeError(t, res); code != codeInvalidRequest {
+				t.Fatalf("code = %q, want %q", code, codeInvalidRequest)
+			}
+		})
+	}
+	if got := decodeAnswer(t, f.do(t, http.MethodGet, "/usage-service/usage-export", "")); got.Settings.Source != "" {
+		t.Fatalf("an oversized settings body was saved: %+v", got.Settings)
+	}
+}
+
+// failingStore is a settings store whose reads fail; settingsErr fails the
+// settings methods and stateErr the status methods.
+type failingStore struct {
+	settingsErr error
+	stateErr    error
+}
+
+func (s failingStore) LoadUsageExportSettings(context.Context) (model.UsageExportSettings, bool, error) {
+	return model.UsageExportSettings{}, false, s.settingsErr
+}
+func (s failingStore) SaveUsageExportSettings(context.Context, model.UsageExportSettings) error {
+	return s.settingsErr
+}
+func (s failingStore) LoadUsageExportState(context.Context) ([]byte, error) { return nil, s.stateErr }
+func (s failingStore) SaveUsageExportState(context.Context, []byte) error   { return s.stateErr }
+
+func TestStorageFailuresAnswerServiceUnavailable(t *testing.T) {
+	const detail = "disk I/O error at /var/lib/cpamp/manager.sqlite"
+	storageErr := errors.New(detail)
+	for _, tc := range []struct {
+		name         string
+		store        failingStore
+		method, path string
+		body         string
+	}{
+		{"settings read", failingStore{settingsErr: storageErr}, http.MethodGet, "/usage-service/usage-export", ""},
+		{"status read", failingStore{stateErr: storageErr}, http.MethodGet, "/usage-service/usage-export", ""},
+		{"settings save", failingStore{settingsErr: storageErr}, http.MethodPut, "/usage-service/usage-export", `{"enabled":false}`},
+		{"run", failingStore{settingsErr: storageErr}, http.MethodPost, "/usage-service/usage-export/run", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			service := usageexportsvc.New(tc.store, f.analytics)
+			t.Cleanup(func() { _ = service.StopAndWait(context.Background()) })
+			f.handler.App.UsageExportService = service
+
+			res := f.do(t, tc.method, tc.path, tc.body)
+			if res.Code != http.StatusServiceUnavailable {
+				t.Fatalf("status = %d %s", res.Code, res.Body.String())
+			}
+			if strings.Contains(res.Body.String(), detail) {
+				t.Fatalf("the answer leaks the storage error: %q", res.Body.String())
+			}
+		})
 	}
 }
 

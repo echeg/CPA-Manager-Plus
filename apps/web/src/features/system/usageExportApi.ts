@@ -91,7 +91,6 @@ function toUsageExportError(error: unknown): UsageExportApiError {
       code
     );
   }
-  if (error instanceof UsageExportApiError) return error;
   if (error instanceof Error) return new UsageExportApiError(error.message || FALLBACK_ERROR);
   return new UsageExportApiError(FALLBACK_ERROR);
 }

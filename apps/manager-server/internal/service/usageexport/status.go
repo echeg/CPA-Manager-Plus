@@ -37,23 +37,11 @@ type storedState struct {
 }
 
 // Status is the public status: the stored state plus whether a run is in
-// progress, which is kept in memory only.
+// progress, which is kept in memory only. The embedded state's fields are
+// flattened into the same JSON object.
 type Status struct {
-	Running        bool        `json:"running"`
-	LastFinishedAt *time.Time  `json:"last_finished_at"`
-	LastSuccessAt  *time.Time  `json:"last_success_at"`
-	LastError      string      `json:"last_error"`
-	LastRun        *RunSummary `json:"last_run"`
-}
-
-func (s storedState) status(running bool) Status {
-	return Status{
-		Running:        running,
-		LastFinishedAt: s.LastFinishedAt,
-		LastSuccessAt:  s.LastSuccessAt,
-		LastError:      s.LastError,
-		LastRun:        s.LastRun,
-	}
+	Running bool `json:"running"`
+	storedState
 }
 
 // loadState reads the stored status. A value that cannot be parsed is logged

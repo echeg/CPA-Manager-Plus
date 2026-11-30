@@ -65,6 +65,9 @@ func TestFetchState(t *testing.T) {
 	}{
 		{name: "with cursor", body: `{"source":"cpa-main","latestBucket":"2026-11-29T10:00:00Z","lastUploadAt":"2026-11-29T10:05:00.000Z"}`, latest: ptr("2026-11-29T10:00:00Z")},
 		{name: "without cursor", body: `{"source":"cpa-main","latestBucket":null,"lastUploadAt":null}`},
+		{name: "cursor field absent", body: `{"source":"cpa-main"}`},
+		// Like the reference exporter, only a string is a cursor.
+		{name: "a non-string cursor is no cursor", body: `{"source":"cpa-main","latestBucket":123}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var gotReq *http.Request
@@ -93,6 +96,23 @@ func TestFetchState(t *testing.T) {
 }
 
 func ptr[T any](v T) *T { return &v }
+
+func TestFetchStateUnreadableBody(t *testing.T) {
+	for _, body := range []string{`not json`, `null`, `["2026-11-29T10:00:00Z"]`} {
+		t.Run(body, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				writeJSON(w, http.StatusOK, body)
+			}))
+			defer srv.Close()
+			c, _ := newTestClient(t, srv, testServiceKey)
+
+			_, err := c.fetchState(context.Background())
+			if err == nil || !strings.Contains(err.Error(), "receiver state request returned an unreadable body") {
+				t.Fatalf("err = %v, want an unreadable body error", err)
+			}
+		})
+	}
+}
 
 func TestUploadSendsBodyAndReadsCounts(t *testing.T) {
 	var gotBody map[string]any

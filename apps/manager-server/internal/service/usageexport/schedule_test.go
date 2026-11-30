@@ -14,7 +14,8 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/testutil"
 )
 
-// memStore is a goroutine-safe settingsStore held in memory.
+// memStore is a goroutine-safe settingsStore held in memory. Like the SQLite
+// repository, its state methods fail on a done context.
 type memStore struct {
 	mu       sync.Mutex
 	settings appmodel.UsageExportSettings
@@ -39,13 +40,19 @@ func (m *memStore) SaveUsageExportSettings(_ context.Context, settings appmodel.
 	return nil
 }
 
-func (m *memStore) LoadUsageExportState(context.Context) ([]byte, error) {
+func (m *memStore) LoadUsageExportState(ctx context.Context) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append([]byte(nil), m.state...), nil
 }
 
-func (m *memStore) SaveUsageExportState(_ context.Context, data []byte) error {
+func (m *memStore) SaveUsageExportState(ctx context.Context, data []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.state = append([]byte(nil), data...)
@@ -411,10 +418,43 @@ func TestTriggerWithoutRunCompletesAndRecordsStatus(t *testing.T) {
 				status.LastRun == nil || status.LastRun.Trigger != TriggerManual || status.LastRun.Hours != 7 {
 				t.Fatalf("status = %+v / %+v", status, status.LastRun)
 			}
-			if got := f.ticks.got(); len(got) != 0 {
-				t.Fatalf("a manual run touched the schedule: %v", got)
-			}
 		})
+	}
+}
+
+func TestManualRunDoesNotMoveTheSchedule(t *testing.T) {
+	f := newScheduleFixture(t, nil, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f.startLoop(t, ctx)
+
+	f.ticks.tick(t) // the first scheduled run starts at runNow
+	f.waitRuns()
+
+	f.clock.set(runNow.Add(2 * time.Minute))
+	if err := f.svc.Trigger(context.Background(), ""); err != nil {
+		t.Fatalf("trigger: %v", err)
+	}
+	f.waitRuns()
+	if n := f.rcv.stateRequests(); n != 2 {
+		t.Fatalf("%d runs, want the scheduled and the manual one", n)
+	}
+
+	f.clock.set(runNow.Add(4*time.Minute + 59*time.Second))
+	f.ticks.tick(t)
+	f.waitRuns()
+	if n := f.rcv.stateRequests(); n != 2 {
+		t.Fatalf("a manual run made the schedule due early: %d runs", n)
+	}
+
+	f.clock.set(runNow.Add(5 * time.Minute))
+	f.ticks.tick(t)
+	f.waitRuns()
+	if n := f.rcv.stateRequests(); n != 3 {
+		t.Fatalf("the interval counts from the last scheduled start, not the manual run: %d runs, want 3", n)
+	}
+	if run := f.status(t).LastRun; run == nil || run.Trigger != TriggerSchedule {
+		t.Fatalf("last run = %+v, want a scheduled one", run)
 	}
 }
 
@@ -542,20 +582,16 @@ func TestServiceSettingsSaveAndStatus(t *testing.T) {
 		t.Fatalf("status = %+v, %v", status, err)
 	}
 
-	saved, err := svc.SaveSettings(ctx, SettingsInput{
+	if err := svc.SaveSettings(ctx, SettingsInput{
 		Enabled:         true,
 		ReceiverBaseURL: "https://billing.example.com/",
 		ServiceKey:      testServiceKey,
 		Source:          "cpa-main",
 		IntervalMinutes: intPtr(15),
-	})
-	if err != nil {
+	}); err != nil {
 		t.Fatalf("save: %v", err)
 	}
 	want := SettingsView{Enabled: true, ReceiverBaseURL: "https://billing.example.com", ServiceKeyConfigured: true, Source: "cpa-main", IntervalMinutes: 15}
-	if saved != want {
-		t.Fatalf("saved view = %+v, want %+v", saved, want)
-	}
 	if view, err := svc.Settings(ctx); err != nil || view != want {
 		t.Fatalf("reloaded view = %+v, %v", view, err)
 	}
@@ -565,7 +601,7 @@ func TestServiceSettingsSaveAndStatus(t *testing.T) {
 	}
 
 	// An empty key keeps the stored one.
-	if _, err := svc.SaveSettings(ctx, SettingsInput{Enabled: true, ReceiverBaseURL: "https://billing.example.com/v2", Source: "cpa-main"}); err != nil {
+	if err := svc.SaveSettings(ctx, SettingsInput{Enabled: true, ReceiverBaseURL: "https://billing.example.com/v2", Source: "cpa-main"}); err != nil {
 		t.Fatalf("save without a key: %v", err)
 	}
 	if stored, _, _ := db.Settings.LoadUsageExportSettings(ctx); stored.ServiceKey != testServiceKey {
@@ -573,7 +609,7 @@ func TestServiceSettingsSaveAndStatus(t *testing.T) {
 	}
 
 	// A rejected change leaves the stored settings alone.
-	_, err = svc.SaveSettings(ctx, SettingsInput{Enabled: true, ReceiverBaseURL: "https://other.example.com", Source: "cpa-main"})
+	err = svc.SaveSettings(ctx, SettingsInput{Enabled: true, ReceiverBaseURL: "https://other.example.com", Source: "cpa-main"})
 	var settingsErr *SettingsError
 	if !errors.As(err, &settingsErr) || settingsErr.Code != CodeServiceKeyRequiredForNewReceiver {
 		t.Fatalf("changed origin without a key: %v", err)

@@ -48,12 +48,10 @@ func formatGeneratedAt(t time.Time) string {
 func chunkUploads(buckets []uploadBucket) []uploadRequest {
 	var requests []uploadRequest
 	current := uploadRequest{Buckets: []uploadBucket{}}
-	completed := false
 
 	flush := func() {
 		requests = append(requests, current)
 		current = uploadRequest{Buckets: []uploadBucket{}}
-		completed = false
 	}
 
 	type flatRow struct {
@@ -90,10 +88,10 @@ func chunkUploads(buckets []uploadBucket) []uploadRequest {
 
 		current.Checkpoint = bucket.Bucket
 		current.checkpointReadAt = bucket.ReadAt
-		completed = true
 	}
 
-	if current.RowCount > 0 || completed {
+	// A request with rows or a checkpoint is still unsent.
+	if current.RowCount > 0 || current.Checkpoint != "" {
 		flush()
 	}
 	return requests

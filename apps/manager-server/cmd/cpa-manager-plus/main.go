@@ -360,11 +360,13 @@ func serveHTTPServer(server *http.Server, listener net.Listener, stop context.Ca
 	stop()
 }
 
-type codexInspectionStopper interface {
+// boundedStopper is a background worker that is stopped on shutdown within a
+// grace period.
+type boundedStopper interface {
 	StopAndWait(context.Context) error
 }
 
-func stopCodexInspectionWorker(stopper codexInspectionStopper, timeout time.Duration) {
+func stopCodexInspectionWorker(stopper boundedStopper, timeout time.Duration) {
 	if stopper == nil {
 		return
 	}
@@ -384,14 +386,7 @@ func stopCodexInspectionWorker(stopper codexInspectionStopper, timeout time.Dura
 // stopUsageExportService cancels an in-flight usage export run and waits for
 // it to record its outcome, bounded by timeout. A run still busy after that is
 // abandoned: the next start resumes from the receiver's cursor.
-type usageExportStopper interface {
-	StopAndWait(context.Context) error
-}
-
-func stopUsageExportService(stopper usageExportStopper, timeout time.Duration) {
-	if stopper == nil {
-		return
-	}
+func stopUsageExportService(stopper boundedStopper, timeout time.Duration) {
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), timeout)
 	err := stopper.StopAndWait(shutdownCtx)
 	cancelShutdown()

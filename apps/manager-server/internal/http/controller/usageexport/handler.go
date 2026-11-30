@@ -81,7 +81,7 @@ func (h *Handler) save(w http.ResponseWriter, r *http.Request, svc *usageexports
 		writeError(w, http.StatusBadRequest, codeInvalidRequest, "invalid request body")
 		return
 	}
-	if _, err := svc.SaveSettings(r.Context(), input); err != nil {
+	if err := svc.SaveSettings(r.Context(), input); err != nil {
 		var settingsErr *usageexportsvc.SettingsError
 		if errors.As(err, &settingsErr) {
 			writeError(w, http.StatusBadRequest, settingsErr.Code, settingsErr.Error())

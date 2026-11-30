@@ -65,7 +65,7 @@ function formFromSettings(settings: UsageExportSettings): FormState {
     serviceKey: '',
     clearKey: false,
     source: settings.source,
-    interval: String(settings.interval_minutes || DEFAULT_INTERVAL_MINUTES),
+    interval: String(settings.interval_minutes),
   };
 }
 
@@ -153,9 +153,16 @@ export function UsageExportPage() {
   const [runFrom, setRunFrom] = useState('');
   const [starting, setStarting] = useState(false);
   const [runError, setRunError] = useState('');
+  // Bumped by every failed read so the poll timer re-arms: a failure changes
+  // no data.
+  const [readFailures, setReadFailures] = useState(0);
   const titleRef = useRef<HTMLHeadingElement>(null);
   const formLoaded = useRef(false);
-  const sequence = useRef(0);
+  // Only the latest read may apply its answer.
+  const reads = useRef(0);
+  // Bumped when the page leaves or the server changes; a save or run start
+  // applies its answer only within the session it started in.
+  const session = useRef(0);
 
   useEffect(() => {
     titleRef.current?.focus({ preventScroll: true });
@@ -174,37 +181,48 @@ export function UsageExportPage() {
 
   const refresh = useCallback(async () => {
     if (!available) return;
-    const request = ++sequence.current;
+    const request = ++reads.current;
     try {
       const next = await getUsageExport(base, managementKey);
-      if (request !== sequence.current) return;
+      if (request !== reads.current) return;
       apply(next, false);
       setLoadError('');
     } catch (error) {
-      if (request !== sequence.current) return;
+      if (request !== reads.current) return;
       setLoadError(toRequestError(error).message);
+      setReadFailures((count) => count + 1);
     }
   }, [available, base, managementKey, apply]);
+
+  // Applies the answer of a save or a run start. It is newer than any read
+  // still in flight, so those reads are dropped.
+  const applyChange = (started: number, next: UsageExportState, resetForm: boolean) => {
+    if (started !== session.current) return;
+    reads.current += 1;
+    apply(next, resetForm);
+  };
 
   useEffect(() => {
     if (!available) return;
     void refresh();
     return () => {
       // Drop answers that arrive after the page left or the server changed.
-      sequence.current += 1;
+      reads.current += 1;
+      session.current += 1;
     };
   }, [available, refresh]);
 
   useHeaderRefresh(refresh, available);
 
-  // While a run is in progress, re-read the status; every answer re-arms the
-  // timer, and it stops once the server reports the run finished.
+  // While a run is in progress, re-read the status; every answer or failed
+  // read re-arms the timer, and it stops once the server reports the run
+  // finished.
   const running = !!data?.status.running;
   useEffect(() => {
     if (!available || !running) return;
     const timer = setTimeout(() => void refresh(), USAGE_EXPORT_POLL_INTERVAL_MS);
     return () => clearTimeout(timer);
-  }, [available, running, data, refresh]);
+  }, [available, running, data, readFailures, refresh]);
 
   const update = (patch: Partial<FormState>) => {
     setForm((old) => ({ ...old, ...patch }));
@@ -213,13 +231,15 @@ export function UsageExportPage() {
 
   const save = async (event?: FormEvent) => {
     event?.preventDefault();
-    if (!available || saving) return;
+    // A save and a run start answer with the whole state; one at a time, so
+    // the older answer never lands last.
+    if (!available || saving || starting) return;
     setSaving(true);
     setSaveError(null);
-    const request = ++sequence.current;
+    const started = session.current;
     try {
       const next = await saveUsageExport(base, managementKey, toSettingsInput(form));
-      if (request === sequence.current) apply(next, true);
+      applyChange(started, next, true);
       showNotification(t('usage_export.saved'), 'success');
     } catch (error) {
       setSaveError(toRequestError(error));
@@ -232,13 +252,13 @@ export function UsageExportPage() {
   const fromInvalid = runFrom.trim() !== '' && !fromBucket;
 
   const sendNow = async () => {
-    if (!available || starting || running || fromInvalid) return;
+    if (!available || saving || starting || running || fromInvalid) return;
     setStarting(true);
     setRunError('');
-    const request = ++sequence.current;
+    const started = session.current;
     try {
       const next = await runUsageExport(base, managementKey, fromBucket ?? undefined);
-      if (request === sequence.current) apply(next, false);
+      applyChange(started, next, false);
       showNotification(t('usage_export.run_started'), 'success');
     } catch (error) {
       setRunError(toRequestError(error).message);
@@ -256,7 +276,7 @@ export function UsageExportPage() {
   const formatTime = (value: string | null | undefined) => {
     if (!value) return t('usage_export.never');
     const date = new Date(value);
-    return Number.isFinite(date.getTime()) && date.getUTCFullYear() > 1
+    return Number.isFinite(date.getTime())
       ? formatDateTime(date, i18n.language)
       : t('usage_export.never');
   };
@@ -413,7 +433,7 @@ export function UsageExportPage() {
                 </p>
               )}
               <div className={styles.actions}>
-                <Button type="submit" loading={saving} disabled={formDisabled}>
+                <Button type="submit" loading={saving} disabled={formDisabled || starting}>
                   {t(saving ? 'usage_export.saving' : 'usage_export.save')}
                 </Button>
               </div>
@@ -519,7 +539,7 @@ export function UsageExportPage() {
                 variant="secondary"
                 onClick={() => void sendNow()}
                 loading={starting}
-                disabled={!data || starting || running || fromInvalid}
+                disabled={!data || saving || starting || running || fromInvalid}
               >
                 {t(starting || running ? 'usage_export.sending' : 'usage_export.send_now')}
               </Button>

@@ -298,6 +298,8 @@ data.key
 
 CPA connections saved through setup or the panel are encrypted with `data.key` before being written to SQLite. If `data.key` is lost, the encrypted CPA Management Key cannot be recovered and the CPA connection must be saved again.
 
+The [usage export](../operations/usage-export.md) service key is encrypted with `data.key` too. If `data.key` is lost or replaced, the usage export page shows the service key as unreadable, and the export does not run until the key is entered again there.
+
 After a successful one-click import, the CPA Management Key is stored in the encrypted SQLite configuration; back up `data.key` together with SQLite. The installer's temporary `secrets/cpa-management-key` is normally removed, but may remain after a failed upgrade or skipped execution for a retry. Manual env/secret deployments must still back up their matching secret files together with the data directory.
 
 ## 401 From Manager Server
@@ -384,6 +386,8 @@ If `Disable Panel Auto Updates` is enabled, CPA only downloads the panel again w
 ## Does CPAMP Upload Data?
 
 No telemetry is uploaded. CPAMP does not include analytics SDKs and does not require a cloud account. By default it connects only to the CPA Gateway you configure; optional features such as model price sync, OAuth, and provider checks call external services only when you explicitly configure or trigger them.
+
+[Usage export](../operations/usage-export.md) is off by default. When it is enabled or run manually, it sends hourly usage totals per API key hash (calls, tokens, and estimated cost per model) to the billing receiver you configured. Raw API keys and request content are never sent.
 
 ## Does The Demo Site Connect To A Real Backend?
 

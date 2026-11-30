@@ -48,8 +48,6 @@ type Service struct {
 	after func(d time.Duration) <-chan time.Time
 	// initialDelay is waited before the first scheduled tick.
 	initialDelay time.Duration
-	// requestTimeout bounds every attempt of every receiver request.
-	requestTimeout time.Duration
 
 	// baseCtx is the context of every run, scheduled or manual, so a run
 	// never depends on Run having started. StopAndWait cancels it.
@@ -72,16 +70,15 @@ type Service struct {
 func New(store settingsStore, analytics analyticsSource) *Service {
 	baseCtx, cancel := context.WithCancel(context.Background())
 	return &Service{
-		baseCtx:        baseCtx,
-		cancelBase:     cancel,
-		store:          store,
-		analytics:      analytics,
-		httpClient:     &http.Client{},
-		now:            time.Now,
-		sleep:          sleepContext,
-		after:          time.After,
-		initialDelay:   defaultInitialDelay,
-		requestTimeout: defaultRequestTimeout,
+		baseCtx:      baseCtx,
+		cancelBase:   cancel,
+		store:        store,
+		analytics:    analytics,
+		httpClient:   &http.Client{},
+		now:          time.Now,
+		sleep:        sleepContext,
+		after:        time.After,
+		initialDelay: defaultInitialDelay,
 	}
 }
 
@@ -124,9 +121,6 @@ func (s *Service) export(ctx context.Context, settings appmodel.UsageExportSetti
 	}
 	client.sleep = s.sleep
 	client.now = s.now
-	if s.requestTimeout > 0 {
-		client.timeout = s.requestTimeout
-	}
 
 	state, err := client.fetchState(ctx)
 	if err != nil {
