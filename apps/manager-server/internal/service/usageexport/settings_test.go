@@ -279,6 +279,7 @@ func TestViewSettingsNeverCarriesTheKey(t *testing.T) {
 type stateStore struct {
 	data    []byte
 	loadErr error
+	saveErr error
 }
 
 func (s *stateStore) LoadUsageExportSettings(context.Context) (appmodel.UsageExportSettings, bool, error) {
@@ -289,6 +290,9 @@ func (s *stateStore) SaveUsageExportSettings(context.Context, appmodel.UsageExpo
 }
 func (s *stateStore) LoadUsageExportState(context.Context) ([]byte, error) { return s.data, s.loadErr }
 func (s *stateStore) SaveUsageExportState(_ context.Context, data []byte) error {
+	if s.saveErr != nil {
+		return s.saveErr
+	}
 	s.data = data
 	return nil
 }
