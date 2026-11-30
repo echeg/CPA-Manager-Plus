@@ -150,13 +150,13 @@
 ## Implementation Steps
 
 ### Task 1: Hour-bucket math and window planning
-- [ ] create package `apps/manager-server/internal/service/usageexport` with `window.go`: `floorToHour`, `formatBucket` (`2026-11-29T11:00:00Z`), `parseHourBucket` (hour-aligned ISO instant with `Z` or an offset; rejects anything else)
-- [ ] add the constants from Technical Details (lookback 6 h, catch-up cap 14 days, 400-day receiver limit)
-- [ ] implement `planBuckets(now, latestBucket, from)` returning the bucket list (oldest first, up to the current hour inclusive) and the first skipped bucket when the cap cut the range, per "Window" in Technical Details
-- [ ] return a typed error for a `from` in the future, a `from` at or beyond 400 days, and a malformed `latestBucket`
-- [ ] write table tests for the formatting and parsing helpers (valid forms, offsets, non-hour-aligned, garbage)
-- [ ] write table tests for `planBuckets` with the script's cases: no cursor, recent cursor, older cursor, stale cursor capped with the first skipped hour, `from` override not capped, the three error cases
-- [ ] run `cd apps/manager-server && go test ./internal/service/usageexport/...` - must pass before task 2
+- [x] create package `apps/manager-server/internal/service/usageexport` with `window.go`: `floorToHour`, `formatBucket` (`2026-11-29T11:00:00Z`), `parseHourBucket` (hour-aligned ISO instant with `Z` or an offset; rejects anything else)
+- [x] add the constants from Technical Details (lookback 6 h, catch-up cap 14 days, 400-day receiver limit)
+- [x] implement `planBuckets(now, latestBucket, from)` returning the bucket list (oldest first, up to the current hour inclusive) and the first skipped bucket when the cap cut the range, per "Window" in Technical Details
+- [x] return a typed error for a `from` in the future, a `from` at or beyond 400 days, and a malformed `latestBucket`
+- [x] write table tests for the formatting and parsing helpers (valid forms, offsets, non-hour-aligned, garbage)
+- [x] write table tests for `planBuckets` with the script's cases: no cursor, recent cursor, older cursor, stale cursor capped with the first skipped hour, `from` override not capped, the three error cases
+- [x] run `cd apps/manager-server && go test ./internal/service/usageexport/...` - must pass before task 2
 
 ### Task 2: Map an analytics response to upload rows
 - [ ] add `mapping.go` with `toUploadModelID(model string) string` per "Long model ids" in Technical Details (UTF-16 code-unit semantics, SHA-256 over the UTF-8 bytes of the whole id)
