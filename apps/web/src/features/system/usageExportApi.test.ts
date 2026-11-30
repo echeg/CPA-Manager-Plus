@@ -43,6 +43,7 @@ const state = (): UsageExportState => ({
     last_success_at: null,
     last_error: '',
     last_run: null,
+    backfill_from: null,
   },
 });
 

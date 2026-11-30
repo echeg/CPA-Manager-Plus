@@ -417,7 +417,7 @@
     "settings": { "enabled": false, "receiver_base_url": "", "service_key_configured": false,
                   "service_key_unreadable": false, "source": "", "interval_minutes": 5 },
     "status": { "running": false, "last_finished_at": null, "last_success_at": null,
-                "last_error": "", "last_run": null }
+                "last_error": "", "last_run": null, "backfill_from": null }
   }
   ```
 - `PUT` body: `{ "enabled", "receiver_base_url", "service_key", "clear_service_key", "source", "interval_minutes" }`. Answers the same shape as `GET`.
@@ -432,9 +432,11 @@ Stored as JSON under `usage_export_state_v1`, written once per run, after it; `r
 
 `last_run`: `{ "trigger": "schedule" | "manual", "hours", "rows_sent", "rows_changed", "skipped_keys", "invalid_rows", "first_invalid_bucket", "incomplete_hours", "first_incomplete_bucket", "first_skipped_bucket" }`.
 
+`backfill_from`: the oldest hour a capped catch-up left unsent, or null. A capped run moves the receiver's cursor past the gap, so the next `last_run` no longer names it; `backfill_from` keeps the oldest such hour across runs and is cleared only by a successful manual run whose `from` is at or before it.
+
 - `last_success_at` is set when every upload of the run succeeded, also when the run had warnings.
 - `last_error` holds the sanitized failure text of the last failed run and is cleared by a successful one.
-- Warnings are not errors: skipped keys, dropped rows, incomplete hours and a capped catch-up are shown from `last_run`. The `first_*_bucket` values name the hour to pass as `from` in a manual run.
+- Warnings are not errors: skipped keys, dropped rows and incomplete hours are shown from `last_run`; a capped catch-up is shown from `backfill_from`. The `first_*_bucket` values and `backfill_from` name the hour to pass as `from` in a manual run. The run log line carries the first invalid, incomplete and skipped hours, and a capped run logs the hour to backfill from.
 
 ### Secrets
 - Settings key `usage_export_settings_v1` holds the settings JSON with `ServiceKey` in the `enc:v1:` form.

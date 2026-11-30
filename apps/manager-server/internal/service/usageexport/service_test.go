@@ -542,6 +542,104 @@ func TestRunOnceCappedCatchUp(t *testing.T) {
 	}
 }
 
+// TestRunOnceBackfillFromOutlivesLaterRuns covers the capped catch-up notice:
+// the capped run names the first skipped hour in the log and in backfill_from;
+// the next run is no longer capped (the receiver's cursor moved past the gap)
+// but backfill_from stays; a manual run that starts later or fails keeps it;
+// a successful manual run from that hour clears it.
+func TestRunOnceBackfillFromOutlivesLaterRuns(t *testing.T) {
+	logs := captureLogs(t)
+	clock := newFakeClock(runNow)
+	rcv := newFakeReceiver(t)
+	rcv.setLatest(formatBucket(floorToHour(runNow).Add(-20 * 24 * time.Hour)))
+	st := &stateStore{}
+	svc := newTestService(st, hourlyStub(windowStart, idleHours), rcv, clock)
+	skippedHour := floorToHour(runNow).Add(-20*24*time.Hour - lookback)
+	wantSkipped := formatBucket(skippedHour)
+
+	if err := svc.runOnce(context.Background(), rcv.settings(), TriggerSchedule, nil); err != nil {
+		t.Fatalf("capped run: %v", err)
+	}
+	if got := derefOr(loadStatus(t, st).BackfillFrom); got != wantSkipped {
+		t.Fatalf("backfill_from after the capped run = %s, want %s", got, wantSkipped)
+	}
+	for _, want := range []string{"first_skipped=" + wantSkipped, "backfill them with a manual run from that hour"} {
+		if !strings.Contains(logs.String(), want) {
+			t.Fatalf("the log lacks %q: %q", want, logs.String())
+		}
+	}
+
+	rcv.setLatest(formatBucket(floorToHour(runNow)))
+	if err := svc.runOnce(context.Background(), rcv.settings(), TriggerSchedule, nil); err != nil {
+		t.Fatalf("next scheduled run: %v", err)
+	}
+	state := loadStatus(t, st)
+	if state.LastRun.FirstSkippedBucket != nil || derefOr(state.BackfillFrom) != wantSkipped {
+		t.Fatalf("after an uncapped run: last_run = %+v, backfill_from = %s", state.LastRun, derefOr(state.BackfillFrom))
+	}
+
+	later := skippedHour.Add(time.Hour)
+	if err := svc.runOnce(context.Background(), rcv.settings(), TriggerManual, &later); err != nil {
+		t.Fatalf("manual run from a later hour: %v", err)
+	}
+	if got := derefOr(loadStatus(t, st).BackfillFrom); got != wantSkipped {
+		t.Fatalf("a manual run from a later hour cleared backfill_from: %s", got)
+	}
+
+	rcv.failUpload = func(w http.ResponseWriter) bool {
+		writeJSON(w, http.StatusBadRequest, `{"error":"bad"}`)
+		return true
+	}
+	if err := svc.runOnce(context.Background(), rcv.settings(), TriggerManual, &skippedHour); err == nil {
+		t.Fatal("the failing manual run succeeded")
+	}
+	if got := derefOr(loadStatus(t, st).BackfillFrom); got != wantSkipped {
+		t.Fatalf("a failed manual run cleared backfill_from: %s", got)
+	}
+
+	rcv.failUpload = nil
+	if err := svc.runOnce(context.Background(), rcv.settings(), TriggerManual, &skippedHour); err != nil {
+		t.Fatalf("manual backfill: %v", err)
+	}
+	if got := loadStatus(t, st).BackfillFrom; got != nil {
+		t.Fatalf("a successful manual run from the skipped hour kept backfill_from = %s", *got)
+	}
+}
+
+func TestNextBackfillFrom(t *testing.T) {
+	early := time.Date(2026, 3, 1, 4, 0, 0, 0, time.UTC)
+	late := early.Add(48 * time.Hour)
+	ref := func(t time.Time) *string { return bucketRef(t) }
+	at := func(t time.Time) *time.Time { return &t }
+	cases := []struct {
+		name    string
+		pending *string
+		skipped *string
+		failed  bool
+		from    *time.Time
+		want    *string
+	}{
+		{name: "nothing pending, not capped", want: nil},
+		{name: "a capped run sets it", skipped: ref(late), want: ref(late)},
+		{name: "a later skipped hour keeps the older one", pending: ref(early), skipped: ref(late), want: ref(early)},
+		{name: "an earlier skipped hour replaces it", pending: ref(late), skipped: ref(early), want: ref(early)},
+		{name: "a scheduled success keeps it", pending: ref(early), want: ref(early)},
+		{name: "a manual success from that hour clears it", pending: ref(early), from: at(early), want: nil},
+		{name: "a manual success from an earlier hour clears it", pending: ref(late), from: at(early), want: nil},
+		{name: "a manual success from a later hour keeps it", pending: ref(early), from: at(late), want: ref(early)},
+		{name: "a failed manual run keeps it", pending: ref(early), failed: true, from: at(early), want: ref(early)},
+		{name: "an unreadable stored value is dropped", pending: stringRef("yesterday"), want: nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := nextBackfillFrom(tc.pending, RunSummary{FirstSkippedBucket: tc.skipped}, tc.failed, tc.from)
+			if derefOr(got) != derefOr(tc.want) {
+				t.Fatalf("got %s, want %s", derefOr(got), derefOr(tc.want))
+			}
+		})
+	}
+}
+
 func TestRunOnceFromOverridesTheWindow(t *testing.T) {
 	clock := newFakeClock(runNow)
 	rcv := newFakeReceiver(t)

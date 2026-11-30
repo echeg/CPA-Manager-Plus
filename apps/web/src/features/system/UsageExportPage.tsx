@@ -22,6 +22,7 @@ import {
   type UsageExportSettings,
   type UsageExportSettingsInput,
   type UsageExportState,
+  type UsageExportStatus,
 } from './usageExportApi';
 import {
   bucketToDisplayHour,
@@ -100,6 +101,20 @@ interface Warning {
   bucket: string | null;
 }
 
+// Warnings of the last run, plus the capped catch-up notice, which comes from
+// backfill_from because a capped run's gap is no longer in the next last_run.
+function statusWarnings(status: UsageExportStatus, t: TFunction) {
+  const warnings = status.last_run ? runWarnings(status.last_run, t) : [];
+  if (status.backfill_from) {
+    warnings.push({
+      id: 'capped',
+      text: t('usage_export.warning_capped'),
+      bucket: status.backfill_from,
+    });
+  }
+  return warnings;
+}
+
 function runWarnings(run: UsageExportRunSummary, t: TFunction) {
   const warnings: Warning[] = [];
   if (run.skipped_keys > 0) {
@@ -121,13 +136,6 @@ function runWarnings(run: UsageExportRunSummary, t: TFunction) {
       id: 'incomplete',
       text: t('usage_export.warning_incomplete_hours', { count: run.incomplete_hours }),
       bucket: run.first_incomplete_bucket,
-    });
-  }
-  if (run.first_skipped_bucket) {
-    warnings.push({
-      id: 'capped',
-      text: t('usage_export.warning_capped'),
-      bucket: run.first_skipped_bucket,
     });
   }
   return warnings;
@@ -281,7 +289,7 @@ export function UsageExportPage() {
       : t('usage_export.never');
   };
 
-  const warnings = status?.last_run ? runWarnings(status.last_run, t) : [];
+  const warnings = status ? statusWarnings(status, t) : [];
 
   return (
     <div className={styles.page}>

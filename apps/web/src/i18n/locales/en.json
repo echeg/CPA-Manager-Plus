@@ -105,7 +105,7 @@
     "warning_skipped_keys": "{{count}} key rows were skipped because they had no valid key hash.",
     "warning_invalid_rows": "{{count}} rows were dropped because they broke the receiver contract.",
     "warning_incomplete_hours": "{{count}} hours were sent as incomplete.",
-    "warning_capped": "The catch-up was limited to 14 days; older hours were not sent.",
+    "warning_capped": "The catch-up was limited to 14 days; older hours were not sent. This notice stays until a manual run from that hour succeeds.",
     "first_hour": "First affected hour: {{hour}} UTC",
     "use_as_start": "Send from this hour",
     "send_now": "Send now",

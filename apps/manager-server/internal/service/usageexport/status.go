@@ -34,6 +34,36 @@ type storedState struct {
 	LastSuccessAt  *time.Time  `json:"last_success_at"`
 	LastError      string      `json:"last_error"`
 	LastRun        *RunSummary `json:"last_run"`
+	// BackfillFrom is the oldest hour a capped catch-up left unsent. A capped
+	// run moves the receiver's cursor past the gap, so the next run's
+	// last_run no longer names it; this value outlives later runs and is
+	// cleared only by a successful manual run that starts at or before it.
+	BackfillFrom *string `json:"backfill_from"`
+}
+
+// nextBackfillFrom returns the pending backfill hour after a run: a successful
+// run from at or before the pending hour sent it, and a capped run adds its
+// first skipped hour, keeping the oldest of the two. A stored value that is
+// not an hour is dropped.
+func nextBackfillFrom(pending *string, summary RunSummary, failed bool, from *time.Time) *string {
+	var oldest *time.Time
+	if pending != nil {
+		if hour, ok := parseHourBucket(*pending); ok {
+			oldest = &hour
+		}
+	}
+	if oldest != nil && !failed && from != nil && !from.After(*oldest) {
+		oldest = nil
+	}
+	if summary.FirstSkippedBucket != nil {
+		if hour, ok := parseHourBucket(*summary.FirstSkippedBucket); ok && (oldest == nil || hour.Before(*oldest)) {
+			oldest = &hour
+		}
+	}
+	if oldest == nil {
+		return nil
+	}
+	return bucketRef(*oldest)
 }
 
 // Status is the public status: the stored state plus whether a run is in

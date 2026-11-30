@@ -105,7 +105,7 @@
     "warning_skipped_keys": "有 {{count}} 列金鑰因缺少有效的金鑰雜湊而被略過。",
     "warning_invalid_rows": "有 {{count}} 列因不符合接收端約定而被捨棄。",
     "warning_incomplete_hours": "有 {{count}} 小時以不完整狀態傳送。",
-    "warning_capped": "補傳範圍限制為 14 天，更早的小時未傳送。",
+    "warning_capped": "補傳範圍限制為 14 天，更早的小時未傳送。在從該小時開始的手動傳送成功之前，此提示會一直顯示。",
     "first_hour": "首個受影響的小時：{{hour}} UTC",
     "use_as_start": "從此小時開始傳送",
     "send_now": "立即傳送",

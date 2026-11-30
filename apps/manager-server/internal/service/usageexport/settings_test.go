@@ -385,7 +385,7 @@ func TestLoadStateRoundTripsTheStatusShape(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, field := range []string{`"running":true`, `"last_finished_at":`, `"last_success_at":`, `"last_error":""`, `"first_incomplete_bucket":null`, `"first_skipped_bucket":null`} {
+	for _, field := range []string{`"running":true`, `"last_finished_at":`, `"last_success_at":`, `"last_error":""`, `"first_incomplete_bucket":null`, `"first_skipped_bucket":null`, `"backfill_from":null`} {
 		if !strings.Contains(string(public), field) {
 			t.Fatalf("status JSON lacks %s: %s", field, public)
 		}

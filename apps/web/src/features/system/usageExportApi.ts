@@ -35,6 +35,9 @@ export interface UsageExportStatus {
   last_success_at: string | null;
   last_error: string;
   last_run: UsageExportRunSummary | null;
+  // The oldest hour a capped catch-up left unsent. Unlike last_run it outlives
+  // later runs; a successful manual run from at or before it clears it.
+  backfill_from: string | null;
 }
 
 export interface UsageExportState {

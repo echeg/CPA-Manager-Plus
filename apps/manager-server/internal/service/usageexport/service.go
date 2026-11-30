@@ -95,11 +95,16 @@ func (s *Service) runOnce(ctx context.Context, settings appmodel.UsageExportSett
 		errText = sanitizeError(runErr.Error(), settings.ServiceKey)
 		outcome = "failed: " + errText
 	}
-	log.Printf("[usage-export] %s run: hours=%d rows_sent=%d rows_changed=%d skipped_keys=%d invalid_rows=%d incomplete_hours=%d capped=%t outcome=%s",
+	log.Printf("[usage-export] %s run: hours=%d rows_sent=%d rows_changed=%d skipped_keys=%d invalid_rows=%d first_invalid=%s incomplete_hours=%d first_incomplete=%s first_skipped=%s outcome=%s",
 		trigger, summary.Hours, summary.RowsSent, summary.RowsChanged, summary.SkippedKeys,
-		summary.InvalidRows, summary.IncompleteHours, summary.FirstSkippedBucket != nil, outcome)
+		summary.InvalidRows, bucketOrNone(summary.FirstInvalidBucket), summary.IncompleteHours,
+		bucketOrNone(summary.FirstIncompleteBucket), bucketOrNone(summary.FirstSkippedBucket), outcome)
+	if summary.FirstSkippedBucket != nil {
+		log.Printf("[usage-export] the catch-up was capped at 14 days: hours from %s were not sent; backfill them with a manual run from that hour",
+			*summary.FirstSkippedBucket)
+	}
 
-	saveErr := s.recordRun(ctx, summary, runErr != nil, errText)
+	saveErr := s.recordRun(ctx, summary, runErr != nil, errText, from)
 	if saveErr != nil {
 		log.Printf("[usage-export] saving the run status failed: %s", sanitizeError(saveErr.Error(), settings.ServiceKey))
 	}
@@ -195,7 +200,8 @@ func (r *RunSummary) addBucket(bucket uploadBucket) {
 // recordRun writes the status of a finished run. It runs on a context that
 // survives the run's cancellation, bounded by statusWriteTimeout. errText is
 // already sanitized. The previous last_success_at is kept by a failed run.
-func (s *Service) recordRun(ctx context.Context, summary RunSummary, failed bool, errText string) error {
+// from is the run's manual start hour, which may clear backfill_from.
+func (s *Service) recordRun(ctx context.Context, summary RunSummary, failed bool, errText string, from *time.Time) error {
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusWriteTimeout)
 	defer cancel()
 
@@ -209,6 +215,7 @@ func (s *Service) recordRun(ctx context.Context, summary RunSummary, failed bool
 	finishedAt := s.now().UTC()
 	state.LastFinishedAt = &finishedAt
 	state.LastRun = &summary
+	state.BackfillFrom = nextBackfillFrom(state.BackfillFrom, summary, failed, from)
 	if failed {
 		state.LastError = errText
 	} else {
@@ -226,5 +233,13 @@ func (s *Service) recordRun(ctx context.Context, summary RunSummary, failed bool
 }
 
 func bucketRef(t time.Time) *string { return stringRef(formatBucket(t)) }
+
+// bucketOrNone renders an optional hour for the run log line.
+func bucketOrNone(bucket *string) string {
+	if bucket == nil {
+		return "none"
+	}
+	return *bucket
+}
 
 func stringRef(s string) *string { return &s }

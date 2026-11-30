@@ -105,7 +105,7 @@
     "warning_skipped_keys": "有 {{count}} 行密钥因缺少有效的密钥哈希而被跳过。",
     "warning_invalid_rows": "有 {{count}} 行因不符合接收端约定而被丢弃。",
     "warning_incomplete_hours": "有 {{count}} 小时以不完整状态发送。",
-    "warning_capped": "补发范围限制为 14 天，更早的小时未发送。",
+    "warning_capped": "补发范围限制为 14 天，更早的小时未发送。在从该小时开始的手动发送成功之前，此提示会一直显示。",
     "first_hour": "首个受影响的小时：{{hour}} UTC",
     "use_as_start": "从此小时开始发送",
     "send_now": "立即发送",

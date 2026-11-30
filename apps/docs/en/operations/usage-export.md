@@ -61,6 +61,8 @@ Warnings are not errors. A run with warnings still counts as a success:
 
 Dropped rows, incomplete hours and capped catch-up name the first affected hour; **Send from this hour** fills that hour into the manual run. Skipped keys do not name an hour.
 
+Skipped keys, dropped rows and incomplete hours describe the last run only. The capped catch-up warning stays through later runs until a manual run from that hour or an earlier one succeeds. Each capped run also writes the hour to the Manager Server log.
+
 ## How A Run Works
 
 1. Manager Server asks the receiver for the last hour it has for this source name.

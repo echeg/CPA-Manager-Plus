@@ -70,6 +70,7 @@ const state = (
     last_success_at: null,
     last_error: '',
     last_run: null,
+    backfill_from: null,
     ...patch.status,
   },
 });
@@ -221,8 +222,9 @@ describe('UsageExportPage', () => {
             first_invalid_bucket: '2026-11-30T05:00:00Z',
             incomplete_hours: 1,
             first_incomplete_bucket: '2026-11-30T06:00:00Z',
-            first_skipped_bucket: '2026-11-15T04:00:00Z',
+            first_skipped_bucket: null,
           },
+          backfill_from: '2026-11-15T04:00:00Z',
         },
       })
     );
