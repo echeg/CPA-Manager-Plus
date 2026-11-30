@@ -24,36 +24,44 @@
   - Network: CPA's `proxy-url` as the model price sync does.
   - Authorization: `AuthorizeAdmin`.
 - **Verified facts**:
-  - `monitoring.Service.Analytics(ctx, Request) (Response, error)` is at `apps/manager-server/internal/service/monitoring/service.go:943`. With `Include.APIKeyStats` it fetches per-key x per-model stats (`:1190`) and builds `Response.APIKeyStats []APIKeyStatRow` (`buildAPIKeyStats`, `:3593`; row type `:744`, model rows `AccountModelStatRow` `:725`). `Filters.IncludeFailed` is a `*bool` (`:147`).
-  - One key hash can appear in several `APIKeyStatRow`s: `buildAPIKeyStats` groups by key hash + source hash + auth index + source + provider (`:3596`).
-  - No table stores cost. Every read recomputes it from the current price table (`costForAPIKeyModelStat`, `:4813`), so the same hour can cost differently after a price sync. The receiver keeps a high-water mark for this reason.
-  - No (key, hour, model) rollup exists. For a one-hour range the stats come from raw `usage_events` (`APIKeyModelStatsWithFilter`, `internal/repository/usageevent/analytics.go:2376`), which uses the index on `timestamp_ms` (`internal/repository/sqlite/derived_cleanup.go:130`).
-  - When raw events of the range were deleted and the per-key stats are not served from a derived source, the response's `Coverage.FidelityLimitations` contains `identity_metrics_require_raw_events` (`service.go:1691`).
+  - `monitoring.Service.Analytics(ctx, Request) (Response, error)` is at `apps/manager-server/internal/service/monitoring/service.go:943`. With `Include.APIKeyStats` it fetches per-key x per-model stats (`:1190`) and builds `Response.APIKeyStats []APIKeyStatRow` (`buildAPIKeyStats`, `:3593`; row type `:744`, model rows `AccountModelStatRow` `:725`).
+  - `Filters.IncludeFailed` is a `*bool` (`:147`); nil means true (`buildFilter`, `:2183-2187`). A request needs `FromMS > 0` and `FromMS < ToMS` (`:954`). `Response.GeneratedAtMS` is the real `time.Now()` taken in the same process (`:1042`).
+  - One key hash can appear in several `APIKeyStatRow`s: `buildAPIKeyStats` groups by key hash + source hash + auth index + source + provider (`:3596`). Inside one row the models are unique, and `Models` is never empty: an empty model name is stored under `"-"` (`addAccountModelStat`, `:3951-3954`). So a model can repeat only across merged rows of one key hash, and the Node script received `"-"` for an empty model too.
+  - The order of `APIKeyStats` rows is not deterministic for ties: rows are collected from a map and sorted only by last seen time, calls and cost (`:3652-3671`).
+  - Per-key stats are served projection-first: `apiKeyModelStatsWithSource` asks the derived reader before the raw query (`:2377-2383`). For a one-hour range the reader goes to `mergeProjectedAPIKeyStats`, which reads the event projection plus the not yet projected raw tail (`internal/repository/usagemonitoring/stats_read.go:122-153`, `:239-243`). Raw `usage_events` alone (`APIKeyModelStatsWithFilter`, `internal/repository/usageevent/analytics.go:2376`) is read only when the projection is unavailable.
+  - Consequently `Coverage.FidelityLimitations` contains `identity_metrics_require_raw_events` (`service.go:1687-1691`) only on that fallback, when raw events of the range were also deleted. The `incomplete` flag is therefore rare in production.
+  - No table stores cost. Every read recomputes it from the current price table (`costForAPIKeyModelStat`, `:4813`); a model without a price costs 0 (`internal/service/pricing/cost.go:217`). The same hour can cost differently after a price sync. The receiver keeps a high-water mark for this reason and raises its own signal for rows with tokens and zero cost.
   - `api_key_hash` is lowercase hex `sha256(strings.TrimSpace(apiKey))`, unsalted (`hashString`, `internal/usage/event.go:1317`). It equals the receiver's `keyHash`.
-  - `settings(key text primary key, value text not null, updated_at_ms integer not null)`; values are JSON under versioned keys. This feature needs no new table and no schema change.
-  - `security.Protector` (AES-256-GCM, stored form `enc:v1:<nonce>:<ct>`) is held only by `setting.repository` (`internal/repository/setting/repository.go:36-46`); the existing use is `protectManagerConfig` / `unprotectManagerConfig` (`:400-422`). In production the protector always exists (`internal/app/app.go:38-42`). `testutil.NewStore` opens the store without one, and the protect helpers then pass values through as plaintext.
+  - `settings(key text primary key, value text not null, updated_at_ms integer not null)`; values are JSON under versioned keys. This feature needs no new table and no schema change. `setting.Repository` has one implementation and a shared `upsertSetting` helper (`internal/repository/setting/repository.go:187`); `Store.Settings` is exported (`internal/store/store.go:148`).
+  - `security.Protector` (AES-256-GCM, stored form `enc:v1:<nonce>:<ct>`) is held only by `setting.repository` (`repository.go:36-46`); the existing use is `protectManagerConfig` / `unprotectManagerConfig` (`:400-422`). In production the protector always exists (`internal/app/app.go:38-42`). `testutil.NewStore` opens the store without one, and the protect helpers then pass values through as plaintext.
+  - The startup guard refuses to start without the data key only when an encrypted CPA connection exists (`internal/repository/sqlite/data_key_guard.go:22-42`). Otherwise a new data key is created silently, and `UnprotectString` then fails on values encrypted with the old one (`internal/security/security.go:169`).
   - `ManagerConfig` is the wrong home: `managerconfig.Service.Update` re-validates the CPA connection (`internal/service/managerconfig/service.go:112`, `:128`, `:144`), `Get` calls CPA (`:58`, `:65`), and the leftover `ExternalUsageService` field is force-cleared on every merge (`:332-333`).
-  - The update check is the structural precedent: `Run(ctx)` timer loop (`internal/service/updatecheck/service.go:327`), a mutex against overlap and status persisted as JSON in `settings` (`:226-256`), started with `go serverApp.AppContext().UpdateCheckService.Run(ctx)` (`cmd/cpa-manager-plus/main.go:268`). Other workers start in the "[startup] starting background workers" block (`main.go:276-291`).
-  - Services are fields on `app.Context` (`internal/app/context.go:47-76`), built in the struct literal at `:167-203`.
-  - `/usage-service/*` routes are registered directly on the mux (`internal/http/router/router.go:48-58`). Anything unmatched under `/v0/management/` is proxied to CPA (`:129`). Auth is called inside each controller (`middleware.AuthorizePanel`, `internal/http/middleware/auth.go:34`; used by `internal/http/controller/updatecheck/handler.go:16`).
-  - Logging is plain `log.Printf` with a tag prefix. gofmt is not enforced by CI and some existing files fail it.
-  - Web: Manager Server calls use axios with `Authorization: Bearer <key>`; the small-client precedent is `apps/web/src/features/system/managerUpdateApi.ts`. Base and key come from `usePanelFeatureAvailability()` and `useAuthStore(s => s.managementKey)` (`apps/web/src/features/system/ManagerUpdates.tsx:53-58`, with the demo guard at `:57`). Locales are flat JSON files `apps/web/src/i18n/locales/{en,ru,zh-CN,zh-TW}.json`.
+  - Loop precedents: the update check is a `Run(ctx)` timer loop with status persisted as JSON in `settings` (`internal/service/updatecheck/service.go:226-256`, `:327`), started with `go serverApp.AppContext().UpdateCheckService.Run(ctx)` (`cmd/cpa-manager-plus/main.go:268`). The codex inspection worker is the precedent for a user-set interval: a 30 s ticker that asks whether a run is due (`internal/worker/codex_inspection_worker.go:86-99`).
+  - Startup and shutdown: the HTTP server serves from `main.go:267`; other workers start in the "[startup] starting background workers" block (`:276-291`), after `db.RunDerivedStartupMaintenance`, which can take long. On shutdown only selected workers are waited for (`:332-349`), through bounded helpers like `stopCodexInspectionWorker` (`:365-379`); `db.Close()` is deferred.
+  - Services are fields on `app.Context` (`internal/app/context.go:47-76`), built in the struct literal at `:167-203`; `MonitoringService` is created inline at `:185`, while `managerConfigService` is hoisted into a local variable first (`:146`).
+  - `/usage-service/*` routes are registered directly on the mux (`internal/http/router/router.go:48-58`); an unregistered `/usage-service/...` path answers 404. Auth is called inside each controller (`middleware.AuthorizePanel`, `internal/http/middleware/auth.go:34`; used by `internal/http/controller/updatecheck/handler.go:16`).
+  - Endpoint tests live in `internal/httpapi` (`update_check_test.go:12-35`), built with `newTestHandler` (`server_test.go:27`), which builds the whole app and never calls any `Run`. A test in a controller package cannot import `httpapi` (import cycle), but it can build `&app.Context{...}` by hand.
+  - Logging is plain `log.Printf` with a tag prefix. gofmt is not enforced by CI and some existing files fail it. The module is on Go 1.26, so `context.WithoutCancel` is available.
+  - Web: Manager Server calls use axios with `Authorization: Bearer <key>`; the small-client precedent is `apps/web/src/features/system/managerUpdateApi.ts`. Base and key come from `usePanelFeatureAvailability()` and `useAuthStore(s => s.managementKey)` (`apps/web/src/features/system/ManagerUpdates.tsx:53-58`, with the demo guard at `:57`). Locales are nested JSON files `apps/web/src/i18n/locales/{en,ru,zh-CN,zh-TW}.json` with one top-level object per feature (for example `manager_updates`).
+  - Docs: `tests/docsContentIntegrity.test.mjs:44-66` requires the Chinese and English page sets to match and every sidebar link to resolve; it runs under `npm run test:repo` (`package.json:35`). `npm run docs:build` exists (`package.json:26`).
   - Collector status is in memory only; collection gaps are not recorded. Filed as `docs/backlog/collector-gaps-not-recorded.md`. Out of scope.
 
 ## Context (from discovery)
 - Server files:
   - `apps/manager-server/internal/service/monitoring/service.go`: `Request` (`:117`), `Filters.IncludeFailed` (`:147`), `Include.APIKeyStats` (`:169`), `Response` (`:196`), `AnalyticsCoverage` (`:223`), `AccountModelStatRow` (`:725`), `APIKeyStatRow` (`:744`), `Analytics` (`:943`)
   - `apps/manager-server/internal/service/updatecheck/service.go`: the loop and status precedent
+  - `apps/manager-server/internal/worker/codex_inspection_worker.go`: tick-and-due precedent, `StopAndWait`
   - `apps/manager-server/internal/repository/setting/repository.go`: `Repository` interface (`:20-34`), `upsertSetting` (`:187`), protect helpers (`:375-422`)
-  - `apps/manager-server/internal/repository/setting/update_check.go` and `internal/store/update_check.go`: plaintext JSON state precedent
-  - `apps/manager-server/internal/store/store.go:165-176`: `Store.New` wiring of `Settings`
-  - `apps/manager-server/internal/app/context.go`, `cmd/cpa-manager-plus/main.go`: wiring and worker start
+  - `apps/manager-server/internal/store/store.go:148`, `:165-176`: `Store.Settings`
+  - `apps/manager-server/internal/app/context.go`, `cmd/cpa-manager-plus/main.go`: wiring, worker start, shutdown
   - `apps/manager-server/internal/http/router/router.go`, `internal/http/controller/updatecheck/handler.go`: route and controller precedent
-  - `apps/manager-server/internal/testutil/`: `NewConfig`, `NewStore`, `EnsureAdminCredential`, `Request`, `DecodeJSON`, `RequireStatus`
-  - `apps/manager-server/internal/service/monitoring/service_test.go`: how tests insert events (`db.InsertEvents(ctx, []usage.Event{...})`, e.g. `:164`, `:370`)
+  - `apps/manager-server/internal/httpapi/update_check_test.go`, `server_test.go`: endpoint test precedent
+  - `apps/manager-server/internal/testutil/`: `NewConfig`, `NewStore`, `EnsureAdminCredential`, `AdminKey`, `Request`, `DecodeJSON`, `RequireStatus`
+  - `apps/manager-server/internal/service/monitoring/service_test.go`: how tests seed prices (`db.SaveModelPrices`, `:159`) and insert events (`db.InsertEvents(ctx, []usage.Event{...})`, `:164`, `:370`); its helpers are unexported, so the new package needs its own
 - Web files:
-  - `apps/web/src/features/system/`: `ManagerUpdatePage.tsx` (status and action precedent, `:182-244`), `ManagerUpdates.tsx`, `managerUpdateApi.ts`, `SystemPage.tsx` (link to `/system/updates` at `:300-306`)
+  - `apps/web/src/features/system/`: `ManagerUpdatePage.tsx` (status and action precedent, `:182-244`), `ManagerUpdatePage.test.tsx` (mocks at `:19-22`), `ManagerUpdates.tsx`, `managerUpdateApi.ts`, `SystemPage.tsx` (link to `/system/updates` at `:300-306`)
   - `apps/web/src/features/config/components/ManagerConfigPanel.tsx:125-201`: secret field with a "configured" badge, `ToggleSwitch` (`:219-225`)
+  - `apps/web/src/components/common/DatabaseMaintenanceBanner.test.tsx:5-8`: importing the four locale files in a test
   - `apps/web/src/pages/ManagerUpdatePage.tsx`, `apps/web/src/router/MainRoutes.tsx:273-274`
   - `apps/web/src/i18n/locales/*.json`
 - Docs: `apps/docs/operations/` (Chinese) and `apps/docs/en/operations/` (English), sidebar in `apps/docs/.vitepress/config.ts` (`:48`, `:115`).
@@ -70,6 +78,7 @@
   - `npm run test`
   - `npm run build`
   - `npm run check:demo-isolation`
+  - `npm run docs:build`
 
 ## Development Approach
 - **Testing approach**: Regular (code first, then tests)
@@ -87,12 +96,12 @@
 - Run tests after each change
 - Maintain backward compatibility: the exporter is disabled by default and an upgraded instance sends nothing
 - gofmt every new or touched Go file; do not reformat unrelated files
-- Take time, sleeping and the HTTP client as injected dependencies so no test waits on a real clock or the network
+- Take the clock, the tick source, sleeping and the HTTP client as injected dependencies. No test may call `time.Sleep`, wait on a real timer or use the network
 
 ## Testing Strategy
 - **Unit tests**: required for every task (see Development Approach above)
-- **Go**: table tests for planning, mapping and chunking with the script's cases; the receiver client against `httptest`; an end-to-end run on a temp SQLite store with inserted usage events and a fake receiver
-- **Web**: vitest tests for the page and its API client, next to the source files
+- **Go**: table tests for planning, mapping and chunking with the script's cases; the receiver client against `httptest`; an end-to-end run on a temp SQLite store with seeded prices, inserted usage events and a fake receiver
+- **Web**: vitest tests for the API client and the page, next to the source files
 - **E2E tests**: the project has no UI-based e2e suite; none are added
 
 ## Progress Tracking
@@ -119,6 +128,24 @@
 - 2026-11-30 loopai-brainstorm-v2: **accepted** - UI placement: an own page `/system/usage-export` linked from the System page. Evidence: `features/system/ManagerUpdatePage.tsx:182-244`, `features/config/components/ManagerConfigPanel.tsx:125-201`, `router/MainRoutes.tsx:274`, `features/system/managerUpdateApi.ts`.
 - 2026-11-30 loopai-brainstorm-v2: **accepted** - Network: an own `http.Client` with a 60 s timeout, HTTPS only (HTTP on loopback), the script's retry policy. Evidence: `gatewayUsageExporter.mjs:513` (the receiver call); `service/updatecheck/service.go:61-67`.
 - 2026-11-30 loopai-brainstorm-v2: **accepted** - Authorization: `middleware.AuthorizePanel` for read and write, like the update-check controller. Evidence: `http/controller/updatecheck/handler.go:16`; `http/middleware/auth.go:34`.
+- 2026-11-30 grill: **accepted** - Verified facts, Technical Details ("Incomplete hours"), the docs task and Post-Completion now say per-key stats are served projection-first and that `incomplete` is rare; the exporter trusts the monitoring service's limitation marker and tests the flag with a stub - decided by grill: `service/monitoring/service.go:2377-2383`, `:1687-1691`; `repository/usagemonitoring/stats_read.go:122-153`, `:239-243`.
+- 2026-11-30 grill: **accepted** - Mapping (Task 2, Technical Details): removed the "key without models" branch, an empty model is exported as `"-"`, a model repeats only across merged rows of one key hash - decided by grill: `service/monitoring/service.go:3650`, `:3951-3954`.
+- 2026-11-30 grill: **accepted** - Mapping sorts key entries by key hash and models by upload model id so request bodies are deterministic (Task 2) - decided by grill: `service/monitoring/service.go:3652-3671` (map iteration order for ties).
+- 2026-11-30 grill: **accepted** - The service owns a base context created in `New`; `Trigger` no longer depends on `Run`; runs are tracked and `StopAndWait` joins them; the final status is written with a non-cancelled bounded context; `main.go` calls `StopAndWait` on shutdown (Tasks 6, 7, 8) - decided by grill: `cmd/cpa-manager-plus/main.go:267-291`, `:332-349`, `:365-379`; `internal/httpapi/server_test.go:27`.
+- 2026-11-30 grill: **accepted** - The loop ticks every 30 s and runs when the interval is due; the wake channel is gone and settings apply at the next tick; the tick source is injected (Task 7, Settings API) - decided by grill: `worker/codex_inspection_worker.go:86-99`; `service/updatecheck/service.go:331` (a hard-wired timer is untestable).
+- 2026-11-30 grill: **accepted** - Endpoint tests split: auth and route registration in `internal/httpapi/usage_export_test.go`, success paths in the controller package with a hand-built `app.Context`; the no-op "not proxied to CPA" test is replaced by a route-registration test (Task 8) - decided by grill: `internal/httpapi/update_check_test.go:12-35`; `http/router/router.go:129-131`, `:146`.
+- 2026-11-30 grill: **accepted** - A stored key that can no longer be decrypted loads as "not configured" with `service_key_unreadable`, so the page can replace it (Task 5, Settings API) - decided by grill: `repository/sqlite/data_key_guard.go:22-42`; `security/security.go:169`.
+- 2026-11-30 grill: **accepted** - The receiver client refuses every redirect and a URL with userinfo (Task 4) - decided by grill: `service/updatecheck/service.go:61-67` (the existing outbound client restricts redirects).
+- 2026-11-30 grill: **accepted** - One sanitizer for every error text that is stored or logged, redacting with the run's own key before truncation (Tasks 4, 6) - decided by grill: `service/updatecheck/service.go:31`, `:245-249` (errors are persisted verbatim in the precedent).
+- 2026-11-30 grill: **accepted** - Read time of an hour is the injected clock taken just before the analytics call; `analyticsReadMs` and its clamp are dropped (Task 3, Chunking) - decided by grill: `service/monitoring/service.go:1042` (same process, no clock skew).
+- 2026-11-30 grill: **accepted** - The analytics request leaves `Filters.IncludeFailed` nil and a test asserts failed calls are exported (Technical Details, Task 6) - decided by grill: `service/monitoring/service.go:147`, `:2183-2187`, `:954`.
+- 2026-11-30 grill: **accepted** - Persistence: settings and status are four methods on `setting.Repository` using `upsertSetting`; no free functions and no `Store` wrappers (Task 5) - decided by grill: `repository/setting/repository.go:187`; `store/store.go:148`.
+- 2026-11-30 grill: **accepted** - Status trimmed to what the page shows and written once per run (Task 6, Status) - decided by grill: the Overview's readout (last success, last error, warnings).
+- 2026-11-30 grill: **accepted** - Tests tightened: contract test decodes into an independent strict struct; per-attempt timeout is a client field; oversized response body; failing status write; corrupt stored status; end-to-end fixture with seeded prices, hour boundaries, failed calls, merged identities, the `"-"` model and a key-less event (Tasks 3, 4, 5, 6) - decided by grill: `service/monitoring/service_test.go:159`, `:5018-5030`; `repository/usageevent/analytics.go:2972`.
+- 2026-11-30 grill: **accepted** - The panel task is split into "API client and locales" (Task 9) and "page, route and link" (Task 10); locale files are nested and the parity test compares flattened key paths (Tasks 9, 10) - decided by grill: `i18n/locales/en.json:2`; `components/common/DatabaseMaintenanceBanner.test.tsx:5-8`; `features/system/ManagerUpdatePage.test.tsx:19-22`.
+- 2026-11-30 grill: **accepted** - The docs task runs `npm run test:repo` and `npm run docs:build`, and the docs name three more limitations: historical imports outside the lookback, price recomputation, unpriced models (Task 12, Validation commands) - decided by grill: `tests/docsContentIntegrity.test.mjs:44-66`; `package.json:26`, `:35`; `service/usage/service.go:92-115`; `service/pricing/cost.go:217`.
+- 2026-11-30 grill: **accepted** - Wiring: hoist `monitoringsvc.New(...)` into a local variable and pass it to both services (Task 8) - decided by grill: `app/context.go:146`, `:185`.
+- 2026-11-30 grill: **accepted** - Changing the receiver origin (scheme, host or port) requires the service key to be submitted again; a save that keeps the stored key for a new origin is rejected (Task 5, Settings API, Task 10).
 
 ## Implementation Steps
 
@@ -134,75 +161,88 @@
 ### Task 2: Map an analytics response to upload rows
 - [ ] add `mapping.go` with `toUploadModelID(model string) string` per "Long model ids" in Technical Details (UTF-16 code-unit semantics, SHA-256 over the UTF-8 bytes of the whole id)
 - [ ] add the upload row types (`uploadModelRow`, `uploadKeyEntry`, `uploadBucket`) with the exact JSON field names of the contract
-- [ ] implement `toUploadBucket(bucket string, stats []monitoring.APIKeyStatRow, limitations []string)` per "Mapping" in Technical Details: merge rows of one key hash, sum a repeated model, the empty-model row for a key without models but with usage, skip and count keys without a 64-hex hash, drop and count invalid rows without bringing a dropped key+model back, set `incomplete`
+- [ ] implement `toUploadBucket(bucket string, stats []monitoring.APIKeyStatRow, limitations []string)` per "Mapping" in Technical Details: merge rows of one key hash, sum a model that repeats across the merged rows, skip and count keys without a 64-hex hash, drop and count invalid rows without bringing a dropped key+model back, set `incomplete`
+- [ ] sort the result: key entries by key hash, models by upload model id (byte order), so equal inputs give equal request bodies
 - [ ] write tests for `toUploadModelID` against the golden values in Technical Details (unchanged at 200 units, ASCII, CJK, astral with the dropped high surrogate, mixed)
-- [ ] write table tests for `toUploadBucket` with the script's cases: several models, key without models, repeated model summed, invalid hash skipped, no stats is an idle hour, incomplete flag kept with rows, invalid cost variants (NaN, Inf, negative, above 10000), invalid counter (negative, above 2^53-1), a sum that breaks the contract and is not brought back
+- [ ] write table tests for `toUploadBucket`: several models; two rows of one key hash sharing a model are summed; the `"-"` model is sent as is; invalid hash skipped; no stats is an idle hour; incomplete flag kept with rows; invalid cost variants (NaN, Inf, negative, above 10000); invalid counter (negative, above 2^53-1); a sum that breaks the contract and is not brought back; a key left without rows is omitted; input order does not change the output
 - [ ] run the package tests - must pass before task 3
 
 ### Task 3: Chunk buckets into upload requests
 - [ ] add `chunk.go` with `chunkUploads(buckets []uploadBucket) []uploadRequest` per "Chunking" in Technical Details: at most 200 rows per request, an oversized hour split across requests, `checkpoint` only on a request that completes a bucket, idle hours complete immediately, `generatedAt` and `incomplete` copied onto every entry of the hour
-- [ ] implement `requestGeneratedAt` (earliest read time among the request's buckets, the checkpoint's read time for a request without buckets, else a fallback) and `analyticsReadMs` (the response's `GeneratedAtMS` clamped into the window between starting and finishing the call)
+- [ ] implement `requestGeneratedAt` (earliest read time among the request's buckets, the checkpoint's read time for a request without buckets, else a fallback)
 - [ ] write tests: 450 rows in one hour become 200 + 200 + 50 with the checkpoint only on the last; many small hours packed with each request checkpointed at the last hour it completes; a run of idle hours only yields one request without buckets; consecutive rows of one key stay in one key entry
-- [ ] write tests for `requestGeneratedAt` and `analyticsReadMs` (inside the window, clamped below and above, missing server time)
-- [ ] write a test that marshals every produced request and asserts the contract limits: at most 200 rows, 200 bucket entries and 200 key entries, no duplicate (bucket, key, model), no unknown fields, `incomplete` absent when false
+- [ ] write tests for `requestGeneratedAt` (several buckets, a checkpoint-only request, the fallback)
+- [ ] write a contract test: marshal every produced request, then decode it with `json.Decoder.DisallowUnknownFields()` into test-only structs written from "Upload contract" (not the production types); assert at most 200 rows, 200 bucket entries and 200 key entries, no duplicate (bucket, key, model), `incomplete` and `checkpoint` absent from the raw JSON when unset, and `generatedAt` matching `^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$`
 - [ ] run the package tests - must pass before task 4
 
 ### Task 4: Receiver HTTP client with the retry policy
-- [ ] add `client.go`: validate and normalize the receiver base URL (HTTPS, HTTP only on `localhost`, `127.0.0.1`, `[::1]`; no query or fragment; trailing slashes trimmed) and the source slug (`^[a-z0-9][a-z0-9-]{0,31}$`)
-- [ ] implement `fetchState(ctx)` (`GET /api/service/gateway-usage?source=`) and `upload(ctx, body)` (`POST /api/service/gateway-usage`) with `Authorization: Bearer`, a 60 s request timeout, and a bounded response read
+- [ ] add `client.go`: validate and normalize the receiver base URL (HTTPS, HTTP only on `localhost`, `127.0.0.1`, `[::1]`; no userinfo, query or fragment; trailing slashes trimmed) and the source slug (`^[a-z0-9][a-z0-9-]{0,31}$`)
+- [ ] implement `fetchState(ctx)` (`GET /api/service/gateway-usage?source=`) and `upload(ctx, body)` (`POST /api/service/gateway-usage`) with `Authorization: Bearer`; the timeout is a client field (default 60 s) applied per attempt with `context.WithTimeout`; read at most a bounded number of response bytes; refuse every redirect with `CheckRedirect`
 - [ ] implement the retry policy per "Retries" in Technical Details with an injected sleep that honours context cancellation; implement `retryAfter` (seconds or HTTP date, clamped to 1..60 s, 60 s when absent)
-- [ ] build errors from the status code plus the receiver's `error` string and at most 10 `details` strings, truncated; replace any occurrence of the service key in an error text with `[redacted]`
-- [ ] write tests against `httptest.Server`: 200 state with and without a cursor, 200 upload, 429 with numeric and date `Retry-After`, retryable 503 with growing delay, non-retryable 503, 401, 400 with details, retry budget exhausted after 5, unreadable body, context cancelled during a retry wait
-- [ ] write tests for URL and source validation, and a test that a key echoed by the server never appears in the returned error
+- [ ] add one `sanitizeError(text, key)` used for every error the client returns: replace the service key with `[redacted]` first, then truncate; build receiver errors from the status code plus the receiver's `error` string and at most 10 `details` strings, never from a raw body or a header
+- [ ] write tests against `httptest.Server`: 200 state with and without a cursor, 200 upload, 429 with numeric and date `Retry-After`, retryable 503 with growing delay, non-retryable 503, 401, 400 with details, retry budget exhausted after 5, unreadable body, a 2xx body above the read limit, context cancelled during a retry wait, a 50 ms timeout against a handler that blocks until the request context is done (fails without retry)
+- [ ] write redirect tests: same-host, other-host and HTTPS-to-HTTP redirects all fail the request and the redirect target never receives a request
+- [ ] write tests for URL and source validation (including userinfo), and that a long key echoed by the server or carried by a transport error never appears in the returned error, also after truncation
 - [ ] run the package tests - must pass before task 5
 
 ### Task 5: Settings and status persistence with an encrypted service key
 - [ ] add `apps/manager-server/internal/model/usage_export.go` with `UsageExportSettings` (`Enabled`, `ReceiverBaseURL`, `ServiceKey`, `Source`, `IntervalMinutes`)
-- [ ] add `SaveUsageExportSettings` / `LoadUsageExportSettings` to `setting.Repository` (key `usage_export_settings_v1`): protect `ServiceKey` with the repository's protector on save and unprotect on load, following `protectManagerConfig`; pass through when there is no protector
-- [ ] add plaintext state functions for key `usage_export_state_v1` following `repository/setting/update_check.go`, and `Store` wrappers for settings and state in `internal/store/usage_export.go`
-- [ ] in `usageexport/settings.go` implement the settings merge and validation per "Settings API" in Technical Details (empty submitted key keeps the stored one, `clear_service_key`, enabling requires URL + key + source, interval 1..60 with default 5) and the public view with `service_key_configured`
-- [ ] write repository tests with a real `security.Protector`: the stored `settings.value` does not contain the key and carries the `enc:v1:` form; load returns the key; a repository without a protector round-trips plaintext
-- [ ] write table tests for merge and validation (keep key, replace key, clear key, enable without key rejected, bad URL, bad source, interval out of range and default) and for the public view never carrying the key
+- [ ] add `SaveUsageExportSettings` / `LoadUsageExportSettings` (key `usage_export_settings_v1`) and `SaveUsageExportState` / `LoadUsageExportState` (key `usage_export_state_v1`, raw JSON bytes) to `setting.Repository`, all writing through `upsertSetting`; no free functions and no `Store` wrappers: the service reaches them through `store.Settings`
+- [ ] protect `ServiceKey` with the repository's protector on save and unprotect on load, following `protectManagerConfig`; pass through when there is no protector; when unprotecting fails, return the settings with an empty key plus an "unreadable" marker and log one `[usage-export]` line without the value
+- [ ] in `usageexport/settings.go` implement the settings merge and validation per "Settings API" in Technical Details: empty submitted key keeps the stored one, `clear_service_key`, a changed receiver origin requires a submitted key, enabling requires URL + key + source, interval 1..60 with default 5; and the public view with `service_key_configured` and `service_key_unreadable`
+- [ ] write repository tests with a real `security.Protector`: the stored `settings.value` does not contain the key and carries the `enc:v1:` form; load returns the key; a repository without a protector round-trips plaintext; loading with a different protector yields an empty key and the unreadable marker, and a following save with a new key succeeds
+- [ ] write table tests for merge and validation: keep key, replace key, clear key, enable without key rejected, same origin with a changed path keeps the key, changed scheme / host / port without a key rejected with the specific error and accepted with a key, bad URL, bad source, interval out of range and default; the public view never carries the key
+- [ ] write a test that a corrupt `usage_export_state_v1` value is treated as "no status yet" and logged, not returned as an error
 - [ ] run `npm run manager-server:test` - must pass before task 6
 
 ### Task 6: One export run
-- [ ] add `service.go` with `Service` and its dependencies as small interfaces: the store (settings and state), `Analytics(ctx, monitoring.Request) (monitoring.Response, error)`, `now`, `sleep`, `*http.Client`
-- [ ] implement `runOnce(ctx, settings, trigger, from)`: fetch the cursor, plan buckets, call analytics per hour with the request from Technical Details, map each hour with its read time, chunk, upload oldest first, sum `rowsChanged`
-- [ ] persist the run status per "Status" in Technical Details: before the run (started), after it (finished, counters, warnings, `last_success_at` or `last_error`); a failed status write must not mask the run's own error
-- [ ] stop the run on context cancellation without recording a success; log one `[usage-export]` line per run (counts and outcome, never the key)
-- [ ] write an end-to-end test on `testutil.NewStore` with events inserted for several keys and models across three hours and a fake receiver: assert the cursor request, the request bodies (buckets, key hashes, models, counters, cost, `generatedAt`), checkpoint movement and the persisted status
-- [ ] write tests for: idle hours only, an hour marked incomplete (stub analytics returning the limitation), a dropped invalid row with the rest still sent, capped catch-up with the first skipped hour in the status, receiver 401 recorded as `last_error`, an analytics error uploads nothing, cancellation mid-run
+- [ ] add `service.go` with `Service` and its dependencies as small interfaces: the settings store (settings and state), `Analytics(ctx, monitoring.Request) (monitoring.Response, error)`, `now func() time.Time`, `sleep`, `after func(time.Duration) <-chan time.Time` (default `time.After`), an initial-delay field, `*http.Client`
+- [ ] implement `runOnce(ctx, settings, trigger, from)`: fetch the cursor, plan buckets, call analytics per hour with the request from Technical Details, take each hour's read time from `now()` just before its call, map, chunk, upload oldest first, sum `rowsChanged`
+- [ ] persist the run status once, after the run, per "Status" in Technical Details, using `context.WithoutCancel(ctx)` with a 5 s timeout so a cancelled run still records its outcome; a failed status write must not mask the run's own error
+- [ ] pass every error through the sanitizer with the key the run started with before it is stored or logged; log one `[usage-export]` line per run (counts and outcome, never the key)
+- [ ] write an end-to-end test on `testutil.NewStore` with a local `exportEvent(...)` helper (64-hex `APIKeyHash` and `EventHash`), prices seeded with `db.SaveModelPrices` before the events, and a fake receiver: assert the cursor request, the request bodies (buckets, key hashes, models, counters, `costUsd` equal to the value computed from the seeded price, `generatedAt` from the fake clock), checkpoint movement and the persisted status
+- [ ] cover the boundaries in that fixture: events exactly at an hour start, 1 ms before the next hour and at the next hour start land in the right buckets; a failed call with tokens counts in `calls` and `failedCalls`; one key under two auth indices is one key entry; an event with an empty model is exported as `"-"`; an event without a key hash is skipped and counted
+- [ ] write tests for: idle hours only, an hour marked incomplete (stub analytics returning the limitation), a dropped invalid row with the rest still sent, capped catch-up with the first skipped hour in the status, receiver 401 recorded as `last_error`, an analytics error uploads nothing, cancellation mid-run still persists `last_error`, a store stub whose state save fails (a failed run still returns its own error; a successful run returns the save error)
 - [ ] run the package tests with `-race` - must pass before task 7
 
-### Task 7: Schedule loop, manual trigger and overlap guard
-- [ ] implement `Run(ctx)`: keep the context for manual runs, wait an initial short delay, then loop on a timer of the configured interval; skip a tick when the export is disabled or not fully configured; reload settings every tick
-- [ ] add a wake channel so `SaveSettings` applies a new interval or the enabled flag at once
-- [ ] implement `Trigger(from)` for the manual run: reject with a typed error when a run is in progress or the receiver is not configured, validate `from`, start the run in the background on the loop's context and return at once; a manual run is allowed while the export is disabled
-- [ ] guard runs with one mutex or atomic flag so a scheduled and a manual run never overlap; expose `running` in `Status`
-- [ ] implement `Settings`, `SaveSettings` and `Status` service methods used by the controller
-- [ ] write tests with an injected clock/timer seam: a disabled export never calls the receiver, an enabled one runs after the interval, saving settings wakes the loop, a second trigger during a run is rejected, a trigger while disabled runs, `Run` returns on context cancel and an in-flight run stops
+### Task 7: Schedule loop, manual trigger and shutdown
+- [ ] `New` creates a base context owned by the service; every run uses it, so a manual run never depends on `Run` having started
+- [ ] implement `Run(ctx)`: wait the initial delay, then tick every 30 s through the injected `after`; on a tick reload settings and start a scheduled run when the export is enabled, fully configured, no run is in progress and the configured interval has passed since the last scheduled run started (the first tick after start is always due); return when `ctx` or the base context is done
+- [ ] implement `Trigger(from)` for the manual run: reject with typed errors when a run is in progress, the receiver is not configured or the service is stopping; validate `from`; start the run in the background and return at once; a manual run is allowed while the export is disabled
+- [ ] guard runs with one flag so a scheduled and a manual run never overlap; track them with a `sync.WaitGroup`; expose `running` in `Status`
+- [ ] implement `StopAndWait(ctx) error`: refuse new triggers, cancel the base context and wait for an in-flight run until `ctx` ends
+- [ ] implement the `Settings`, `SaveSettings` and `Status` service methods used by the controller
+- [ ] write tests driven by a fake `after` channel that records the requested durations (assert the initial delay, then 30 s ticks): a disabled export never calls the receiver; an enabled one runs on the first tick and again only after the interval; a changed interval or enabled flag applies at the next tick; a tick during a run starts nothing
+- [ ] write tests with the stub analytics blocked on a channel the test controls: a second trigger during a run is rejected; a trigger while disabled runs; a trigger before `Run` was ever called completes and records status; `StopAndWait` cancels an in-flight run, waits for it and a later trigger is rejected; `Run` returns on context cancel
 - [ ] run the package tests with `-race` - must pass before task 8
 
 ### Task 8: HTTP endpoints and wiring
-- [ ] add `UsageExportService` to `app.Context` and build it in `internal/app/context.go` from the store and the monitoring service (construct the monitoring service once and share it)
+- [ ] in `internal/app/context.go` move `monitoringsvc.New(...)` into a local `monitoringService` before the struct literal (like `managerConfigService`), assign it to `MonitoringService`, add the `UsageExportService` field and build it from `st.Settings` and `monitoringService`
 - [ ] add `internal/http/controller/usageexport/handler.go`: `AuthorizePanel`, `Cache-Control: no-store`, `GET ""` (settings + status), `PUT ""` (save settings, body limited with `MaxBytesReader`), `POST "/run"` (optional `from`), per "Settings API" in Technical Details; map validation errors to 400 and the trigger errors to 409
 - [ ] register `/usage-service/usage-export` and `/usage-service/usage-export/` in `internal/http/router/router.go` next to the updates routes
-- [ ] start the loop in `cmd/cpa-manager-plus/main.go` inside the "[startup] starting background workers" block with `go ...UsageExportService.Run(ctx)`
-- [ ] write controller tests with `testutil.Request`: unauthenticated requests get 401, GET on a fresh instance returns disabled defaults and no key, PUT saves and never echoes the key, PUT with bad input is 400, POST /run without configuration is 409, POST /run with a malformed `from` is 400, unknown method is 405
-- [ ] write a test that the route is served by Manager Server and not proxied to CPA
+- [ ] in `cmd/cpa-manager-plus/main.go` start the loop inside the "[startup] starting background workers" block with `go ...UsageExportService.Run(ctx)`, and call `StopAndWait` in the shutdown sequence through a bounded helper like `stopCodexInspectionWorker`
+- [ ] write controller-package tests with a hand-built `&app.Context{AdminAuthService: ..., UsageExportService: ...}` (service on `testutil.NewStore`, a stub analytics and an `httptest` receiver): `PUT` with enable and a key then `GET` shows `service_key_configured: true` and no key; `PUT` with bad input is 400; `PUT` changing the receiver origin without a key is 400 with the specific error; `POST /run` answers 202 with `status.running: true`; a second `POST /run` while the first is blocked is 409; `POST /run` with a malformed `from` is 400
+- [ ] write `internal/httpapi/usage_export_test.go` with `newTestHandler`: every path answers 401 without the admin key; with it `GET /usage-service/usage-export` returns the disabled defaults with `Cache-Control: no-store`, `POST /usage-service/usage-export/run` returns 409 (not configured) and not 404, and an unknown method or suffix returns 405
 - [ ] run `npm run manager-server:test` - must pass before task 9
 
-### Task 9: Panel page
-- [ ] add `apps/web/src/features/system/usageExportApi.ts` (types and `getUsageExport`, `saveUsageExport`, `runUsageExport`) following `managerUpdateApi.ts`
-- [ ] add `apps/web/src/features/system/UsageExportPage.tsx` with its SCSS module: the form (enabled toggle, receiver URL, service key as a password field with a "configured" badge and a clear action, source, interval), Save, the status block (last success, last error, warnings: skipped keys, dropped rows, incomplete hours, capped catch-up), "Send now" with an optional start hour shown as the UTC hour that will be sent
-- [ ] poll the status while a run is in progress and stop when it finishes; wire `useHeaderRefresh`; render nothing network-bound when Manager Server is unavailable or in demo mode (the guard from `ManagerUpdates.tsx:57`)
-- [ ] add `apps/web/src/pages/UsageExportPage.tsx`, the route `/system/usage-export` in `router/MainRoutes.tsx`, and a link on `SystemPage.tsx` shown when Manager Server is available
-- [ ] add the `usage_export` strings to all four locale files (`en`, `ru`, `zh-CN`, `zh-TW`) with identical key sets
-- [ ] write tests for the API client (URLs, methods, auth header, body shapes) and for the page: loads and shows settings without the key, saves, keeps the stored key when the field is left empty, shows the last error and warnings, triggers a run and polls until it ends, disabled state when Manager Server is unavailable
-- [ ] write a test that the four locale files have the same `usage_export` keys
-- [ ] run `npm run type-check`, `npm run lint`, `npm run test` - must pass before task 10
+### Task 9: Panel API client and locale strings
+- [ ] add `apps/web/src/features/system/usageExportApi.ts` (response and request types, `getUsageExport`, `saveUsageExport`, `runUsageExport`) following `managerUpdateApi.ts`
+- [ ] add a top-level `usage_export` object with the page's strings to all four locale files (`en`, `ru`, `zh-CN`, `zh-TW`)
+- [ ] write tests for the API client with `vi.mock('axios')`: URL, method, Bearer header and body for each call, and that an error response is surfaced with its server message
+- [ ] write a test that imports the four locale files (as `DatabaseMaintenanceBanner.test.tsx` does) and asserts the flattened key paths under `usage_export` are identical
+- [ ] run `npm run type-check`, `npm run lint`, `npm run test:web` - must pass before task 10
 
-### Task 10: Verify acceptance criteria
+### Task 10: Panel page, route and link
+- [ ] add `apps/web/src/features/system/UsageExportPage.tsx` with its SCSS module: the form (enabled toggle, receiver URL, service key as a password field with a "configured" badge and a clear action, source, interval) and Save
+- [ ] show the status block (last success, last error, warnings: skipped keys, dropped rows, incomplete hours, capped catch-up, each with its first affected hour where the status has one), a notice when the stored key is unreadable, and the server's message when a changed receiver address needs the key again
+- [ ] add "Send now" with an optional start hour, shown as the UTC hour that will be sent; poll the status while a run is in progress and stop when it finishes; wire `useHeaderRefresh`
+- [ ] render nothing network-bound when Manager Server is unavailable or in demo mode (the guard from `ManagerUpdates.tsx:57`)
+- [ ] add `apps/web/src/pages/UsageExportPage.tsx`, the route `/system/usage-export` in `router/MainRoutes.tsx`, and a link on `SystemPage.tsx` shown when Manager Server is available
+- [ ] write page tests that mock `./usageExportApi` and `@/hooks/useHeaderRefresh` as `ManagerUpdatePage.test.tsx` does: loads and shows settings without the key; saves; keeps the stored key when the field is left empty; shows the last error and warnings; shows the unreadable-key notice; shows the server error for a changed address without a key; disabled state when Manager Server is unavailable
+- [ ] write a polling test with `vi.useFakeTimers()`: "Send now" triggers a run, the page polls until `running` is false and then stops
+- [ ] run `npm run type-check`, `npm run lint`, `npm run test:web` - must pass before task 11
+
+### Task 11: Verify acceptance criteria
 - [ ] verify every item of "Success criteria" in Technical Details against the code and tests
 - [ ] verify the service key cannot reach an API response, the status blob or a log line (grep the package for log calls and error construction)
 - [ ] run `npm run manager-server:test` and `cd apps/manager-server && go test -race ./internal/service/usageexport/...`
@@ -210,11 +250,13 @@
 - [ ] run `npm run build` and `npm run check:demo-isolation`
 - [ ] run `gofmt -l` on the new and touched Go files - no output
 
-### Task 11: [Final] Update documentation
-- [ ] add `apps/docs/en/operations/usage-export.md`: what the feature sends and to whom, the settings, the status and warnings, the manual run with a start hour, the receiver contract in brief, known limitations (events the collector never received are not exported; cost is an estimate from the current price table; all keys are exported)
+### Task 12: [Final] Update documentation
+- [ ] add `apps/docs/en/operations/usage-export.md`: what the feature sends and to whom, the settings (including that a changed receiver address needs the key again), the status and warnings, the manual run with a start hour, the receiver contract in brief
+- [ ] list the known limitations there: all keys are exported; events the collector never received are not exported; events imported or arriving outside the 6-hour lookback need a manual run from their hour; cost is an estimate from the current price table, the receiver bills the highest cost it saw, so a later price increase inside the lookback is charged and a decrease is not refunded; a model without a price is exported with cost 0; `incomplete` hours are rare
 - [ ] add the Chinese counterpart `apps/docs/operations/usage-export.md`
 - [ ] add both pages to the sidebar in `apps/docs/.vitepress/config.ts` next to the update pages
 - [ ] mention the feature in `README.md` and `README_CN.md` where Manager Server features are listed, if such a list exists
+- [ ] run `npm run test:repo` and `npm run docs:build` - must pass
 
 *Note: loopai automatically moves completed plans to `docs/plans/completed/`*
 
@@ -222,8 +264,8 @@
 
 ### Success criteria
 - With the export enabled and configured, Manager Server uploads hourly per-key x per-model totals of all keys to the configured receiver every N minutes, resuming from the receiver's cursor, with requests that satisfy the strict contract below.
-- For the same data the Go sender produces the same rows the Node script would: key hashes, model ids including shortened ones, counters, cost, bucket strings, `incomplete` flags, chunking and checkpoints.
-- The service key is encrypted at rest and never appears in an API response, the status blob or a log line.
+- For the same data the Go sender produces the same rows the Node script would: key hashes, model ids including shortened ones, counters, cost, bucket strings, `incomplete` flags and checkpoints. Row order inside a request may differ; the contract does not depend on it.
+- The service key is encrypted at rest and never appears in an API response, the status blob or a log line, and it is never sent to a receiver origin it was not entered for.
 - The panel page saves settings, shows last success, last error and warnings, and can trigger a run, optionally from a given hour.
 - Disabled by default: an upgraded instance sends nothing until someone enables it.
 - All validation commands pass.
@@ -231,6 +273,7 @@
 ### Non-goals
 - Per-key selection or exclusion lists.
 - Detecting or reporting lost proxy events or collector gaps (`docs/backlog/collector-gaps-not-recorded.md`; the upload contract has no field for it).
+- Replaying hours automatically after a historical import; a local warning for unpriced models (the receiver raises its own).
 - Any change to the receiver's repository, including removing the Node script.
 - Generic webhooks, multiple receivers, other formats.
 - A local checkpoint table; configurable lookback or catch-up cap.
@@ -248,7 +291,8 @@
 | Retries per request | 5 |
 | Retry-After clamp | 1 s to 60 s |
 | Retryable 503 delay | 2 s x (attempt + 1) |
-| Request timeout | 60 s |
+| Request timeout | 60 s per attempt |
+| Loop tick | 30 s |
 | Default interval | 5 minutes (allowed 1 to 60) |
 | Counter upper bound | 2^53 - 1 |
 
@@ -300,18 +344,23 @@
 - Buckets run from `start` to `nowHour` inclusive, oldest first.
 
 ### Analytics request per hour
-`monitoring.Request{ FromMS: hour, ToMS: hour + 3600000, Filters: { IncludeFailed: &true }, Include: { APIKeyStats: true } }`. Read `Response.APIKeyStats`, `Response.GeneratedAtMS` and `Response.Coverage.FidelityLimitations` (Coverage may be nil).
+`monitoring.Request{ FromMS: hour, ToMS: hour + 3600000, Include: monitoring.Include{APIKeyStats: true} }`. Leave `Filters.IncludeFailed` nil: nil means failed calls are included. `FromMS` must be above 0, which the 400-day limit guarantees. Read `Response.APIKeyStats` and `Response.Coverage.FidelityLimitations` (Coverage may be nil). The range is `[hour, hour + 1h)`.
 
 ### Mapping
 - For each `APIKeyStatRow`: `keyHash = lowercase(trim(APIKeyHash))`. When it does not match `^[0-9a-f]{64}$`, skip the row and count it (traffic without a client key).
 - Rows of the same key hash are merged into one key entry.
-- With `Models`: one upload row per model under `toUploadModelID(model.Model)`. Fields: `Calls -> calls`, `FailureCalls -> failedCalls`, `InputTokens`, `OutputTokens`, `CachedTokens`, `CacheReadTokens`, `CacheCreationTokens`, `TotalTokens`, `Cost -> costUsd`.
-- Without `Models`: one row with the empty model id built from the key-level fields, only when it has usage (cost above 0 or any counter above 0). An invalid key-level row is counted as invalid.
-- A model that appears twice for one key is SUMMED (counters and cost).
+- One upload row per entry of `Models` under `toUploadModelID(model.Model)`. Fields: `Calls -> calls`, `FailureCalls -> failedCalls`, `InputTokens`, `OutputTokens`, `CachedTokens`, `CacheReadTokens`, `CacheCreationTokens`, `TotalTokens`, `Cost -> costUsd`.
+- `Models` is never empty in this repository and an empty model name arrives as `"-"`; it is sent as `"-"`. A row with no models yields no upload rows.
+- A model that appears in several merged rows of one key hash is SUMMED (counters and cost).
 - A row is invalid when a counter is negative or above 2^53-1, or the cost is NaN, infinite, negative or above 10 000, also after summing. An invalid row is dropped and counted, and a later report of the same key + model must not bring it back.
 - A key left without rows is omitted.
+- Output order: key entries by key hash, models by upload model id. The contract does not depend on order; sorting only makes requests reproducible.
+- The script's "malformed response" and "key without models" cases do not apply: the Go input is typed and always carries models.
+
+### Incomplete hours
 - `incomplete = true` when the limitations contain `identity_metrics_require_raw_events`. The rows are still sent and the checkpoint still moves over the hour.
-- The script's "malformed response" cases do not apply: the Go input is typed.
+- This is rare: per-key stats are served from the event projection, which is kept when raw events are archived. The marker appears only when the projection is unavailable and raw events of the hour were deleted.
+- The exporter trusts the marker; how the monitoring service derives it is tested in its own package.
 
 ### Long model ids
 - Length is measured in UTF-16 code units (JavaScript `string.length`), not bytes or runes.
@@ -337,15 +386,21 @@
 - Within one request entry of a bucket, consecutive rows of one key share one key entry.
 - After the last row of a bucket (or at once for an idle bucket) mark the bucket completed in the current request. On flush, a request carries `checkpoint` = the last bucket it completed, or no checkpoint.
 - After the loop, flush when the request has rows or a completed bucket. So a run over idle hours only sends one request with `buckets: []` and a checkpoint.
+- Read time of an hour = the injected clock taken just before that hour's analytics call. It becomes the bucket's `generatedAt`.
 - Top-level `generatedAt` = the earliest read time among the request's buckets; for a request without buckets, the read time of its checkpoint bucket; else the current time.
-- Read time of an hour = `clamp(Response.GeneratedAtMS, before, max(before, after))` where `before` and `after` are the clock around the analytics call; `before` when the response has no usable time.
 
 ### Retries
 - 429: wait `Retry-After` (integer seconds or an HTTP date; clamp to 1 s..60 s; 60 s when absent or unparseable).
 - 503 with `retryable: true` in the JSON body: wait 2 s x (attempt + 1).
 - At most 5 retries per request, then the run fails.
-- Any other non-2xx answer, a network error or an unreadable 2xx body fails the run at once.
+- Any other non-2xx answer, a redirect, a network error, a timeout or an unreadable 2xx body fails the run at once.
 - A failed run moves nothing locally; the next run starts from the receiver's cursor again.
+
+### Scheduling
+- The loop ticks every 30 s. A tick starts a scheduled run when the export is enabled and fully configured, no run is in progress, and the configured interval has passed since the last scheduled run started. The first tick after the initial delay is always due.
+- Settings are reloaded on every tick, so a change applies within 30 s. There is no wake signal.
+- A manual run does not move the schedule.
+- Every run uses the service's base context. `StopAndWait` cancels it and joins the run; an interrupted run records `last_error` and the next start resumes from the receiver's cursor.
 
 ### Settings API
 `/usage-service/usage-export`, `AuthorizePanel`, `Cache-Control: no-store`, snake_case JSON like the update-check endpoints.
@@ -354,26 +409,32 @@
   ```json
   {
     "settings": { "enabled": false, "receiver_base_url": "", "service_key_configured": false,
-                  "source": "", "interval_minutes": 5 },
-    "status": { "running": false, "last_started_at": null, "last_finished_at": null,
-                "last_success_at": null, "last_error": "", "last_run": null }
+                  "service_key_unreadable": false, "source": "", "interval_minutes": 5 },
+    "status": { "running": false, "last_finished_at": null, "last_success_at": null,
+                "last_error": "", "last_run": null }
   }
   ```
-- `PUT` body: `{ "enabled", "receiver_base_url", "service_key", "clear_service_key", "source", "interval_minutes" }`. An empty or absent `service_key` keeps the stored key; `clear_service_key: true` removes it. Enabling requires a valid URL, a stored or submitted key and a valid source. A disabled export may be saved partially filled, but any non-empty field must be valid. Answers the same shape as `GET`. Saving wakes the loop.
-- `POST /run` body: `{ "from": "2026-11-01T00:00:00Z" }` (optional). Answers 202 with the `GET` shape and `status.running: true`. 409 when a run is in progress or the receiver is not configured; 400 for a malformed, future or too old `from`. A manual run is allowed while the export is disabled.
+- `PUT` body: `{ "enabled", "receiver_base_url", "service_key", "clear_service_key", "source", "interval_minutes" }`. Answers the same shape as `GET`.
+  - An empty or absent `service_key` keeps the stored key; `clear_service_key: true` removes it.
+  - ⚠️ When a key is stored and the normalized receiver origin (scheme, host, port) differs from the stored one, the request must carry `service_key` or `clear_service_key: true`. Otherwise it is rejected with 400 and the error code `service_key_required_for_new_receiver`. A changed path on the same origin keeps the key.
+  - Enabling requires a valid URL, a stored or submitted key and a valid source. A disabled export may be saved partially filled, but any non-empty field must be valid.
+  - A stored key that cannot be decrypted is reported as `service_key_configured: false`, `service_key_unreadable: true`; the export does not run until a new key is saved.
+- `POST /run` body: `{ "from": "2026-11-01T00:00:00Z" }` (optional). Answers 202 with the `GET` shape and `status.running: true`. 409 when a run is in progress, the receiver is not configured or the service is stopping; 400 for a malformed, future or too old `from`. A manual run is allowed while the export is disabled.
 
 ### Status
-Stored as JSON under `usage_export_state_v1`; `running` is in memory only.
+Stored as JSON under `usage_export_state_v1`, written once per run, after it; `running` is in memory only. A stored value that cannot be parsed is treated as "no status yet".
 
-`last_run`: `{ "trigger": "schedule" | "manual", "from_bucket", "to_bucket", "hours", "requests", "rows_sent", "rows_changed", "skipped_keys", "invalid_rows", "invalid_buckets": [up to 5], "incomplete_hours", "incomplete_buckets": [up to 5], "first_skipped_bucket", "receiver_latest_bucket" }`.
+`last_run`: `{ "trigger": "schedule" | "manual", "hours", "rows_sent", "rows_changed", "skipped_keys", "invalid_rows", "first_invalid_bucket", "incomplete_hours", "first_incomplete_bucket", "first_skipped_bucket" }`.
 
 - `last_success_at` is set when every upload of the run succeeded, also when the run had warnings.
-- `last_error` holds the failure text of the last failed run and is cleared by a successful one.
-- Warnings are not errors: skipped keys, dropped rows, incomplete hours and a capped catch-up are shown from `last_run`.
+- `last_error` holds the sanitized failure text of the last failed run and is cleared by a successful one.
+- Warnings are not errors: skipped keys, dropped rows, incomplete hours and a capped catch-up are shown from `last_run`. The `first_*_bucket` values name the hour to pass as `from` in a manual run.
 
 ### Secrets
 - Settings key `usage_export_settings_v1` holds the settings JSON with `ServiceKey` in the `enc:v1:` form.
 - The key is never logged, never placed in the status blob and never returned by the API.
+- Every error text that is stored or logged passes one sanitizer that replaces the run's key with `[redacted]` before truncating.
+- The client follows no redirects, and the key is only ever sent to the origin it was saved for.
 
 ## Post-Completion
 *Items requiring manual intervention or external systems - no checkboxes, informational only*
@@ -384,7 +445,7 @@ Stored as JSON under `usage_export_state_v1`; `running` is in memory only.
 - On `/system/usage-export`: enter the receiver URL, the service key and a stable source name (for example `cpa-main`), press "Send now" while the export is still disabled, and check the status block.
 - In the receiver's organization editor, compare the "unbound keys" list with Manager Server's own analytics for the same hours.
 - Enable the export, bind the first project key in the receiver and watch the first settlements.
-- Watch the run duration on the live database (about 5 GB): seven one-hour analytics reads every five minutes.
+- Watch the run duration on the live database (about 5 GB): seven one-hour reads of the event projection every five minutes should take well under a second each.
 
 **External system updates**:
 - The Node exporter script in the receiver's repository becomes redundant; remove it and its runbook section there in a separate change. It must not run in parallel under a different source name for long: the receiver raises `gateway_usage_source_changed` for one key served by two sources.
