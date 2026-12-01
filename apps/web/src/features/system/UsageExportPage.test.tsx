@@ -667,7 +667,7 @@ describe('UsageExportPage', () => {
   it('saves the fields without the white space either the browser or the server trims', async () => {
     await renderPage();
 
-    await type('usage-export-receiver-url', '﻿https://billing.example.com/v3\u0085 ');
+    await type('usage-export-receiver-url', '\uFEFFhttps://billing.example.com/v3\u0085 ');
     await type('usage-export-source', '\u0085cpa-east ');
     await type('usage-export-service-key', '\u0085');
     mocks.save.mockResolvedValue(state());
