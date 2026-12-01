@@ -16,11 +16,12 @@ CPAMP 的请求历史、配置和加密凭证都在本机。备份时最容易�
 
 ## 为什么必须备份 data.key
 
-通过 setup 或面板保存的 CPA 连接，会把 CPA Management Key 使用 `data.key` 加密后保存到 SQLite。
+通过 setup 或面板保存的 CPA 连接，会把 CPA Management Key 使用 `data.key` 加密后保存到 SQLite。[用量导出](./usage-export.md) 的服务密钥也以同样方式使用 `data.key` 加密。
 
 - 只有 `usage.sqlite` 泄露时，攻击者不能直接读出 CPA Management Key。
 - `usage.sqlite` 和 `data.key` 同时泄露时，CPA Management Key 可被解密。
 - 丢失 `data.key` 时，已经保存的 CPA Management Key 无法恢复，只能重新保存 CPA 连接配置。
+- `data.key` 丢失或被替换时，用量导出会显示服务密钥无法读取，在用量导出页面重新输入密钥之前不会运行。
 
 如果 CPA 连接由手动环境变量或 secret 文件管理，CPA Management Key 可能不写入 SQLite；请把对应的 secret 文件和数据目录作为一组备份。一键安装器的 env 输入会在成功后迁移到 SQLite，不应只备份一次性输入文件。
 

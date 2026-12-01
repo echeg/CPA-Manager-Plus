@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
@@ -30,12 +31,22 @@ type Repository interface {
 	LoadAdminCredential(ctx context.Context) (model.AdminCredential, bool, error)
 	SaveBootstrapState(ctx context.Context, state model.BootstrapState) error
 	LoadBootstrapState(ctx context.Context) (model.BootstrapState, bool, error)
+	SaveUsageExportSettings(ctx context.Context, settings model.UsageExportSettings) error
+	LoadUsageExportSettings(ctx context.Context) (model.UsageExportSettings, bool, error)
+	SaveUsageExportState(ctx context.Context, data []byte) error
+	LoadUsageExportState(ctx context.Context) ([]byte, error)
 	HasHistoricalData(ctx context.Context) (bool, error)
 }
 
 type repository struct {
 	db        *sql.DB
 	protector *security.Protector
+
+	// unreadableKeyMu guards the stored usage export service key whose
+	// decrypt failure was last logged, so it is logged once, not per read.
+	unreadableKeyMu     sync.Mutex
+	unreadableKeyLogged bool
+	unreadableKey       string
 }
 
 func New(db *sql.DB, protector ...*security.Protector) Repository {

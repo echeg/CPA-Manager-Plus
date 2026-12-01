@@ -39,6 +39,7 @@ Manager Server:
 - Consumes CPA usage events.
 - Persists usage events in SQLite.
 - Provides Dashboard, Request Monitoring, Usage Analytics, Model Pricing, API Key Alias, Usage Import/Export, and Server Codex Inspection APIs.
+- Optionally sends hourly per-key usage to an external billing receiver; see [Usage Export](./usage-export.md).
 
 ::: details Advanced: architecture and data flow
 
@@ -173,6 +174,7 @@ Managed by Manager Server:
 - Model pricing data.
 - API Key aliases.
 - Server inspection history.
+- Usage export settings and the encrypted usage export service key.
 
 Still managed by CPA:
 
@@ -379,6 +381,9 @@ When `USAGE_QUOTA_COOLDOWN_ENABLED`, `USAGE_ACCOUNT_ACTIONS_ENABLED`, or `USAGE_
 | `GET /usage-service/account-processing-policy`                   | Read quota cooldown, account action queue, and auto-disable policy.                                          |
 | `PATCH /usage-service/account-processing-policy`                 | Update account processing policy. Fields locked by environment variables cannot be modified through the API. |
 | `GET /usage-service/quota-cooldowns`                             | Read active quota cooldowns so Credential Management can show recovery hints.                                |
+| `GET /usage-service/usage-export`                                | Read the usage export settings (never the service key) and the run status.                                   |
+| `PUT /usage-service/usage-export`                                | Save the usage export settings; a rejected save returns `400` with a `code`.                                 |
+| `POST /usage-service/usage-export/run`                           | Start a manual usage export run with an optional `{"from": "<UTC hour>"}`; returns `202`. Refused with `409` (`run_in_progress`, `not_configured`, `stopping`) or `400` (`from_malformed`, `from_in_future`, `from_too_old`). |
 | `POST /setup`                                                    | First setup.                                                                                                 |
 | `GET /v0/management/usage`                                       | Compatible usage data.                                                                                       |
 | `GET /v0/management/usage/export`                                | Stream a complete JSONL snapshot of current raw usage events, independent of `USAGE_QUERY_LIMIT`; deleted archive segments are not merged back into it. |
@@ -436,6 +441,7 @@ Security notes:
 - If `usage.sqlite` leaks without `data.key`, the saved CPA Management Key is not directly readable.
 - If both `usage.sqlite` and `data.key` leak, the saved CPA Management Key can be decrypted.
 - If `data.key` is lost, the saved CPA Management Key cannot be recovered.
+- The [usage export](./usage-export.md) service key is encrypted with `data.key` too. If `data.key` is lost or replaced, the usage export shows the service key as unreadable and does not run until the key is entered again on the usage export page.
 - For manual env/secret deployments, also back up the matching secret files. After a successful one-click import, back up SQLite together with `data.key`; keep the temporary secret for retry if the import failed or execution was skipped.
 - Request metadata may contain model names, endpoints, account labels, project snapshots, token usage, latency, and failure summaries.
 - Raw failure bodies stay local in SQLite. Normal APIs and JSONL exports expose sanitized summaries instead of raw diagnostic bodies.

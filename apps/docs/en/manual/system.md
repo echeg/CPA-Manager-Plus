@@ -6,7 +6,7 @@ Use [Logs](./logs.md) for log content. Use [Monitoring](./monitoring.md), [Usage
 
 ## Main Content
 
-- **Quick links**: main repository, Web UI repository, and documentation.
+- **Quick links**: main repository, Web UI repository, and documentation. With Manager Server (Full Mode), a **Usage export** card also opens the [Usage Export](../operations/usage-export.md) settings.
 - **Model list**: available models from the current connection, grouped by source.
 - **Clear login storage**: remove saved panel connection state from the browser.
 - **Connection state**: confirm whether the panel is connected to a usable CPA or Manager Server.

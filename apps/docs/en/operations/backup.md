@@ -16,11 +16,12 @@ If your deployment directory contains custom configuration files, back them up t
 
 ## Why data.key Is Required
 
-CPA connections saved through setup or the panel encrypt the CPA Management Key with `data.key` before saving it to SQLite.
+CPA connections saved through setup or the panel encrypt the CPA Management Key with `data.key` before saving it to SQLite. The [usage export](./usage-export.md) service key is encrypted with `data.key` the same way.
 
 - If only `usage.sqlite` leaks, an attacker cannot directly read the CPA Management Key.
 - If both `usage.sqlite` and `data.key` leak, the CPA Management Key can be decrypted.
 - If `data.key` is lost, the saved CPA Management Key cannot be recovered. You must save the CPA connection configuration again.
+- If `data.key` is lost or replaced, the usage export shows its service key as unreadable and does not run until the key is entered again on the usage export page.
 
 If a CPA connection is managed by manual environment variables or secret files, the CPA Management Key may not be written to SQLite. Back up the related secret files together with the data directory. The installer's env input is migrated into SQLite after success, so do not rely on the one-time input file alone.
 

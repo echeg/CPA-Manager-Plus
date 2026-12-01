@@ -288,6 +288,7 @@ func runServer() {
 		db.StartDerivedMaintenance(ctx)
 		collectorWorker.Start(ctx)
 		worker.NewLegacyQuotaSnapshotMigrationWorker(db).Start(ctx)
+		go serverApp.AppContext().UsageExportService.Run(ctx)
 	}
 
 	usageCacheAccountingMigrationWorker := worker.NewUsageCacheAccountingMigrationWorker(db, func() {
@@ -330,6 +331,7 @@ func runServer() {
 		stop()
 	}
 	stopCodexInspectionWorker(codexInspectionWorker, 20*time.Second)
+	stopUsageExportService(serverApp.AppContext().UsageExportService, 10*time.Second)
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelShutdown()
 	collectorWorker.Stop(context.Background())
@@ -358,11 +360,13 @@ func serveHTTPServer(server *http.Server, listener net.Listener, stop context.Ca
 	stop()
 }
 
-type codexInspectionStopper interface {
+// boundedStopper is a background worker that is stopped on shutdown within a
+// grace period.
+type boundedStopper interface {
 	StopAndWait(context.Context) error
 }
 
-func stopCodexInspectionWorker(stopper codexInspectionStopper, timeout time.Duration) {
+func stopCodexInspectionWorker(stopper boundedStopper, timeout time.Duration) {
 	if stopper == nil {
 		return
 	}
@@ -377,6 +381,18 @@ func stopCodexInspectionWorker(stopper codexInspectionStopper, timeout time.Dura
 	// leave an explicit error for the supervisor and let startup recovery reclaim
 	// the expired lease instead of hanging the process indefinitely.
 	log.Printf("shutdown codex inspection worker: %v; continuing bounded process shutdown", err)
+}
+
+// stopUsageExportService cancels an in-flight usage export run and waits for
+// it to record its outcome, bounded by timeout. A run still busy after that is
+// abandoned: the next start resumes from the receiver's cursor.
+func stopUsageExportService(stopper boundedStopper, timeout time.Duration) {
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), timeout)
+	err := stopper.StopAndWait(shutdownCtx)
+	cancelShutdown()
+	if err != nil {
+		log.Printf("shutdown usage export: %v; continuing bounded process shutdown", err)
+	}
 }
 
 func newPprofServer(addr string) (*http.Server, error) {

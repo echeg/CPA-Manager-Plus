@@ -9,6 +9,8 @@ import {
   IconExternalLink,
   IconCode,
   IconArrowUpFromLine,
+  IconChevronRight,
+  IconSend,
 } from '@/components/ui/icons';
 import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import { usePanelFeatureAvailability } from '@/hooks/usePanelFeatureAvailability';
@@ -361,6 +363,21 @@ function SystemPageContent() {
                 <div className={styles.linkDesc}>{t('system_info.link_docs_desc')}</div>
               </div>
             </a>
+
+            {updates.available && (
+              <Link to="/system/usage-export" className={styles.linkCard}>
+                <div className={styles.linkIcon}>
+                  <IconSend size={22} />
+                </div>
+                <div className={styles.linkContent}>
+                  <div className={styles.linkTitle}>
+                    {t('usage_export.title')}
+                    <IconChevronRight size={14} />
+                  </div>
+                  <div className={styles.linkDesc}>{t('usage_export.link_description')}</div>
+                </div>
+              </Link>
+            )}
           </div>
         </Card>
 

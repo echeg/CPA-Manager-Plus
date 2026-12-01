@@ -86,3 +86,4 @@ The page uses a compact model-usage summary to show which prices are active. It 
 - Missing token, service tier, long-context, or cache fields reduce estimate accuracy.
 - Subscriptions, grants, non-context tiers, unsupported dynamic-mode prices, and multiple currencies may not fit a single price entry.
 - Historical cost may be displayed using current prices after an update; the price table is not an immutable billing snapshot.
+- With [usage export](../operations/usage-export.md) enabled, every hour that is sent again carries its cost at the current prices; the receiver bills the highest cost it has seen for an hour, so a price decrease is not refunded.

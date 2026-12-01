@@ -18,6 +18,7 @@ Use this page to confirm which features each usage option provides and what evid
 | Request monitoring and failure diagnosis         | ❌                          | ✅              |
 | Usage and cost analytics                         | ❌                          | ✅              |
 | Model prices and API key aliases                 | ❌                          | ✅              |
+| Usage export to an external billing receiver     | ❌                          | ✅              |
 | Scheduled account inspection and history         | ❌                          | ✅              |
 | Quota cooldowns and account action queue         | ❌                          | ✅              |
 | Login credential                                 | CPA Management Key          | CPAMP Admin Key |
