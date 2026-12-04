@@ -941,6 +941,7 @@ export function useUsageAnalytics() {
     setActiveTab,
     bounds,
     resolvedGranularity,
+    hasAnalyticsResponse: analyticsData !== null,
     loading: analytics.loading,
     error: analytics.error || monitoringMetaError,
     enabled: analytics.enabled,

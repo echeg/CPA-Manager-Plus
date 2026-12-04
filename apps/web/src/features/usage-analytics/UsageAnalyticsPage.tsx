@@ -2581,7 +2581,14 @@ function UsageAnalyticsPageInner() {
     { value: 'hit', label: t('usage_analytics.cache_status_hit') },
     { value: 'miss', label: t('usage_analytics.cache_status_miss') },
   ];
-  const noData = !usage.loading && !usage.error && !hasUsageData(usage.summary, usage.timeline);
+  const resultTab = usage.hasAnalyticsResponse ? usage.activeTab : null;
+  const waitingForResults =
+    !usage.hasAnalyticsResponse && (usage.loading || (usage.enabled && !usage.error));
+  const noData =
+    !usage.loading &&
+    !waitingForResults &&
+    !usage.error &&
+    !hasUsageData(usage.summary, usage.timeline);
   const rankRowLimit = 8;
   const credentialRankRowLimit = 10;
   const apiKeyRankContext =
@@ -2964,6 +2971,13 @@ function UsageAnalyticsPageInner() {
 
       <UsageCoverageWarning coverage={usage.coverage} t={t} />
 
+      {waitingForResults ? (
+        <div className={styles.chartEmptyInline} role="status">
+          <IconRefreshCw size={24} />
+          <span>{t('common.loading')}</span>
+        </div>
+      ) : null}
+
       {noData ? (
         <EmptyState
           title={t('usage_analytics.empty_title')}
@@ -2971,7 +2985,7 @@ function UsageAnalyticsPageInner() {
         />
       ) : null}
 
-      {usage.activeTab === 'overview' ? (
+      {resultTab === 'overview' ? (
         <>
           <UsageSummarySection cards={overviewSummaryCards} />
 
@@ -3025,7 +3039,7 @@ function UsageAnalyticsPageInner() {
         </>
       ) : null}
 
-      {usage.activeTab === 'trends' ? (
+      {resultTab === 'trends' ? (
         <>
           <UsageSummarySection cards={trendSummaryCards} />
 
@@ -3171,7 +3185,7 @@ function UsageAnalyticsPageInner() {
         </>
       ) : null}
 
-      {usage.activeTab === 'models' ? (
+      {resultTab === 'models' ? (
         <>
           <UsageSummarySection cards={modelSummaryCards} />
           <section className={styles.tablePanel}>
@@ -3263,7 +3277,7 @@ function UsageAnalyticsPageInner() {
         </>
       ) : null}
 
-      {usage.activeTab === 'apiKeys' ? (
+      {resultTab === 'apiKeys' ? (
         <>
           <UsageSummarySection cards={apiKeySummaryCards} />
           <section className={styles.apiKeyAnalysisGrid}>
@@ -3372,7 +3386,7 @@ function UsageAnalyticsPageInner() {
         </>
       ) : null}
 
-      {usage.activeTab === 'credentials' ? (
+      {resultTab === 'credentials' ? (
         <>
           <UsageSummarySection cards={credentialSummaryCards} />
           <section className={styles.credentialAnalysisGrid}>
@@ -3488,7 +3502,7 @@ function UsageAnalyticsPageInner() {
         </>
       ) : null}
 
-      {usage.activeTab === 'heatmap' ? (
+      {resultTab === 'heatmap' ? (
         <>
           <UsageSummarySection cards={heatmapSummaryCards} />
           <section className={styles.chartPanel}>

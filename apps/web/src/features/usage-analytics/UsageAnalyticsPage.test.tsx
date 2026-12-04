@@ -240,6 +240,7 @@ const createUsageState = (overrides: Record<string, unknown> = {}) => {
     bounds: { fromMs: point.bucketMs, toMs: point.bucketEndMs },
     resolvedGranularity: 'hour',
     loading: false,
+    hasAnalyticsResponse: true,
     error: '',
     enabled: true,
     unavailableReason: '',
@@ -548,6 +549,25 @@ beforeEach(() => {
 });
 
 describe('UsageAnalyticsPage', () => {
+  it('shows loading and timeout states until results arrive for the selected key', () => {
+    const filters = { ...USAGE_ANALYTICS_DEFAULT_FILTERS, apiKeyHash: 'abcdef1234567890' };
+    const filteredState = { activeTab: 'models', filters, hasAnalyticsResponse: false };
+    mocks.usageState = createUsageState({ ...filteredState, loading: true });
+    const renderer = renderPage();
+    expect(getText(renderer.root)).toContain('common.loading');
+    expect(getText(renderer.root)).not.toContain('usage_analytics.model_rank_title');
+
+    mocks.usageState = createUsageState({ ...filteredState, error: 'timeout of 30000ms exceeded' });
+    act(() => renderer.update(<UsageAnalyticsPage />));
+    expect(getText(renderer.root)).toContain('timeout of 30000ms exceeded');
+    expect(getText(renderer.root)).not.toContain('usage_analytics.model_rank_title');
+    expect(getText(renderer.root)).not.toContain('usage_analytics.empty_title');
+
+    mocks.usageState = createUsageState({ ...filteredState, hasAnalyticsResponse: true });
+    act(() => renderer.update(<UsageAnalyticsPage />));
+    expect(getText(renderer.root)).toContain('usage_analytics.model_rank_title');
+  });
+
   it('renders overview as the default tab with risk, trend, and contribution panels', () => {
     const renderer = renderPage();
     const text = getText(renderer.root);
