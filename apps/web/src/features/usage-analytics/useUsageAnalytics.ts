@@ -1,10 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
+import { isDemoMode } from '@/features/demo/demoMode';
+import {
+  routingProfilesApi,
+  type ApiCredentials,
+} from '@/features/personal-quota-support/services/api/routingProfiles';
+import { useAuthStore } from '@/stores/useAuthStore';
 import { useMonitoringAnalytics } from '@/features/monitoring/hooks/useMonitoringAnalytics';
 import { useUsageData } from '@/features/monitoring/hooks/useUsageData';
 import { buildApiKeyDisplayMap } from '@/features/monitoring/model/apiKeys';
 import { buildMonitoringAuthMetaMap } from '@/features/monitoring/model/authMeta';
-import { readString } from '@/features/monitoring/model/base';
+import { maskEmailLike, readString } from '@/features/monitoring/model/base';
 import type { MonitoringChannelMeta } from '@/features/monitoring/model/types';
 import { loadMonitoringMetaPayload } from '@/features/monitoring/services/monitoringMetaService';
 import type { MonitoringAnalyticsRequest } from '@/services/api/usageService';
@@ -146,6 +152,21 @@ export function useUsageAnalytics() {
     null
   );
   const browserTimeZone = useMemo(() => getBrowserTimeZone(), []);
+  const apiBase = useAuthStore((state) => state.apiBase);
+  const managementKey = useAuthStore((state) => state.managementKey);
+  const [routingKeys, setRoutingKeys] = useState<ApiCredentials | null>(null);
+  useEffect(() => {
+    setRoutingKeys(null);
+    if (!apiBase || !managementKey || (__DEMO_SITE__ && isDemoMode())) return;
+    let active = true;
+    void routingProfilesApi.get().catch(() => null).then((profiles) => {
+      if (active && profiles) setRoutingKeys(profiles.apiCredentials);
+    });
+    return () => {
+      active = false;
+    };
+  }, [apiBase, managementKey, refreshGeneration]);
+
   const apiKeyDisplayMap = useMemo(
     () => buildApiKeyDisplayMap(config?.apiKeys || [], apiKeyAliases || []),
     [apiKeyAliases, config?.apiKeys]
@@ -595,6 +616,30 @@ export function useUsageAnalytics() {
 
   const selectedModel =
     adapted.modelRows.find((row) => row.id === selectedModelId) ?? adapted.modelRows[0] ?? null;
+  const filterOptions = filterSelectorsData?.filter_options ?? adapted.filterOptions;
+  const providerCredentialOptions = useMemo(() => {
+    const labels = new Map<string, string>();
+    for (const row of filterOptions?.account_stats ?? []) {
+      for (const index of row.auth_indices ?? []) {
+        const name = authFileMap.get(index)?.name || row.auth_label_snapshot || row.account_snapshot;
+        labels.set(index, maskEmailLike(name || row.auth_provider_snapshot || index));
+      }
+    }
+    for (const [index, entry] of sourceInfoMap.byAuthIndex) {
+      if (entry) labels.set(index, entry.displayName);
+    }
+    for (const [provider, keys] of Object.entries(routingKeys ?? {})) {
+      for (const key of keys) labels.set(key.authIndex, key.label || provider);
+    }
+    if (filters.authIndex !== 'all' && !labels.has(filters.authIndex)) {
+      labels.set(filters.authIndex, filters.authIndex);
+    }
+    return Array.from(labels, ([value, name]) => ({
+      value,
+      label: name === value ? name : `${name} · ${value.slice(-8)}`,
+    })).sort((a, b) => a.label.localeCompare(b.label));
+  }, [filterOptions, authFileMap, sourceInfoMap, routingKeys, filters.authIndex]);
+
   const selectedApiKey =
     adapted.apiKeyRows.find((row) => {
       const apiKeyHash = getSelectableApiKeyHash(row.apiKeyHash);
@@ -995,7 +1040,8 @@ export function useUsageAnalytics() {
     insights,
     anomalyPoints: adapted.anomalyPoints,
     drilldownPreview: adapted.drilldownPreview,
-    filterOptions: filterSelectorsData?.filter_options ?? adapted.filterOptions,
+    filterOptions,
+    providerCredentialOptions,
     selectedBucket,
     selectBucket,
     anomalyAnalysis,

@@ -4788,6 +4788,7 @@
     "hide_advanced_filters": "收起進階篩選",
     "filter_provider": "Provider",
     "filter_auth_file": "認證檔案",
+    "filter_all_provider_credentials": "所有供應商金鑰與帳戶",
     "filter_all_auth_files": "全部認證檔案",
     "filter_search": "搜尋用量記錄",
     "filter_search_placeholder": "搜尋請求 ID、模型、API Key、憑證、Provider、介面或失敗原因",

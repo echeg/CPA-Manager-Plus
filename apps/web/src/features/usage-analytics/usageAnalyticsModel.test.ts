@@ -193,6 +193,19 @@ describe('usage analytics request model', () => {
     expect(buildUsageAnalyticsFilters({ model: 'all' }, { exactModel: true })).toEqual({});
   });
 
+  it('keeps the upstream credential and client key independent in spend and drilldowns', () => {
+    const filters = { authIndex: 'upstream-1', apiKeyHash: 'client-2' };
+    expect(buildUsageAnalyticsFilters(filters)).toEqual({
+      auth_indices: ['upstream-1'],
+      api_key_hashes: ['client-2'],
+    });
+    const url = buildMonitoringDetailUrl({ bucketMs: 1000, bucketEndMs: 2000 }, filters);
+    const params = new URLSearchParams(url.split('?')[1]);
+    expect(params.get('auth_index')).toBe('upstream-1');
+    expect(params.get('api_key_hash')).toBe('client-2');
+    expect(buildUsageAnalyticsFilters({ authIndex: 'all' })).toEqual({});
+  });
+
   it('keeps model options verbatim and quotes edge whitespace in their labels', () => {
     expect(buildModelOptionValues(['spaced ', 'spaced', '  ', null, 'spaced', 'alpha'])).toEqual([
       'alpha',

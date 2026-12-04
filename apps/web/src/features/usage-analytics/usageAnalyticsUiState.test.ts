@@ -174,7 +174,7 @@ describe('usageAnalyticsUiState', () => {
   it('builds ui state from usage analytics query parameters', () => {
     const state = buildUsageAnalyticsUiStateFromSearchParams(
       new URLSearchParams(
-        'tab=apiKeys&time_range=custom&from_ms=1000&to_ms=2000&granularity=day&model=gpt-4o&api_key_hash=ABC&provider=OpenAI&auth_file=auth.json&status=failed&search=req-42&min_latency_ms=10000&cache_status=hit&api_key_keyword=key'
+        'tab=apiKeys&time_range=custom&from_ms=1000&to_ms=2000&granularity=day&model=gpt-4o&api_key_hash=ABC&auth_index=upstream-1&provider=OpenAI&auth_file=auth.json&status=failed&search=req-42&min_latency_ms=10000&cache_status=hit&api_key_keyword=key'
       )
     );
 
@@ -187,6 +187,7 @@ describe('usageAnalyticsUiState', () => {
         granularity: 'day',
         model: 'gpt-4o',
         apiKeyHash: 'ABC',
+        authIndex: 'upstream-1',
         provider: 'OpenAI',
         authFile: 'auth.json',
         status: 'failed',

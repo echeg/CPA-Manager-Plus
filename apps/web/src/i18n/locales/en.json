@@ -4793,6 +4793,7 @@
     "hide_advanced_filters": "Hide advanced filters",
     "filter_provider": "Provider",
     "filter_auth_file": "Auth file",
+    "filter_all_provider_credentials": "All provider keys & accounts",
     "filter_all_auth_files": "All login files",
     "filter_search": "Search usage records",
     "filter_search_placeholder": "Search request ID, model, API key, account, provider, request path, or failure",

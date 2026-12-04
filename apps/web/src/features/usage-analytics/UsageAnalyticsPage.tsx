@@ -2483,22 +2483,28 @@ function UsageAnalyticsPageInner() {
       : `/monitoring?api_key_hash=${encodeURIComponent(apiKeyHash)}`;
   };
   const buildCredentialMonitoringUrl = (
-    row: Pick<UsageRankRow, 'authFile' | 'projectId'> | null | undefined,
+    row: Pick<UsageRankRow, 'authFile' | 'authIndex' | 'projectId'> | null | undefined,
     status?: UsageAnalyticsStatus
-  ) =>
-    usage.bounds
-      ? buildMonitoringDetailUrl(
-          { bucketMs: usage.bounds.fromMs, bucketEndMs: usage.bounds.toMs },
-          {
-            ...usage.filters,
-            authFile: row?.authFile || usage.filters.authFile,
-            projectId: row?.projectId || undefined,
-            status: status ?? usage.filters.status,
-          }
-        )
-      : `/monitoring?auth_file=${encodeURIComponent(row?.authFile || '')}&project_id=${encodeURIComponent(
-          row?.projectId || ''
-        )}`;
+  ) => {
+    const authIndex = row?.authIndex || usage.filters.authIndex;
+    if (!usage.bounds) {
+      const params = new URLSearchParams();
+      if (authIndex && authIndex !== 'all') params.set('auth_index', authIndex);
+      if (row?.authFile) params.set('auth_file', row.authFile);
+      if (row?.projectId) params.set('project_id', row.projectId);
+      return `/monitoring?${params}`;
+    }
+    return buildMonitoringDetailUrl(
+      { bucketMs: usage.bounds.fromMs, bucketEndMs: usage.bounds.toMs },
+      {
+        ...usage.filters,
+        authIndex,
+        authFile: row?.authFile || usage.filters.authFile,
+        projectId: row?.projectId || undefined,
+        status: status ?? usage.filters.status,
+      }
+    );
+  };
   const openApiKeyCombinationHeatmap = () => {
     const apiKeyHash = getSelectableApiKeyHash(usage.selectedApiKey?.apiKeyHash);
     if (apiKeyHash) {
@@ -2879,6 +2885,16 @@ function UsageAnalyticsPageInner() {
                 options={apiKeyOptions}
                 onChange={(apiKeyHash) => updateFilters({ apiKeyHash })}
                 ariaLabel={t('usage_analytics.filter_api_key')}
+                triggerClassName={styles.filterSelectTrigger}
+              />
+              <Select
+                value={usage.filters.authIndex}
+                options={[
+                  { value: 'all', label: t('usage_analytics.filter_all_provider_credentials') },
+                  ...usage.providerCredentialOptions,
+                ]}
+                onChange={(authIndex) => updateFilters({ authIndex })}
+                ariaLabel={t('usage_analytics.filter_all_provider_credentials')}
                 triggerClassName={styles.filterSelectTrigger}
               />
               <Select

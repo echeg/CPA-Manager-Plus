@@ -77,6 +77,7 @@ export type UsageAnalyticsFiltersState = {
   granularity: UsageAnalyticsGranularity;
   model: string;
   apiKeyHash: string;
+  authIndex: string;
   provider: string;
   authFile: string;
   status: UsageAnalyticsStatus;
@@ -495,6 +496,7 @@ export const USAGE_ANALYTICS_DEFAULT_FILTERS: UsageAnalyticsFiltersState = {
   apiKeyHash: 'all',
   provider: 'all',
   authFile: 'all',
+  authIndex: 'all',
   status: 'all',
   searchQuery: '',
   minLatencyMs: 'all',
@@ -764,7 +766,7 @@ export const buildUsageAnalyticsFilters = (
   filters: Partial<
     Pick<
       UsageAnalyticsFiltersState,
-      'model' | 'apiKeyHash' | 'provider' | 'authFile' | 'status' | 'minLatencyMs' | 'cacheStatus'
+      'model' | 'apiKeyHash' | 'authIndex' | 'provider' | 'authFile' | 'status' | 'minLatencyMs' | 'cacheStatus'
     >
   >,
   options: { exactModel?: boolean } = {}
@@ -784,6 +786,9 @@ export const buildUsageAnalyticsFilters = (
     } else {
       payload.models = [model.trim()];
     }
+  }
+  if (filters.authIndex && isActiveSelectValue(filters.authIndex)) {
+    payload.auth_indices = [filters.authIndex.trim()];
   }
   if (apiKeyHash) {
     payload.api_key_hashes = [apiKeyHash];
@@ -2880,6 +2885,7 @@ export const buildMonitoringDetailUrl = (
       | 'apiKeyHash'
       | 'provider'
       | 'authFile'
+      | 'authIndex'
       | 'status'
       | 'searchQuery'
       | 'minLatencyMs'
@@ -2911,6 +2917,9 @@ export const buildMonitoringDetailUrl = (
   }
   if (isActiveSelectValue(authFile)) {
     params.set('auth_file', authFile.trim());
+  }
+  if (filters.authIndex && isActiveSelectValue(filters.authIndex)) {
+    params.set('auth_index', filters.authIndex.trim());
   }
   if (isActiveSelectValue(filters.projectId)) {
     params.set('project_id', filters.projectId!.trim());

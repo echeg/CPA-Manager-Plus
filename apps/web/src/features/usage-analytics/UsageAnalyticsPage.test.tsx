@@ -268,6 +268,7 @@ const createUsageState = (overrides: Record<string, unknown> = {}) => {
     timeline: [point],
     modelRows: [modelRow],
     apiKeyRows: [apiKeyRow],
+    providerCredentialOptions: [],
     credentialRows: [credentialRow],
     allCredentialRows: [credentialRow],
     providerRows: [
@@ -929,6 +930,19 @@ describe('UsageAnalyticsPage', () => {
     expect(text).not.toContain('usage_analytics.filter_request_type');
     expect(text).not.toContain('usage_analytics.filter_project_team');
     expect(text).not.toContain('usage_analytics.common_views_title');
+  });
+
+  it('selects a named provider key independently from a client key in the main filter bar', () => {
+    const option = { value: 'upstream-1', label: 'claude-apikey · upstream-1' };
+    const setFilters = vi.fn();
+    mocks.usageState = createUsageState({ providerCredentialOptions: [option], setFilters });
+    const renderer = renderPage();
+    const select = renderer.root.findAllByType(Select).find(
+      (node) => node.props.ariaLabel === 'usage_analytics.filter_all_provider_credentials'
+    );
+    expect(select?.props.options).toContainEqual(option);
+    act(() => select?.props.onChange(option.value));
+    expect(setFilters).toHaveBeenCalledWith({ authIndex: option.value });
   });
 
   it('excludes fallback API key IDs from API key filter options', () => {

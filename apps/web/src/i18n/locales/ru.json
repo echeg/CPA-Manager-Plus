@@ -4792,6 +4792,7 @@
     "hide_advanced_filters": "Скрыть расширенные фильтры",
     "filter_provider": "Провайдер",
     "filter_auth_file": "Файл входа",
+    "filter_all_provider_credentials": "Все ключи и аккаунты провайдеров",
     "filter_all_auth_files": "Все файлы авторизации",
     "filter_search": "Поиск записей использования",
     "filter_search_placeholder": "Искать ID запроса, модель, API-ключ, аккаунт, провайдера, адрес запроса или ошибку",

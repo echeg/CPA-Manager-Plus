@@ -120,6 +120,7 @@ export const normalizeUsageAnalyticsFilters = (value: unknown): UsageAnalyticsFi
     apiKeyHash: normalizeSelectValue(record.apiKeyHash),
     provider: normalizeSelectValue(record.provider),
     authFile: normalizeSelectValue(record.authFile),
+    authIndex: normalizeSelectValue(record.authIndex),
     status: normalizeStatus(record.status),
     searchQuery: normalizeInputValue(record.searchQuery),
     minLatencyMs: normalizeLatency(record.minLatencyMs),
@@ -171,6 +172,7 @@ const queryHasAnyFilter = (params: URLSearchParams) =>
     'api_key_hash',
     'provider',
     'auth_file',
+    'auth_index',
     'status',
     'search',
     'min_latency_ms',
@@ -210,6 +212,7 @@ export const buildUsageAnalyticsUiStateFromSearchParams = (
   if (params.has('model')) record.model = params.get('model');
   if (params.has('api_key_hash')) record.apiKeyHash = params.get('api_key_hash');
   if (params.has('provider')) record.provider = params.get('provider');
+  if (params.has('auth_index')) record.authIndex = params.get('auth_index');
   if (params.has('auth_file')) record.authFile = params.get('auth_file');
   if (params.has('status')) record.status = params.get('status');
   if (params.has('search')) record.searchQuery = params.get('search') ?? '';
@@ -257,6 +260,7 @@ export const buildUsageAnalyticsSearchParams = (state: UsageAnalyticsUiState) =>
   }
   setNonDefaultParam(params, 'api_key_hash', filters.apiKeyHash, defaults.apiKeyHash);
   setNonDefaultParam(params, 'provider', filters.provider, defaults.provider);
+  setNonDefaultParam(params, 'auth_index', filters.authIndex, defaults.authIndex);
   setNonDefaultParam(params, 'auth_file', filters.authFile, defaults.authFile);
   if (filters.status !== defaults.status) params.set('status', filters.status);
   setNonDefaultParam(params, 'search', filters.searchQuery, defaults.searchQuery);

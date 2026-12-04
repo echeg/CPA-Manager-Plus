@@ -4788,6 +4788,7 @@
     "hide_advanced_filters": "收起高级筛选",
     "filter_provider": "Provider",
     "filter_auth_file": "认证文件",
+    "filter_all_provider_credentials": "所有提供商密钥和账户",
     "filter_all_auth_files": "全部认证文件",
     "filter_search": "搜索用量记录",
     "filter_search_placeholder": "搜索请求 ID、模型、API Key、凭证、Provider、接口或失败原因",
