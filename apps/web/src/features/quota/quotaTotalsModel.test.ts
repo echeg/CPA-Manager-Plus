@@ -1,5 +1,8 @@
 import { beforeAll, describe, expect, test } from 'vitest';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import i18n from '@/i18n';
+import { QuotaTotalsStrip } from './components/QuotaTotalsStrip';
 import type { ClaudeQuotaState, CodexQuotaState } from '@/features/personal-quota-support/types';
 import type { QuotaFileEntry } from '@/features/quota/logic';
 import { buildQuotaTotals } from '@/features/quota/quotaTotalsModel';
@@ -114,15 +117,41 @@ describe('quota totals model', () => {
     expect(totals.tiles[2].label).toBe('Weekly limit');
   });
 
-  test('reports unknown totals instead of zero when any account lacks data', () => {
+  test('counts measured windows even when another account has no percentage', () => {
     const totals = buildQuotaTotals(
       [entry('codex-a.json', 'codex'), entry('codex-x.json', 'codex')],
       (item) => (item.file.name === 'codex-a.json' ? codex(30) : codex(null)) as never,
       i18n.t,
       now
     );
-    expect(totals.tiles[0].remaining).toBeNull();
-    expect(totals.tiles[0].segments).toEqual([70, null]);
+    expect(totals.tiles[0]).toMatchObject({
+      remaining: 70, capacity: 100, knownCount: 1, segments: [70, null],
+    });
+  });
+
+  test('shows weekly sums and coverage beside an expired Claude credential', () => {
+    const totals = buildQuotaTotals(
+      entries.filter((item) => item.type === 'claude'),
+      (item) => item.file.name === 'claude-a.json'
+        ? claude(100, 4)
+        : { status: 'error', errorStatus: 401, error: 'OAuth access token has expired', windows: [] },
+      i18n.t,
+      now
+    );
+    expect(totals.tiles.map((tile) => tile.remaining)).toEqual([0, 96]);
+    const html = renderToStaticMarkup(createElement(QuotaTotalsStrip, { totals, now }));
+    expect(html).toContain('<strong>0%</strong>');
+    expect(html).toContain('<strong>96%</strong>');
+    expect(html).toContain('of 100%');
+    expect(html).toContain(i18n.t('quota_management.ledger.observed', { count: 1, total: 2 }));
+  });
+
+  test('leaves the total unknown when no percentage was measured', () => {
+    const totals = buildQuotaTotals([entry('unknown.json', 'codex')], () => codex(null), i18n.t, now);
+    expect(totals.tiles[0]).toMatchObject({ remaining: null, knownCount: 0, segments: [null] });
+    const html = renderToStaticMarkup(createElement(QuotaTotalsStrip, { totals, now }));
+    expect(html).toContain('data-total-unknown');
+    expect(html).not.toContain('of 0%');
   });
 
   test('counts held resets per provider and finds the soonest expiry', () => {

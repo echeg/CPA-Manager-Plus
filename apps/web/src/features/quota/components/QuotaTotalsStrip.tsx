@@ -38,7 +38,9 @@ export function QuotaTotalsStrip({ totals, now }: { totals: QuotaTotals; now: nu
               ) : (
                 <strong>{Math.round(tile.remaining)}%</strong>
               )}
-              <span>{t('quota_management.totals.of_capacity', { capacity: tile.capacity })}</span>
+              {tile.knownCount > 0 && (
+                <span>{t('quota_management.totals.of_capacity', { capacity: tile.capacity })}</span>
+              )}
             </div>
             <div className={styles.segments} aria-hidden="true">
               {tile.segments.map((segment, index) => (
@@ -51,6 +53,14 @@ export function QuotaTotalsStrip({ totals, now }: { totals: QuotaTotals; now: nu
                 </span>
               ))}
             </div>
+            {tile.knownCount < tile.credentialCount && (
+              <div className={styles.foot}>
+                {t('quota_management.ledger.observed', {
+                  count: tile.knownCount,
+                  total: tile.credentialCount,
+                })}
+              </div>
+            )}
             {reset && <div className={styles.foot}>{reset}</div>}
           </div>
         );

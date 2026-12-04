@@ -12,7 +12,8 @@ export interface QuotaTotalTile {
   windowId: string;
   label: string;
   credentialCount: number;
-  /** Summed remaining percent; null when any account lacks this window's data. */
+  knownCount: number;
+  /** Sum over observed accounts for this window; null when there are no observations. */
   remaining: number | null;
   capacity: number;
   /** Remaining percent per account, in entry order. */
@@ -46,6 +47,7 @@ function tile(
     windowId: aggregate.primary.id,
     label: aggregate.primary.label,
     credentialCount: rows.length,
+    knownCount: aggregate.knownCount,
     remaining: aggregate.remaining,
     capacity: aggregate.capacity,
     segments: aggregate.windows.map((window) => window?.remaining ?? null),

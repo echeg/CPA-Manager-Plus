@@ -147,8 +147,8 @@ export function primaryLedgerWindow(windows: LedgerWindow[]): LedgerWindow | und
 export function summarizeLedgerWindows(rows: LedgerWindow[][], now: number) {
   const primary = primaryLedgerWindow(rows.flat());
   const windows = rows.map((row) => row.find((window) => window.id === primary?.id));
-  const known = windows.filter(
-    (window) => window?.remaining !== null && window?.remaining !== undefined
+  const known = windows.flatMap((window) =>
+    window?.remaining == null ? [] : [window.remaining]
   );
   const resets = windows.flatMap((window) =>
     window?.resetAtMs && window.resetAtMs > now ? [window.resetAtMs] : []
@@ -157,12 +157,8 @@ export function summarizeLedgerWindows(rows: LedgerWindow[][], now: number) {
     primary,
     windows,
     knownCount: known.length,
-    // Missing observations must never be presented as zero remaining capacity.
-    remaining:
-      known.length === rows.length && rows.length > 0
-        ? known.reduce((total, window) => total + (window?.remaining ?? 0), 0)
-        : null,
-    capacity: rows.length * 100,
+    remaining: known.length ? known.reduce((total, value) => total + value, 0) : null,
+    capacity: known.length * 100,
     resetAtMs: resets.length ? Math.min(...resets) : null,
   };
 }

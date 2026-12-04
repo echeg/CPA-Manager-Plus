@@ -76,9 +76,9 @@ describe('quota ledger', () => {
   test('unknown or missing observations do not appear as exhausted quota', () => {
     const rows = [ledgerWindows('claude', claudeQuota(0, 0, now + 1000), i18n.t), []];
     const summary = summarizeLedgerWindows(rows, now);
-    expect(summary.remaining).toBeNull();
+    expect(summary.remaining).toBe(100);
     expect(summary.knownCount).toBe(1);
-    expect(summary.capacity).toBe(200);
+    expect(summary.capacity).toBe(100);
     const codex: CodexQuotaState = {
       status: 'success',
       windows: [{ id: 'weekly', label: 'Weekly limit', usedPercent: null, resetLabel: '-' }],
@@ -191,8 +191,8 @@ describe('quota ledger', () => {
     expect(ordinary).toContain('width:100%');
     expect(ordinary).toContain(buildResetDisplay(null, ordinaryReset, now, 'en')!.absolute);
     expect(fable).toContain('aria-label="7-day Fable 5"');
-    expect(fable).toContain('<strong>--</strong>');
-    expect(fable).toContain('of 200%');
+    expect(fable).toContain('<strong>20%</strong>');
+    expect(fable).toContain('of 100%');
     expect(fable).toContain('width:20%');
     expect(fable).toContain('width:0%');
     expect(fable).toContain(buildResetDisplay(null, fableReset, now, 'en')!.absolute);

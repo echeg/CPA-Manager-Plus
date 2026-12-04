@@ -111,7 +111,9 @@ function SummaryWindow({
         <strong>
           {aggregate.remaining === null ? '--' : `${Math.round(aggregate.remaining)}%`}
         </strong>
-        <span>{t('quota_management.ledger.capacity', { value: aggregate.capacity })}</span>
+        {aggregate.knownCount > 0 && (
+          <span>{t('quota_management.ledger.capacity', { value: aggregate.capacity })}</span>
+        )}
       </div>
       <div className={styles.segments}>
         {aggregate.windows.map((window, index) => (
