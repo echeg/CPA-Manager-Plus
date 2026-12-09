@@ -159,6 +159,21 @@ func TestPanelPathStillServesExternalFile(t *testing.T) {
 	}
 }
 
+// A Last-Modified validator without Cache-Control lets browsers reuse a stale
+// panel heuristically for hours after a PANEL_PATH deploy.
+func TestPanelPathRequiresRevalidation(t *testing.T) {
+	panelPath := filepath.Join(t.TempDir(), "management.html")
+	if err := os.WriteFile(panelPath, []byte("<html>external</html>"), 0o600); err != nil {
+		t.Fatalf("write panel: %v", err)
+	}
+	s := New(panelPath, fstest.MapFS{embeddedPanelFile: &fstest.MapFile{Data: []byte(embeddedPanelBody)}})
+
+	rr := serve(t, s, http.MethodGet, "/management.html", nil)
+	if got := rr.Header().Get("Cache-Control"); got != "no-cache" {
+		t.Fatalf("Cache-Control = %q, want %q", got, "no-cache")
+	}
+}
+
 func TestPanelPathFallsBackToEmbeddedWhenMissing(t *testing.T) {
 	s := New(filepath.Join(t.TempDir(), "absent.html"), fstest.MapFS{embeddedPanelFile: &fstest.MapFile{Data: []byte(embeddedPanelBody)}})
 

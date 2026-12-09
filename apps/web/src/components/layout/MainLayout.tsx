@@ -14,6 +14,7 @@ import { PageTransition } from '@/components/common/PageTransition';
 import { DatabaseMaintenanceBanner } from '@/components/common/DatabaseMaintenanceBanner';
 import { DatabaseMaintenanceProvider } from '@/components/common/DatabaseMaintenanceContext';
 import { MainRoutes } from '@/router/MainRoutes';
+import { buildStamp } from './buildStamp';
 import {
   IconGithub,
   IconSidebarAuthFiles,
@@ -59,6 +60,12 @@ import type { Theme, VisualEffectsMode } from '@/types';
 
 const SIDEBAR_ICON_SIZE = 20;
 const GITHUB_REPOSITORY_URL = 'https://github.com/echeg/CPA-Manager-Plus';
+
+const appBuild = buildStamp({
+  version: __APP_VERSION__,
+  commit: __APP_COMMIT__,
+  builtAt: __APP_BUILT_AT__,
+});
 
 const sidebarIcons: Record<string, ReactNode> = {
   dashboard: <IconSidebarDashboard size={SIDEBAR_ICON_SIZE} />,
@@ -992,6 +999,16 @@ function MainLayoutContent({ routeBase = '', demoMode = false }: MainLayoutProps
                 ))}
               </div>
             ))}
+          </div>
+          <div className="sidebar-build" title={appBuild.title} data-sidebar-build>
+            {showSidebarLabels ? (
+              <>
+                <span>{appBuild.line}</span>
+                {appBuild.date && <span>{appBuild.date}</span>}
+              </>
+            ) : (
+              <span>{__APP_COMMIT__.slice(0, 7)}</span>
+            )}
           </div>
         </aside>
 

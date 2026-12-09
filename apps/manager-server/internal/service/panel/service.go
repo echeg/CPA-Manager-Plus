@@ -78,6 +78,9 @@ func (s *Service) ServeManagementHTML(w http.ResponseWriter, r *http.Request, wr
 				return
 			}
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			// Without it browsers cache heuristically off Last-Modified and keep
+			// showing the previous panel for hours after a PANEL_PATH swap.
+			w.Header().Set("Cache-Control", "no-cache")
 			http.ServeContent(w, r, "management.html", info.ModTime(), file)
 			return
 		}

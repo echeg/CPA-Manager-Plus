@@ -472,6 +472,30 @@
   }
 }
 
+.sidebar-build {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 16px 12px;
+  border-top: 1px solid var(--app-border);
+  font-family: $font-mono;
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+
+  span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .sidebar.collapsed & {
+    align-items: center;
+    padding: 8px 4px 12px;
+  }
+}
+
 .nav-menu-section {
   display: flex;
   flex-direction: column;

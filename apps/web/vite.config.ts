@@ -35,6 +35,20 @@ function getVersion(): string {
   return 'dev';
 }
 
+// Short source commit, marked -dirty when the build includes uncommitted changes.
+function getCommit(): string {
+  if (process.env.SOURCE_COMMIT) {
+    return process.env.SOURCE_COMMIT;
+  }
+  try {
+    const sha = execSync('git rev-parse --short HEAD', { encoding: 'utf8' }).trim();
+    const dirty = execSync('git status --porcelain', { encoding: 'utf8' }).trim() !== '';
+    return dirty ? `${sha}-dirty` : sha;
+  } catch {
+    return '';
+  }
+}
+
 const isDemoSiteBuild = (mode: string) =>
   mode === 'demo' || process.env.DEMO_SITE === 'true' || process.env.VITE_DEMO_SITE === 'true';
 
@@ -52,6 +66,8 @@ export default defineConfig(({ mode }) => {
     ],
     define: {
       __APP_VERSION__: JSON.stringify(getVersion()),
+      __APP_COMMIT__: JSON.stringify(getCommit()),
+      __APP_BUILT_AT__: JSON.stringify(new Date().toISOString()),
       __DEMO_SITE__: JSON.stringify(demoSite || mode === 'test')
     },
     resolve: {
