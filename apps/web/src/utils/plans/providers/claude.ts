@@ -32,3 +32,14 @@ export const resolveClaudePlanDescriptor = (planType: unknown): PlanResolverDesc
   const normalized = normalizeRawPlanType(planType);
   return normalized ? (CLAUDE_PLAN_DESCRIPTORS[normalized] ?? null) : null;
 };
+
+/**
+ * The OAuth profile only flags `has_claude_max`; the multiplier lives in
+ * `organization.rate_limit_tier` (`default_claude_max_20x`, `default_claude_max_5x`).
+ */
+export const claudeMaxPlanFromTier = (tier: unknown): 'plan_max5' | 'plan_max20' | 'plan_max' => {
+  const value = typeof tier === 'string' ? tier.trim().toLowerCase() : '';
+  if (value.endsWith('max_20x')) return 'plan_max20';
+  if (value.endsWith('max_5x')) return 'plan_max5';
+  return 'plan_max';
+};

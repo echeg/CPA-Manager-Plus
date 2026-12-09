@@ -79,6 +79,7 @@ import {
   parseKimiUsagePayload,
   parseXaiBillingPayload,
 } from './parsers';
+import { claudeMaxPlanFromTier } from '@/utils/plans/providers/claude';
 import { resolveCodexChatgptAccountId, resolveCodexPlanType } from './resolvers';
 import {
   buildCodexQuotaWindowInfos,
@@ -739,7 +740,7 @@ const resolveClaudePlanType = (profile: ClaudeProfileResponse | null): string | 
   if (!profile) return null;
 
   const hasClaudeMax = normalizeFlagValue(profile.account?.has_claude_max);
-  if (hasClaudeMax) return 'plan_max';
+  if (hasClaudeMax) return claudeMaxPlanFromTier(profile.organization?.rate_limit_tier);
 
   const hasClaudePro = normalizeFlagValue(profile.account?.has_claude_pro);
   if (hasClaudePro) return 'plan_pro';

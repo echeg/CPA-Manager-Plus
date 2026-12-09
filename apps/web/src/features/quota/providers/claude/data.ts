@@ -32,6 +32,7 @@ import {
 } from '@/features/quota/utils/quota';
 import { normalizeAuthIndex } from '@/features/quota/utils/authIndex';
 import type { QuotaProviderData } from '../types';
+import { claudeMaxPlanFromTier } from '@/utils/plans/providers/claude';
 
 export type ClaudeQuotaData = {
   windows: ClaudeQuotaWindow[];
@@ -166,7 +167,7 @@ export const resolveClaudePlanType = (profile: ClaudeProfileResponse | null): st
 
   // Account flags include personal subscriptions even for a Team-scoped token.
   const hasClaudeMax = normalizeFlagValue(profile.account?.has_claude_max);
-  if (hasClaudeMax) return 'plan_max';
+  if (hasClaudeMax) return claudeMaxPlanFromTier(profile.organization?.rate_limit_tier);
 
   const hasClaudePro = normalizeFlagValue(profile.account?.has_claude_pro);
   if (hasClaudePro) return 'plan_pro';
