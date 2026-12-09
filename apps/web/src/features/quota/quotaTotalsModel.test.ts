@@ -212,7 +212,6 @@ describe('quota totals model', () => {
     expect(weekly.remaining).toBeCloseTo(97 * 0.25 + 55);
     expect(weekly.capacity).toBeCloseTo(125);
     expect(weekly.weights).toEqual([0.25, 1]);
-    expect(weekly.unweightedCount).toBe(0);
   });
 
   test('falls back to the credential file plan and counts unknown plans at full weight', () => {
@@ -226,11 +225,9 @@ describe('quota totals model', () => {
       now
     );
     const weekly = totals.tiles[1];
-    expect(weekly).toMatchObject({ weights: [0.05, 1], unweightedCount: 1 });
+    expect(weekly).toMatchObject({ weights: [0.05, 1] });
     expect(weekly.remaining).toBeCloseTo(5 + 50);
     expect(weekly.capacity).toBeCloseTo(105);
-    const html = renderToStaticMarkup(createElement(QuotaTotalsStrip, { totals, now }));
-    expect(html).toContain(i18n.t('quota_management.totals.unweighted', { count: 1 }));
   });
 
   test('counts held resets per provider and finds the soonest expiry', () => {

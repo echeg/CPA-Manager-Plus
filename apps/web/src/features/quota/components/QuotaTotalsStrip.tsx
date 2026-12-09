@@ -70,11 +70,6 @@ export function QuotaTotalsStrip({ totals, now }: { totals: QuotaTotals; now: nu
                 })}
               </div>
             )}
-            {tile.unweightedCount > 0 && (
-              <div className={styles.foot} data-total-unweighted>
-                {t('quota_management.totals.unweighted', { count: tile.unweightedCount })}
-              </div>
-            )}
             {reset && <div className={styles.foot}>{reset}</div>}
           </div>
         );

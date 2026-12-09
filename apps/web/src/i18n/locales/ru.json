@@ -5591,7 +5591,6 @@
       "title": "Итоги квот",
       "of_capacity": "из {{capacity}}%",
       "now_label": "Доступно сейчас",
-      "unweighted": "без веса плана: {{count}} · считаются как 100%",
       "resets_title": "Резеты в запасе",
       "resets_split": "{{claude}} Claude · {{codex}} Codex",
       "resets_next": "ближайший сгорает {{when}}"

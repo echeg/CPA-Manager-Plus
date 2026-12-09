@@ -15,8 +15,6 @@ export interface QuotaTotalTile {
   label: string;
   credentialCount: number;
   knownCount: number;
-  /** Observed accounts whose plan has no known limit multiple, counted at weight 1. */
-  unweightedCount: number;
   /** Plan-weighted sum over observed accounts; null when there are no observations. */
   remaining: number | null;
   /** Plan-weighted capacity of the observed accounts (100 per Max 20x / Pro 200). */
@@ -61,12 +59,10 @@ function weightedTile(
   let remaining = 0;
   let capacity = 0;
   let knownCount = 0;
-  let unweightedCount = 0;
   picks.forEach((pick, index) => {
     if (pick?.remaining == null) return;
     const weight = planWeights[index] ?? 1;
     knownCount += 1;
-    if (planWeights[index] == null) unweightedCount += 1;
     remaining += pick.remaining * weight;
     capacity += 100 * weight;
   });
@@ -79,7 +75,6 @@ function weightedTile(
     label,
     credentialCount: picks.length,
     knownCount,
-    unweightedCount,
     remaining: knownCount ? remaining : null,
     capacity,
     segments: picks.map((pick) => pick?.remaining ?? null),
