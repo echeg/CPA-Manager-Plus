@@ -39,12 +39,21 @@ export function QuotaTotalsStrip({ totals, now }: { totals: QuotaTotals; now: nu
                 <strong>{Math.round(tile.remaining)}%</strong>
               )}
               {tile.knownCount > 0 && (
-                <span>{t('quota_management.totals.of_capacity', { capacity: tile.capacity })}</span>
+                <span>
+                  {t('quota_management.totals.of_capacity', {
+                    capacity: Math.round(tile.capacity),
+                  })}
+                </span>
               )}
             </div>
             <div className={styles.segments} aria-hidden="true">
               {tile.segments.map((segment, index) => (
-                <span className={styles.track} key={index} data-total-segment>
+                <span
+                  className={styles.track}
+                  key={index}
+                  data-total-segment
+                  style={{ flexGrow: tile.weights[index] ?? 1 }}
+                >
                   <span
                     className={styles[tone(segment)]}
                     data-tone={tone(segment)}
@@ -59,6 +68,11 @@ export function QuotaTotalsStrip({ totals, now }: { totals: QuotaTotals; now: nu
                   count: tile.knownCount,
                   total: tile.credentialCount,
                 })}
+              </div>
+            )}
+            {tile.unweightedCount > 0 && (
+              <div className={styles.foot} data-total-unweighted>
+                {t('quota_management.totals.unweighted', { count: tile.unweightedCount })}
               </div>
             )}
             {reset && <div className={styles.foot}>{reset}</div>}

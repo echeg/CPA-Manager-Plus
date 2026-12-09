@@ -5591,6 +5591,8 @@
     "totals": {
       "title": "Quota totals",
       "of_capacity": "of {{capacity}}%",
+      "now_label": "Available now",
+      "unweighted": "plan without limit weight: {{count}} · counted as 100%",
       "resets_title": "Resets held",
       "resets_split": "{{claude}} Claude · {{codex}} Codex",
       "resets_next": "next expires {{when}}"

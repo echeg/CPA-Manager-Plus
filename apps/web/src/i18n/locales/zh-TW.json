@@ -5586,6 +5586,8 @@
     "totals": {
       "title": "額度匯總",
       "of_capacity": "共 {{capacity}}%",
+      "now_label": "目前可用",
+      "unweighted": "{{count}} 個方案無額度權重 · 按 100% 計",
       "resets_title": "持有的重置",
       "resets_split": "{{claude}} Claude · {{codex}} Codex",
       "resets_next": "最早到期 {{when}}"

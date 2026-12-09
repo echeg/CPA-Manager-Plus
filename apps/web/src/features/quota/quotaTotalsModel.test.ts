@@ -81,6 +81,29 @@ const codex = (used: number | null, credits: number[] = []) =>
     })),
   }) as CodexQuotaState;
 
+const codexWithFiveHour = (fiveHourUsed: number, weeklyUsed: number) =>
+  ({
+    status: 'success',
+    windows: [
+      {
+        id: 'five-hour',
+        label: '5-hour limit',
+        usedPercent: fiveHourUsed,
+        resetLabel: '-',
+        resetAtMs: now + 3_600_000,
+        periodHours: 5,
+      },
+      {
+        id: 'weekly',
+        label: 'Weekly limit',
+        usedPercent: weeklyUsed,
+        resetLabel: '-',
+        resetAtMs: now + 5 * day,
+      },
+    ],
+    rateLimitResetCredits: [],
+  }) as CodexQuotaState;
+
 const entry = (name: string, type: 'claude' | 'codex'): QuotaFileEntry => ({
   file: { name, type, provider: type } as never,
   type,
@@ -107,14 +130,16 @@ describe('quota totals model', () => {
     expect(
       totals.tiles.map((tile) => [tile.provider, tile.windowId, tile.remaining, tile.capacity])
     ).toEqual([
+      ['claude', 'now', 152, 200],
       ['claude', 'seven-day', 152, 200],
       ['claude', 'seven-day-fable', 198, 200],
+      ['codex', 'now', 166, 200],
       ['codex', 'weekly', 166, 200],
     ]);
-    expect(totals.tiles[0].segments).toEqual([97, 55]);
-    expect(totals.tiles[0].credentialCount).toBe(2);
-    expect(totals.tiles[0].resetAtMs).toBe(now + 5 * day);
-    expect(totals.tiles[2].label).toBe('Weekly limit');
+    expect(totals.tiles[1].segments).toEqual([97, 55]);
+    expect(totals.tiles[1].credentialCount).toBe(2);
+    expect(totals.tiles[1].resetAtMs).toBe(now + 5 * day);
+    expect(totals.tiles[4].label).toBe('Weekly limit');
   });
 
   test('counts measured windows even when another account has no percentage', () => {
@@ -124,7 +149,7 @@ describe('quota totals model', () => {
       i18n.t,
       now
     );
-    expect(totals.tiles[0]).toMatchObject({
+    expect(totals.tiles[1]).toMatchObject({
       remaining: 70, capacity: 100, knownCount: 1, segments: [70, null],
     });
   });
@@ -138,7 +163,7 @@ describe('quota totals model', () => {
       i18n.t,
       now
     );
-    expect(totals.tiles.map((tile) => tile.remaining)).toEqual([0, 96]);
+    expect(totals.tiles.map((tile) => tile.remaining)).toEqual([0, 0, 96]);
     const html = renderToStaticMarkup(createElement(QuotaTotalsStrip, { totals, now }));
     expect(html).toContain('<strong>0%</strong>');
     expect(html).toContain('<strong>96%</strong>');
@@ -148,10 +173,64 @@ describe('quota totals model', () => {
 
   test('leaves the total unknown when no percentage was measured', () => {
     const totals = buildQuotaTotals([entry('unknown.json', 'codex')], () => codex(null), i18n.t, now);
-    expect(totals.tiles[0]).toMatchObject({ remaining: null, knownCount: 0, segments: [null] });
+    expect(totals.tiles[1]).toMatchObject({ remaining: null, knownCount: 0, segments: [null] });
     const html = renderToStaticMarkup(createElement(QuotaTotalsStrip, { totals, now }));
     expect(html).toContain('data-total-unknown');
     expect(html).not.toContain('of 0%');
+  });
+
+  test('shows what each credential can spend now as the tightest of its limits', () => {
+    const totals = buildQuotaTotals(entries, quotaFor, i18n.t, now);
+    const claudeNow = totals.tiles[0];
+    expect(claudeNow).toMatchObject({ windowId: 'now', segments: [97, 55], knownCount: 2 });
+    expect(claudeNow.label).toBe(i18n.t('quota_management.totals.now_label'));
+    expect(claudeNow.resetAtMs).toBe(now + 3_600_000);
+  });
+
+  test('takes the 5-hour limit when it is tighter and the weekly one when 5-hour is absent', () => {
+    const totals = buildQuotaTotals(
+      [entry('codex-a.json', 'codex'), entry('codex-b.json', 'codex')],
+      (item) =>
+        (item.file.name === 'codex-a.json' ? codexWithFiveHour(80, 10) : codex(40)) as never,
+      i18n.t,
+      now
+    );
+    expect(totals.tiles[0]).toMatchObject({ windowId: 'now', segments: [20, 60], remaining: 80 });
+  });
+
+  test('weights each credential by its plan limit multiple', () => {
+    const totals = buildQuotaTotals(
+      entries.filter((item) => item.type === 'claude'),
+      (item) =>
+        (item.file.name === 'claude-a.json'
+          ? { ...claude(3, 0), planType: 'plan_max5' }
+          : { ...claude(45, 2), planType: 'plan_max20' }) as never,
+      i18n.t,
+      now
+    );
+    const weekly = totals.tiles.find((tile) => tile.windowId === 'seven-day')!;
+    expect(weekly.remaining).toBeCloseTo(97 * 0.25 + 55);
+    expect(weekly.capacity).toBeCloseTo(125);
+    expect(weekly.weights).toEqual([0.25, 1]);
+    expect(weekly.unweightedCount).toBe(0);
+  });
+
+  test('falls back to the credential file plan and counts unknown plans at full weight', () => {
+    const totals = buildQuotaTotals(
+      [
+        { file: { name: 'codex-a.json', type: 'codex', provider: 'codex', plan_type: 'plus' } as never, type: 'codex' },
+        entry('codex-b.json', 'codex'),
+      ],
+      (item) => codex(item.file.name === 'codex-a.json' ? 0 : 50) as never,
+      i18n.t,
+      now
+    );
+    const weekly = totals.tiles[1];
+    expect(weekly).toMatchObject({ weights: [0.05, 1], unweightedCount: 1 });
+    expect(weekly.remaining).toBeCloseTo(5 + 50);
+    expect(weekly.capacity).toBeCloseTo(105);
+    const html = renderToStaticMarkup(createElement(QuotaTotalsStrip, { totals, now }));
+    expect(html).toContain(i18n.t('quota_management.totals.unweighted', { count: 1 }));
   });
 
   test('counts held resets per provider and finds the soonest expiry', () => {
@@ -174,12 +253,12 @@ describe('quota totals model', () => {
       now
     );
     expect(resets).toBeNull();
-    expect(tiles).toHaveLength(3);
+    expect(tiles).toHaveLength(5);
   });
 
   test('omits providers without entries', () => {
     const totals = buildQuotaTotals([entry('codex-a.json', 'codex')], quotaFor, i18n.t, now);
-    expect(totals.tiles.map((tile) => tile.provider)).toEqual(['codex']);
+    expect(totals.tiles.map((tile) => tile.provider)).toEqual(['codex', 'codex']);
     expect(buildQuotaTotals([], quotaFor, i18n.t, now)).toEqual({ tiles: [], resets: null });
   });
 });
