@@ -11,44 +11,53 @@
 - **Direction (owner's answers)**:
   - export aliases for ALL keys, like usage (the export has no per-key allowlist; a separate unexecuted plan with an allowlist was dropped because this export already shipped without one);
   - alias sync runs after the usage uploads of a run, with its own error handling and status;
-  - a credential filter runs before sending, even though the receiver repeats it;
+  - a credential filter runs before sending, even though the receiver repeats it; it includes "equals or contains a configured raw client key", so the raw key list is read from CPA;
+  - `otherKeyHashes` carries the hashes of keys the sender knows but sends no alias for;
   - aliases are read in-process from the store behind `GET /v0/management/api-key-aliases`.
 - **Chosen approach**:
   - *Which aliases*: every row of the local alias table that passes the filter, including aliases of keys no longer configured (the receiver keeps their usage history, and usage export also sends every key hash it saw). The snapshot is the receiver's whole picture of this source.
-  - *otherKeyHashes*: hashes the sender knows but sends no alias for: the hashes of filtered-out alias rows plus the hashes of configured client keys without an alias row. Hashes only, sorted, deduplicated, capped at 2000 (the cap keeps the first 2000 in sorted order; it is a hint, so truncation is safe).
-  - *Raw key list*: `cpa.FetchAPIKeys` with the setup from `managerconfig.Service.ResolveSetup`, the same path model price discovery uses. Without it the "contains a configured key" rule cannot run, so **no snapshot is sent** and the status is `skipped` / `client_keys_unavailable`: sending without the filter is never an option.
+  - *otherKeyHashes*: the hashes of filtered-out alias rows plus the hashes of configured client keys without an alias row, minus sent hashes; sorted, deduplicated, capped at 2000 (the cap keeps the first 2000 in sorted order; it is a hint, so truncation is safe).
+  - *Raw key list*: a new strict `cpa.FetchClientKeys` (one JSON object with a present, non-null `api-keys` array of strings; anything else is an error) behind the setup from `managerconfig.Service.ResolveSetup`. A missing setup, a CPA error or a malformed answer means **no snapshot is sent** (`skipped` / `client_keys_unavailable`): sending without the filter is never an option. An explicitly empty `api-keys` array is valid. The existing lenient `cpa.FetchAPIKeys` (model price discovery) is left as it is.
   - *Too many aliases*: more than 1000 sendable aliases, or a body over 1 MiB, sends nothing (a partial snapshot would delete the rest on the receiver): `skipped` / `too_many_aliases` or `body_too_large`.
-  - *When it runs*: in `runOnce` after `export` returns, whatever the usage outcome, except when the run was cancelled or the receiver settings did not build a client (then the previous `alias_sync` status is kept). A manual run syncs aliases too.
-  - *HTTP*: a new `putAliases` on the existing `receiverClient`, reusing `call` (same timeout, redirect refusal, 429 / retryable-503 retries). Its errors are reduced to a status code; the receiver's `error`/`details` text is **not** kept, because it could echo an alias or a hash.
-  - *Status*: `alias_sync` in the stored state, written by `recordRun` together with the usage status; it carries an outcome, a code, a time and counts, never an alias or a hash.
-  - *Logging*: one line per sync with outcome, code and counts. `stale: true` is logged as a normal outcome, not a failure.
+  - *When it runs*: in `runOnce` after `export` returns, whatever the usage outcome. `syncAliases` builds its own receiver client with `newReceiverClient(settings.ReceiverBaseURL, settings.ServiceKey, settings.Source, s.httpClient)` and sets `client.sleep = s.sleep`, `client.now = s.now`; when that fails, when the run's context is done, or when the alias sources are not set, the sync does not run and the previous `alias_sync` is kept. A manual run syncs aliases too.
+  - *HTTP*: a new `putAliases` on the existing `receiverClient`, reusing `call` (same timeout, redirect refusal, and the shared 429 / retryable-503 retries, so the alias step can lengthen a run by up to about 5 minutes and `last_finished_at` includes it). Its errors are reduced to a code; `call`'s error text, which can carry the receiver's `error`/`details` (`client.go:482-487`), is never returned, logged or stored, because it could echo an alias or a hash.
+  - *Outcome*: `stale: true` → `stale`; otherwise `rejected > 0` → `warning` / `aliases_rejected`; otherwise `ok`.
+  - *Status*: `alias_sync` in the stored state, written by `recordRun` together with the usage status. It carries an outcome, a code, a time, counts, and the normalized receiver base URL and source it was sent to (neither is a secret); it never carries an alias or a hash. `recordRun` drops the alias result when the stored receiver or source changed while the run was sending (as `receiverStillConfigured` already does for the backfill), and `Status` reports `alias_sync: null` when the stored one belongs to another receiver or source than the current settings.
+  - *Wiring*: `New(store, analytics)` keeps its signature; a setter `WithAliasSync(aliases aliasSource, clientKeys func(context.Context) ([]string, error)) *Service` is called from `internal/app/context.go`. Without it, no alias sync runs, so existing callers and tests keep their behaviour.
+  - *Logging*: one line per sync with outcome, code and counts. `stale` is logged as a normal outcome, not a failure.
 - **Alternatives not taken** (decided from the code, not judged by the owner; open to critique):
   - a setting to turn alias sync off (YAGNI; the receiver already received aliases from the standalone exporter; can be added later);
   - only aliases of currently configured keys (would delete names of retired keys whose usage the receiver still shows);
   - running alias sync only after a successful usage run (alias freshness does not depend on usage hours; an auth failure simply fails both);
   - its own schedule or a hash of the last snapshot to skip unchanged sends (one small PUT per run is cheap; the receiver orders snapshots by `generatedAt`);
   - keeping the receiver's error text in the alias status (privacy, see above);
-  - reading aliases over HTTP from Manager Server's own API.
+  - reading aliases over HTTP from Manager Server's own API;
+  - tightening the shared `cpa.FetchAPIKeys` instead of adding a strict variant (would change model price discovery);
+  - fewer retries for the alias PUT (one shared policy is simpler; the delay only moves `last_finished_at`).
 - **Verified facts**:
-  - Run flow: `runOnce` (`internal/service/usageexport/service.go:89`) calls `export` (`:130`), logs one summary line, then `recordRun` (`:403`) writes the status once under `settingsMu`. `export` builds the client with `newReceiverClient` (`:133`, `client.go:207`).
-  - Receiver client: `call` (`client.go:446`) does the retry policy and returns `*ReceiverError{Status}` (`client.go:167`); non-2xx messages include `describeReceiverError` text from the receiver body (`client.go:556`); `decodeMembers` (`client.go:394`) decodes an answer by exact member names; `sanitizeError` (`client.go:149`) redacts the service key. `receiverPath` is `/api/service/gateway-usage` (`client.go:24`).
-  - Status: `storedState` (`status.go:56`) is the persisted status; `Status` (`status.go:201`) flattens it into the API answer; `loadState` tolerates an unreadable blob.
-  - Aliases: `model.APIKeyAlias{APIKeyHash, Alias, UpdatedAtMS}` (`internal/model/api_key_alias.go`); `Store.LoadAPIKeyAliases` (`internal/store/store.go:316`) → `apikeyalias.repository.LoadAll` (`internal/repository/apikeyalias/repository.go:27`), ordered by alias. Stored aliases are trimmed, at most 120 **runes** (`repository.go:166-184`), with a lowercase 64-hex hash; `updated_at_ms` is set to now when not positive on save, but old rows are not re-checked.
-  - Raw client keys: `cpa.FetchAPIKeys(ctx, baseURL, managementKey)` (`internal/service/cpa/client.go:198`) reads `GET /v0/management/api-keys`, trims and deduplicates. Checked on the live v8 CPA on 2026-12-10: the route answers 200 with all 11 keys (`/v8/management/api-keys` is 404). `modelprice.SetupResolver` (`internal/service/modelprice/service.go:89`) is the `ResolveSetup(ctx) (store.Setup, bool, error)` interface `managerconfig.Service` satisfies (`internal/service/managerconfig/service.go:181`); setup carries `CPAUpstreamURL` and `ManagementKey`.
-  - Wiring: `usageexportsvc.New(st.Settings, monitoringService)` at `internal/app/context.go:189`; `managerConfigService` is a local variable there (`:148`).
+  - Run flow: `runOnce` (`internal/service/usageexport/service.go:89`) calls `export` (`:130`), logs one summary line, then `recordRun` (`:403`) writes the status once under `settingsMu`. `export` builds its client internally (`:133-139`) and only returns a wrapped error when that fails, so `runOnce` cannot reuse it.
+  - `New(store, analytics)` (`service.go:70`) is called at `internal/app/context.go:189` (with `st.Settings`), `service_test.go:207,760,1265,1692`, `schedule_test.go:571,628` and `internal/http/controller/usageexport/handler_test.go:97,451`.
+  - Receiver client: `call` (`client.go:446`) does the retry policy and returns `*ReceiverError{Status}` (`client.go:167`); a 2xx with an unreadable body fails with that 2xx status (`:460-461`); transport failures carry `errRedirectRefused`, `context.DeadlineExceeded` or the run's `ctx.Err()` as cause (`:535-545`), so a cancelled run can also look like a deadline and must be checked first. `decodeMembers` (`:394`) decodes an answer by exact member names; `sanitizeError` (`:149`) redacts the service key. `receiverPath` is `/api/service/gateway-usage` (`:24`).
+  - Status: `storedState` (`status.go:56`) is the persisted status; `Status` (`status.go:201`) flattens it into `GET /usage-service/usage-export` (`schedule.go:199`, `internal/http/controller/usageexport/handler.go:69`); `loadState` tolerates an unreadable blob. `SaveSettings` (`schedule.go:173`) does not touch the stored state.
+  - Receiver identity: `sameReceiver` (`service.go:457`) compares normalized base URL and source; `receiverStillConfigured` (`service.go:442`) uses it at record time.
+  - Aliases: `model.APIKeyAlias{APIKeyHash, Alias, UpdatedAtMS}` (`internal/model/api_key_alias.go`); `(*store.Store).LoadAPIKeyAliases` (`internal/store/store.go:316`, `store.APIKeyAlias` is an alias of the model type, `store.go:57`) → `LoadAll` (`internal/repository/apikeyalias/repository.go:27`), which returns `[]` for an empty table. `api_key_hash` is the primary key (`internal/repository/sqlite/migrate.go:776`), so rows are unique by hash. Stored aliases are trimmed with Go's `TrimSpace`, at most 120 **runes**, with a lowercase 64-hex hash (`repository.go:166-184`); old rows are not re-checked.
+  - Raw client keys: `cpa.FetchAPIKeys` (`internal/service/cpa/client.go:198`) reads `GET /v0/management/api-keys` with a 30 s client, but accepts `{}`, `null` and `{"api-keys": null}` as an empty list (`:218-238`). Checked on the live v8 CPA on 2026-12-10: `/v0/management/api-keys` answers 200 with all 11 keys (`/v8/management/api-keys` is 404). `managerconfig.Service.ResolveSetup` (`internal/service/managerconfig/service.go:181`) returns `(store.Setup, bool, error)`; the setup carries `CPAUpstreamURL` and `ManagementKey`. `managerConfigService` is a local variable at `context.go:148`. The `cpa` package imports no service package, so `usageexport` may import it.
+  - Credential detector: `usage.ContainsCredential` (`internal/usage/persistence_security.go:467`) with `strongTokenRegex` (`:63`) already recognizes `sk-proj-`, `sk-ant-`, `sk-` (24+ alphanumerics), `ghp_`, `AIza`, `cpamp_` and other formats.
   - Key hash: lowercase hex SHA-256 of the trimmed key (`internal/usage/event.go:1317`).
-  - The receiver measures string lengths in UTF-16 code units (JavaScript); `mapping.go:70-88` already shortens model ids by UTF-16 units for the same reason. An alias of 120 runes can exceed 120 UTF-16 units (astral characters), and one such alias makes the strict receiver reject the whole snapshot.
-  - JavaScript `trim()` removes U+FEFF and other characters Go's `strings.TrimSpace` keeps, so an alias stored by Go can still be "untrimmed" for the receiver.
-  - Web: `UsageExportStatus` (`apps/web/src/features/system/usageExportApi.ts:38`) and the status block of `UsageExportPage.tsx` (`:750-785`); locales in `apps/web/src/i18n/locales/{en,ru,zh-CN,zh-TW}.json` under `usage_export`.
-  - Docs: `apps/docs/en/operations/usage-export.md` and `apps/docs/operations/usage-export.md` ("What Is Sent And To Whom" says nothing else leaves Manager Server); `README.md:122`, `README_CN.md` mention the export.
+  - The receiver measures string lengths in UTF-16 code units (JavaScript); `mapping.go:70-88` already shortens model ids by UTF-16 units for the same reason. An alias of 120 runes can exceed 120 UTF-16 units (astral characters), and one such alias makes the strict receiver reject the whole snapshot. JavaScript `trim()` also removes U+FEFF and other characters Go's `strings.TrimSpace` keeps.
+  - Tests: the service test receiver `fakeReceiver` answers 404 and calls `t.Errorf` for any path but `receiverPath` (`service_test.go:137-141`); the controller test receiver in `handler_test.go` treats every non-GET as a usage upload. `httpapi/usage_export_test.go` only checks auth and route registration; round-trip tests with a real store live in `internal/http/controller/usageexport/handler_test.go`.
+  - Web: `UsageExportStatus` (`apps/web/src/features/system/usageExportApi.ts:38`), the status block of `UsageExportPage.tsx` (`:750-785`), tests `UsageExportPage.test.tsx`, `usageExportApi.test.ts`, and the locale parity test `usageExportLocales.test.ts`; locales in `apps/web/src/i18n/locales/{en,ru,zh-CN,zh-TW}.json` under `usage_export`.
+  - Root scripts: `npm run test` (web + repo checks), `npm run lint`, `npm run type-check`, `npm run test:repo` (`package.json:37-42`).
+  - Docs: `apps/docs/en/operations/usage-export.md` and `apps/docs/operations/usage-export.md` ("What Is Sent And To Whom" says nothing else leaves Manager Server); `README.md:122` and `README_CN.md` mention the export.
 
 ## Context (from discovery)
 - Files/components involved:
-  - `apps/manager-server/internal/service/usageexport/` (`service.go`, `client.go`, `status.go`, new `aliases.go`)
-  - `apps/manager-server/internal/app/context.go` (wiring), `internal/httpapi/usage_export_test.go` (endpoint test)
+  - `apps/manager-server/internal/service/usageexport/` (`service.go`, `client.go`, `status.go`, new `aliases.go`, new `clientkeys.go`, tests `service_test.go`, `client_test.go`, new `aliases_test.go`, `clientkeys_test.go`)
+  - `apps/manager-server/internal/service/cpa/client.go` (new `FetchClientKeys`) and its test
+  - `apps/manager-server/internal/app/context.go` (wiring), `internal/http/controller/usageexport/handler_test.go`
   - `apps/web/src/features/system/usageExportApi.ts`, `UsageExportPage.tsx`, their tests, four locale files
   - `apps/docs/{,en/}operations/usage-export.md`, `README.md`, `README_CN.md`
-- Related patterns: test doubles for the settings store and analytics in `service_test.go`; `httptest` receivers in `client_test.go`; one-line `[usage-export]` logs.
+- Related patterns: test doubles for the settings store and analytics in `service_test.go`; `httptest` receivers in `client_test.go`; one-line `[usage-export]` logs; `receiverStillConfigured` for receiver identity.
 - Dependencies: none new.
 
 ## Development Approach
@@ -65,7 +74,7 @@
 - **CRITICAL: all tests must pass before starting next task** - no exceptions
 - **CRITICAL: update this plan file when scope changes during implementation**
 - Run tests after each change (`go test ./...` in `apps/manager-server`; `npm run test` at the repo root for web and repo checks)
-- Maintain backward compatibility: the settings format does not change; the status gains one optional field
+- Maintain backward compatibility: the settings format does not change; the status gains one optional field; `New` keeps its signature
 
 ## Testing Strategy
 - **Unit tests**: required for every task (see Development Approach above)
@@ -82,57 +91,91 @@
 - **Implementation Steps** (`[ ]` checkboxes): tasks achievable within this codebase - code changes, tests, documentation updates
 - **Post-Completion** (no checkboxes): items requiring external action - manual testing, changes in consuming projects, deployment configs, third-party verifications
 
+## Decision Log
+- 2026-12-10 grill: **accepted** - Task 6 (orchestration) builds its own receiver client with the service's `sleep`/`now` and decides "did not run" itself instead of reading `export`'s error - decided by grill: `export` builds the client internally and only returns a wrapped error (`service.go:133-139`)
+- 2026-12-10 grill: **accepted** - `New` keeps its signature; alias sync is enabled by a `WithAliasSync` setter called in `context.go`, and the fake receivers learn the alias path (Task 6) - decided by grill: `New` has eight callers in three test files plus `context.go:189`, and `fakeReceiver` fails any unknown path (`service_test.go:137-141`)
+- 2026-12-10 grill: **accepted** - the alias source is `*store.Store` (`LoadAPIKeyAliases`), not `st.Settings` (Decisions, Task 6) - decided by grill: `context.go:189` passes `st.Settings`; `LoadAPIKeyAliases` lives on `*store.Store` (`store.go:316`)
+- 2026-12-10 grill: **accepted** - the old Task 4 (HTTP exposure) is folded into the status task (Task 4) and its test moves to `internal/http/controller/usageexport/handler_test.go` - decided by grill: `httpapi/usage_export_test.go` has no seeded store; the controller tests do
+- 2026-12-10 grill: **accepted** - `putAliases` returns a code, never `call`'s error text; mapping order ctx → redirect → timeout → 2xx (`invalid_response`) → status table → `network`; tests for unreadable 2xx, timeout, redirect, closed server and cancellation added (Task 3) - decided by grill: `call` embeds receiver `details` (`client.go:482-487`), a 2xx with an unreadable body carries a 2xx status (`:460-461`), cancellation can surface as a deadline (`:535-545`)
+- 2026-12-10 grill: **accepted** - Decisions record that the shared 429/503 retries can lengthen a run by ~5 minutes and `last_finished_at` includes the alias step - decided by grill: `maxRetries`/`maxRetryAfter` (`client.go:29-32`) and the running guard (`schedule.go:126-132`)
+- 2026-12-10 grill: **accepted** - Task 1 drops the duplicate-hash handling (rows are unique) and uses one `filtered` count with "invalid checks first, then credential checks, each row counted once" - decided by grill: `api_key_hash text primary key` (`migrate.go:776`); the status and log only show one count
+- 2026-12-10 grill: **accepted** - the credential filter also applies `usage.ContainsCredential` in addition to the owner's rules (Task 1) - decided by grill: the existing detector (`persistence_security.go:63,467`) covers formats the `sk-` rule misses
+- 2026-12-10 grill: **accepted** - the raw key list comes from a new strict `cpa.FetchClientKeys` behind a tested `ClientKeysFromSetup` adapter (new Task 2); malformed CPA answers mean `client_keys_unavailable`, an explicit empty array is valid - decided by grill: `FetchAPIKeys` accepts `{}`, `null` and `{"api-keys": null}` as an empty list (`cpa/client.go:218-238`), which would silently disable the "contains a configured key" rule
+- 2026-12-10 grill: **accepted** - outcome precedence `stale` → `aliases_rejected` warning (rejected > 0) → `ok` (Decisions, Tasks 3, 6, 7) - decided by grill: the contract returns `rejected`, and the plan had no outcome for a 200 with rejected aliases
+- 2026-12-10 grill: **accepted** - `alias_sync` records the receiver base URL and source; `recordRun` drops a result whose receiver changed during the run, and `Status` hides a stored result of another receiver (Task 4) - decided by grill: the usage backfill already guards the same race (`receiverStillConfigured`, `sameReceiver` in `service.go`), and `SaveSettings` does not touch the status (`schedule.go:173`)
+- 2026-12-10 grill: **accepted** - status codes reduced to `not_supported`, `unavailable`, `http_<status>`, `invalid_response`, `redirect`, `timeout`, `network`, `aliases_rejected` plus the skipped codes; Task 7 names the localized keys and a generic fallback - decided by grill: `ReceiverError.Status` already carries the status, so per-status names add strings without new information
+- 2026-12-10 grill: **accepted** - the old Task 3 is split into status (Task 4), client keys (Task 2) and orchestration with wiring (Task 6); Task 6 adds request-order, unconfigured-receiver, runOnce-return and cancel-during-PUT tests - decided by grill: the old task touched five functions and two packages, with no gate between them
+- 2026-12-10 grill: **accepted** - Task 3 adds the 1000/1001 and 1 MiB boundary tests and the cancellation contract; Task 1 adds uppercase-hash, U+FEFF inside/edge and count-invariant tests - decided by grill: the plan described these behaviours without tests
+- 2026-12-10 grill: **accepted** - Task 8 names the exact commands (`npm run lint`, `npm run type-check`, `gofmt -l`, `go tool cover`) and a concrete naming search; Task 9 checks the docs list every status code - decided by grill: scripts at `package.json:37-42`; `test:repo` checks page parity only
+
 ## Implementation Steps
 
 ### Task 1: Build the alias snapshot with the credential filter
-- [ ] create `internal/service/usageexport/aliases.go` with `buildAliasSnapshot(aliases []appmodel.APIKeyAlias, rawKeys []string) aliasSnapshot`: `aliasSnapshot` holds the sendable entries (`keyHash`, `alias`, `updatedAtMs`), `otherKeyHashes`, and counts `Filtered` per reason (`credential`, `invalid`); no alias text or hash goes into any error or count label
-- [ ] trim each alias with the JavaScript `trim()` character set (WhiteSpace and LineTerminator, including U+FEFF) and normalize the hash to lowercase; drop rows with a hash that is not 64 lowercase hex, an empty alias, more than 120 UTF-16 code units, or `updatedAtMs <= 0`
-- [ ] drop as `credential` an alias that equals or contains any trimmed raw client key, whose SHA-256 (of the trimmed alias) equals any known hash (configured keys' hashes plus alias rows' hashes), that matches `sk-[A-Za-z0-9_-]{20,}`, or that contains a run of 32 or more `[A-Za-z0-9_-]`
-- [ ] keep one entry per hash (the alias table has one row per hash; a duplicate keeps the newest `updatedAtMs` and counts the other as `invalid`), sort entries by hash; build `otherKeyHashes` from filtered rows' hashes plus configured keys' hashes without an alias row, minus sent hashes, sorted, deduplicated, capped at 2000
-- [ ] write table tests for every filter rule (equal key, contained key, hash of a known key, `sk-` tail of 19 and 20 chars, run of 31 and 32 chars, a 64-hex hash as alias, empty after JS trim, U+FEFF padding, 120 vs 121 UTF-16 units with an astral character, non-positive `updatedAtMs`, bad hash)
-- [ ] write tests for `otherKeyHashes` contents, ordering, deduplication and the 2000 cap, and for an empty alias table (empty `aliases`, configured hashes in `otherKeyHashes`)
+- [ ] create `internal/service/usageexport/aliases.go` with `buildAliasSnapshot(aliases []appmodel.APIKeyAlias, rawKeys []string) aliasSnapshot`: `aliasSnapshot` holds the sendable entries (`keyHash`, `alias`, `updatedAtMs`), `otherKeyHashes`, and one `Filtered int`; no alias text or hash goes into any error or count label
+- [ ] invalid checks first: lowercase the hash; trim the alias with the JavaScript `trim()` character set (WhiteSpace and LineTerminator, including U+FEFF); drop a row with a hash that is not 64 lowercase hex, an empty alias, more than 120 UTF-16 code units, or `updatedAtMs <= 0`
+- [ ] then credential checks: drop an alias that equals or contains any trimmed raw client key, whose SHA-256 (of the trimmed alias) equals any known hash (configured keys' hashes plus alias rows' hashes), for which `usage.ContainsCredential` is true, that matches `sk-[A-Za-z0-9_-]{20,}`, or that contains a run of 32 or more `[A-Za-z0-9_-]`; every dropped row counts once in `Filtered`
+- [ ] sort entries by hash; build `otherKeyHashes` from filtered rows' hashes plus configured keys' hashes without an alias row, minus sent hashes, sorted, deduplicated, capped at 2000
+- [ ] write table tests for every rule: equal key, contained key, hash of a known key, a `ContainsCredential` hit, `sk-` tail of 19 and 20 chars, run of 31 and 32 chars, a 64-hex hash as alias, empty after JS trim, U+FEFF at the edges (trimmed) and inside (kept), 120 vs 121 UTF-16 units with an astral character, `updatedAtMs` 0 and negative, a bad hash, an uppercase hash (sent lowercased), a row failing both an invalid and a credential rule (counted once)
+- [ ] write tests for `otherKeyHashes` contents, ordering, deduplication and the 2000 cap, the invariant `len(entries) + Filtered == len(rows)`, and an empty alias table (empty entries, configured hashes in `otherKeyHashes`)
 - [ ] run `go test ./internal/service/usageexport/...` - must pass before task 2
 
-### Task 2: Send the snapshot to the receiver's alias endpoint
-- [ ] add `aliasPath = "/api/service/gateway-key-aliases"` and `func (c *receiverClient) putAliases(ctx, body aliasRequest) (aliasResult, error)` in `client.go` (or `aliases.go`), sending `PUT` with `{source, generatedAt, aliases, otherKeyHashes}`; omit `otherKeyHashes` when empty; `aliases` is always an array (`[]`, never `null`)
+### Task 2: Read the configured client keys strictly
+- [ ] add `FetchClientKeys(ctx, baseURL, managementKey string) ([]string, error)` to `internal/service/cpa/client.go`: same request as `FetchAPIKeys`, but the answer must be one JSON object whose `api-keys` member is present, not null, and an array of strings (trailing data after the object is an error); keys are trimmed, empty ones skipped, duplicates removed; an explicit `[]` returns an empty slice without error
+- [ ] add `internal/service/usageexport/clientkeys.go` with a local `setupResolver` interface (`ResolveSetup(ctx) (appmodel.Setup, bool, error)`; `store.Setup` is an alias of it, `store.go:35`) and `ClientKeysFromSetup(resolver setupResolver) func(context.Context) ([]string, error)`: a resolver error, `ok == false`, or an empty `CPAUpstreamURL` / `ManagementKey` is an error
+- [ ] write `cpa` tests with `httptest`: valid list (trimmed, deduplicated), explicit `[]`, missing `api-keys`, `null` body, `{"api-keys": null}`, a null or number element, trailing JSON, non-2xx
+- [ ] write `ClientKeysFromSetup` tests with a fake resolver and an `httptest` CPA: success, resolver error, `ok == false`, empty URL, CPA 500, malformed JSON
+- [ ] run `go test ./internal/service/cpa/... ./internal/service/usageexport/...` - must pass before task 3
+
+### Task 3: Send the snapshot to the receiver's alias endpoint
+- [ ] add `aliasPath = "/api/service/gateway-key-aliases"` and `func (c *receiverClient) putAliases(ctx, request aliasRequest) (aliasResult, aliasSyncCode, error)`: `PUT` with `{source, generatedAt, aliases, otherKeyHashes}`; `otherKeyHashes` omitted when empty; `aliases` always an array (`[]`, never `null`); the returned error is only the run's cancellation (`ctx.Err()`), never `call`'s error
 - [ ] validate the 200 body with `decodeMembers`: `stored`, `removed`, `rejected` present, non-negative integers; `stale` present, a boolean; anything else is `invalid_response`
-- [ ] map failures to an `aliasSyncCode` without keeping receiver text: 404 `not_supported`, 503 `unavailable`, 400 `rejected_request`, 401/403 `unauthorized`, 413 `body_too_large`, 429 `rate_limited` (after the shared retries), other status `http_<status>`, a refused redirect `redirect`, a timeout `timeout`, other transport errors `network`; a cancelled context is returned as cancellation, not as a code
+- [ ] map failures in this order: `ctx.Err() != nil` → cancellation (no code); `errors.Is(err, errRedirectRefused)` → `redirect`; `errors.Is(err, context.DeadlineExceeded)` → `timeout`; a 2xx `Status` → `invalid_response`; 404 → `not_supported`; 503 → `unavailable`; any other status → `http_<status>`; otherwise → `network`
 - [ ] before sending, refuse locally with `too_many_aliases` (more than 1000 entries) or `body_too_large` (encoded body over 1 MiB) without a request
-- [ ] write `httptest` tests: exact request (method, path, bearer key, JSON body for a known snapshot, `otherKeyHashes` omitted when empty, `aliases: []` for an empty snapshot); each status mapping; 503 `retryable: true` retried then `unavailable`; malformed 200 bodies (not an object, missing field, string count, negative count, non-boolean `stale`); a receiver error body that echoes an alias and a hash never appears in the returned error or code
-- [ ] run `go test ./internal/service/usageexport/...` - must pass before task 3
+- [ ] write `httptest` tests: exact request (method, path, bearer key, JSON body for a known snapshot, `otherKeyHashes` omitted when empty, `aliases: []` for an empty snapshot); 404, 503 `retryable: false`, 503 `retryable: true` retried then `unavailable`, 500 → `http_500`, 401 → `http_401`; malformed 200 bodies (not an object, a missing field, a string count, a negative count, a non-boolean `stale`, an unreadable/oversized body) → `invalid_response`
+- [ ] write tests: 1000 entries are sent and 1001 give `too_many_aliases` with zero requests; a body at the 1 MiB limit is sent and one byte over gives `body_too_large` with zero requests; a redirect → `redirect`; a short per-attempt timeout against a blocking handler → `timeout`; a closed server → `network`; a cancelled ctx → `errors.Is(err, context.Canceled)` and no code; a receiver error body echoing an alias and a hash never appears in the returned values
+- [ ] run `go test ./internal/service/usageexport/...` - must pass before task 4
 
-### Task 3: Run the alias sync after the usage uploads and record its status
-- [ ] add to `Service` an `aliases` source (`LoadAPIKeyAliases(ctx) ([]appmodel.APIKeyAlias, error)`, satisfied by `*store.Store`) and a `clientKeys func(ctx) ([]string, error)`; extend `New` and the wiring at `internal/app/context.go:189` so `clientKeys` uses `managerConfigService.ResolveSetup` + `cpa.FetchAPIKeys`; a missing setup is an error
-- [ ] in `runOnce`, after `export` and before `recordRun`, call `syncAliases(ctx, settings)` unless the context is cancelled or the receiver settings do not build a client; read aliases (`aliases_unavailable` on error), then raw keys (`client_keys_unavailable` on error, nothing sent), take `generatedAt` from `s.now()` right after the alias read (`formatGeneratedAt`, `chunk.go:31`, the formatter usage uploads use), build the snapshot and send it
-- [ ] add `AliasSync *AliasSyncStatus` (`json:"alias_sync"`) to `storedState`: `{outcome: "ok"|"stale"|"warning"|"skipped", code, at, sent, filtered, stored, removed, rejected}`; `recordRun` takes the result and writes it, keeping the previous value when the sync did not run; it never touches `last_error`, `last_success_at`, `last_run` or the backfill fields
-- [ ] log one line per sync: `[usage-export] alias sync: outcome=… code=… sent=… filtered=… stored=… removed=… rejected=…`; `stale` is logged as a normal outcome ("an older snapshot; nothing changed")
-- [ ] write service tests with the existing doubles: a successful run sends the snapshot after the last usage upload and records `ok` with counts; `404`, `503`, `500` and a malformed 200 record `warning` with the code while the usage run stays `ok` and the checkpoint/backfill state is unchanged; `stale: true` records `stale`; a failed raw key read records `skipped`/`client_keys_unavailable` and sends no alias request; a failed usage run still syncs aliases and keeps its own `last_error`; a cancelled run keeps the previous `alias_sync`
-- [ ] write a test that captures `log` output over a full run with an alias, a filtered credential-like alias and a receiver error body echoing them, and asserts that no alias text, no key hash and no raw key appears in the log or the stored status
-- [ ] run `go test ./...` in `apps/manager-server` - must pass before task 4
-
-### Task 4: Expose the alias status over HTTP
-- [ ] confirm `GET /usage-service/usage-export` returns `status.alias_sync` (it is part of the flattened `storedState`); no new route
-- [ ] extend `internal/httpapi/usage_export_test.go`: a stored state with `alias_sync` round-trips through the endpoint, and an old stored blob without it answers `alias_sync: null`
+### Task 4: Record the alias sync status
+- [ ] add `AliasSyncStatus` (`outcome` `ok|stale|warning|skipped`, `code`, `at`, `sent`, `filtered`, `stored`, `removed`, `rejected`, `receiver_base_url`, `source`) and `AliasSync *AliasSyncStatus` (`json:"alias_sync"`) to `storedState` in `status.go`
+- [ ] give `recordRun` an `alias *AliasSyncStatus` parameter: nil keeps the stored value; a result whose receiver base URL or source no longer matches the stored settings (via `sameReceiver`) is dropped and the stored value kept; it never changes `last_error`, `last_success_at`, `last_run` or the backfill fields
+- [ ] in `Status` (`schedule.go:199`), report `alias_sync: null` when the stored value's receiver or source differs from the current settings
+- [ ] write service tests: a recorded value round-trips; nil keeps the previous value; a changed receiver drops the new value; `Status` hides a value of another receiver or source; the usage fields are unchanged by an alias result
+- [ ] write controller tests in `internal/http/controller/usageexport/handler_test.go`: a seeded state with `alias_sync` comes back under `status.alias_sync`; an old blob without it answers `alias_sync: null`
 - [ ] run `go test ./...` in `apps/manager-server` - must pass before task 5
 
-### Task 5: Show the alias sync status on the Usage export page
-- [ ] add `UsageExportAliasSync` and `alias_sync: UsageExportAliasSync | null` to `apps/web/src/features/system/usageExportApi.ts`
-- [ ] in `UsageExportPage.tsx` add an "Aliases" row to the status list: last sync time and outcome; for `ok`/`stale` the counts; for `warning`/`skipped` a localized explanation per code (e.g. `not_supported`: "the receiver does not accept aliases yet", `unavailable`, `client_keys_unavailable`: "could not read the client keys from CPA, so no aliases were sent"); no row when `alias_sync` is null
-- [ ] add the strings to `en`, `ru`, `zh-CN`, `zh-TW` under `usage_export`
-- [ ] write component tests: null hides the row; `ok`, `stale`, a `warning` code and a `skipped` code render their texts; an unknown code falls back to a generic warning with the code
-- [ ] run `npm run test` at the repo root - must pass before task 6
+### Task 5: Update the test receivers for the alias endpoint
+- [ ] extend `fakeReceiver` in `service_test.go` to serve `aliasPath` (record method, body and order of every request; configurable status and answer) and the controller test receiver in `handler_test.go` to answer the alias path
+- [ ] write a test that the fake receiver records the alias request and its configured answer
+- [ ] run `go test ./...` in `apps/manager-server` - the existing suite passes unchanged apart from the receivers - must pass before task 6
 
-### Task 6: Verify acceptance criteria
-- [ ] verify all requirements from Overview are implemented: snapshot of all aliases after usage uploads, credential filter, isolated status, neutral naming (grep the diff for receiver product names and real hosts)
-- [ ] verify edge cases: empty alias table clears the source (`aliases: []`), more than 1000 aliases sends nothing, CPA unreachable sends nothing, receiver 404 leaves usage unaffected
-- [ ] run the full test suites (`go test -race ./...` in `apps/manager-server`, `npm run test`)
-- [ ] run linters and type-check (`npm run lint`, `npm run type-check` or the project equivalents; `gofmt -l` on changed Go files)
-- [ ] verify test coverage of `aliases.go` and the new client and service paths is at least 80%
+### Task 6: Run the alias sync after the usage uploads
+- [ ] add `aliasSource` (`LoadAPIKeyAliases(ctx) ([]appmodel.APIKeyAlias, error)`), the fields `aliases` and `clientKeys`, and `func (s *Service) WithAliasSync(aliases aliasSource, clientKeys func(context.Context) ([]string, error)) *Service`; without them no alias sync runs
+- [ ] add `syncAliases(ctx, settings) *AliasSyncStatus` and call it in `runOnce` after `export`: return nil (keep the previous status) when the alias sources are not set, `ctx.Err() != nil`, or `newReceiverClient(...)` fails; set `client.sleep = s.sleep`, `client.now = s.now`; read aliases (`skipped`/`aliases_unavailable` on error), take `generatedAt` with `formatGeneratedAt(s.now())` (`chunk.go:31`) right after the read, read raw keys (`skipped`/`client_keys_unavailable` on error, no request), build the snapshot, send it, and derive the outcome (`stale` → `aliases_rejected` warning → `ok`); pass the result to `recordRun`; `runOnce` returns the usage run's error only
+- [ ] log one line per sync: `[usage-export] alias sync: outcome=… code=… sent=… filtered=… stored=… removed=… rejected=…`; `stale` reads as a normal outcome
+- [ ] wire it in `internal/app/context.go:189`: `usageexportsvc.New(st.Settings, monitoringService).WithAliasSync(st, usageexportsvc.ClientKeysFromSetup(managerConfigService))`
+- [ ] write service tests: the request order is GET, POSTs, then PUT last; a successful run records `ok` with counts; 404, 503, 500 and a malformed 200 record `warning` with the code while the usage run stays ok, `runOnce` returns nil, and the cursor/backfill state is unchanged; `stale: true` records `stale`; `rejected > 0` records `aliases_rejected`; a failed raw key read records `skipped`/`client_keys_unavailable` and sends no PUT; a failed usage run still syncs aliases and keeps its own `last_error`; `TestRunOnceUnconfiguredReceiverRecordsError` (`service_test.go:1689`) also asserts no alias request and the previous `alias_sync` kept; a cancel during the alias PUT keeps the previous `alias_sync` and still records the usage status; a service built without `WithAliasSync` sends no PUT
+- [ ] write a test that captures `log` output over a full run with an alias, a filtered credential-like alias and a receiver error body echoing them, and asserts that no alias text, no key hash and no raw key appears in the log or the stored status
+- [ ] run `go test ./...` in `apps/manager-server` - must pass before task 7
 
-### Task 7: [Final] Update documentation
-- [ ] update `apps/docs/en/operations/usage-export.md` and `apps/docs/operations/usage-export.md`: "What Is Sent And To Whom" now includes key aliases (alias text, key hash, update time) and the hashes of keys without a sent alias; describe the credential filter, the `alias_sync` status and its codes, and that an older receiver (404) only produces a warning; keep both language versions in step
+### Task 7: Show the alias sync status on the Usage export page
+- [ ] add `UsageExportAliasSync` and `alias_sync: UsageExportAliasSync | null` to `apps/web/src/features/system/usageExportApi.ts`; if that module parses or normalizes the status, handle `alias_sync` there
+- [ ] in `UsageExportPage.tsx` add an "Aliases" row to the status list: last sync time and outcome; for `ok`/`stale` the counts; for `warning`/`skipped` the text of its code; no row when `alias_sync` is null
+- [ ] add under `usage_export.alias_sync` in `en`, `ru`, `zh-CN`, `zh-TW`: the row label, the outcomes `ok`, `stale`, `warning`, `skipped`, explanations for `not_supported`, `unavailable`, `aliases_rejected`, `client_keys_unavailable`, `too_many_aliases`, `http_status` (with the status interpolated) and a generic fallback naming the code
+- [ ] write component tests in `UsageExportPage.test.tsx`: null hides the row; `ok` and `stale` show counts; each explained code renders its own text, not the fallback; `http_502` renders the status text; an unknown code renders the fallback with the code; add an `alias_sync` case to `usageExportApi.test.ts` if the module touches the status; `usageExportLocales.test.ts` keeps the four locales in parity
+- [ ] run `npm run test` at the repo root - must pass before task 8
+
+### Task 8: Verify acceptance criteria
+- [ ] verify all requirements from Overview are implemented: snapshot of all aliases after usage uploads, credential filter, isolated status, receiver identity guard
+- [ ] search the changed files for `https?://` hosts other than `receiver.example` and loopback, and confirm no receiver product or organization name appears in code, tests, docs or commit messages
+- [ ] confirm the edge cases are covered by the named tests of Tasks 1-6: empty alias table sends `aliases: []`, 1001 aliases send nothing, CPA unreachable sends nothing, receiver 404 leaves usage unaffected
+- [ ] run `go test -race ./...` in `apps/manager-server` and `npm run test` at the repo root
+- [ ] run `npm run lint`, `npm run type-check` and `gofmt -l internal/service/usageexport internal/service/cpa internal/app` (no output)
+- [ ] run `go test -coverprofile=c.out ./internal/service/usageexport/ && go tool cover -func=c.out` and confirm `buildAliasSnapshot`, `putAliases`, `syncAliases` and `ClientKeysFromSetup` are at least 80% covered
+
+### Task 9: [Final] Update documentation
+- [ ] update `apps/docs/en/operations/usage-export.md` and `apps/docs/operations/usage-export.md`: "What Is Sent And To Whom" now includes key aliases (alias text, key hash, update time) and the hashes of keys without a sent alias; describe the credential filter, that the client key list is read from CPA and its absence sends nothing, the `alias_sync` status, its outcomes and every code from Technical Details, and that an older receiver (404) only produces a warning; keep both language versions in step
 - [ ] update the usage export lines in `README.md` and `README_CN.md` so they mention aliases
-- [ ] run `npm run test:repo` (docs page parity) - must pass
+- [ ] check that both docs pages name `alias_sync` and every code listed in Technical Details, then run `npm run test:repo` (docs page parity) - must pass
 
 ## Technical Details
 - **Receiver contract** (separate endpoint, same service key and scope as the usage upload):
@@ -142,9 +185,9 @@
   - snapshots are ordered by `generatedAt` per source: an older one answers `stale: true` and changes nothing
   - `200 { "stored": int, "removed": int, "rejected": int, "stale": bool }`
   - errors: 400, 401, 403, 413, 429, 500; `503 {retryable: false}` = receiver not migrated yet; 404 = older receiver without the endpoint
-- **Run order**: GET cursor → read hours → usage uploads → (record nothing yet) → alias read → raw keys read → snapshot → PUT → `recordRun` writes usage status and `alias_sync` together.
-- **Status example**: `"alias_sync": {"outcome": "warning", "code": "not_supported", "at": "2026-12-10T10:00:00Z", "sent": 0, "filtered": 1, "stored": 0, "removed": 0, "rejected": 0}`
-- **Codes**: `not_supported`, `unavailable`, `rejected_request`, `unauthorized`, `body_too_large`, `rate_limited`, `http_<status>`, `redirect`, `timeout`, `network`, `invalid_response` (warning); `too_many_aliases`, `client_keys_unavailable`, `aliases_unavailable` (skipped).
+- **Run order**: GET cursor → read hours → usage uploads → alias read → raw keys read → snapshot → PUT → `recordRun` writes the usage status and `alias_sync` together.
+- **Status example**: `"alias_sync": {"outcome": "warning", "code": "not_supported", "at": "2026-12-10T10:00:00Z", "sent": 0, "filtered": 1, "stored": 0, "removed": 0, "rejected": 0, "receiver_base_url": "https://receiver.example", "source": "cpa-main"}`
+- **Outcomes and codes**: `ok`; `stale`; `warning` with `not_supported` (404), `unavailable` (503), `http_<status>` (any other non-2xx), `invalid_response` (2xx body not matching the contract), `redirect`, `timeout`, `network`, `aliases_rejected` (200 with `rejected > 0`); `skipped` with `too_many_aliases`, `body_too_large`, `client_keys_unavailable`, `aliases_unavailable`.
 
 ## Post-Completion
 *Items requiring manual intervention or external systems - no checkboxes, informational only*
