@@ -11,6 +11,7 @@ import {
   IconArrowUpFromLine,
   IconChevronRight,
   IconSend,
+  IconTriangleAlert,
 } from '@/components/ui/icons';
 import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import { usePanelFeatureAvailability } from '@/hooks/usePanelFeatureAvailability';
@@ -375,6 +376,21 @@ function SystemPageContent() {
                     <IconChevronRight size={14} />
                   </div>
                   <div className={styles.linkDesc}>{t('usage_export.link_description')}</div>
+                </div>
+              </Link>
+            )}
+
+            {updates.available && (
+              <Link to="/system/alerts" className={styles.linkCard}>
+                <div className={styles.linkIcon}>
+                  <IconTriangleAlert size={22} />
+                </div>
+                <div className={styles.linkContent}>
+                  <div className={styles.linkTitle}>
+                    {t('alerts.title')}
+                    <IconChevronRight size={14} />
+                  </div>
+                  <div className={styles.linkDesc}>{t('alerts.link_description')}</div>
                 </div>
               </Link>
             )}

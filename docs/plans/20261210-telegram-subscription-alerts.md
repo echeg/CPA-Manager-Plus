@@ -465,14 +465,21 @@
   - ⚠️ `npm run lint` failed on a pre-existing `react-hooks/set-state-in-effect` error in `usage-analytics/useUsageAnalytics.ts` (routing keys reset inside the effect). Fixed by keeping the loaded keys tagged with the connection and refresh they answer and deriving `null` otherwise; a new hook test pins the behaviour (keys shown, dropped on refresh, shown again) and passes on both the old and new code.
 
 ### Task 15: Panel page, route and System link
-- [ ] create `apps/web/src/features/system/AlertsPage.tsx` + `.module.scss` (pattern `UsageExportPage.tsx`):
+- [x] create `apps/web/src/features/system/AlertsPage.tsx` + `.module.scss` (pattern `UsageExportPage.tsx`):
   - a settings form: the write-only token field (set / replace / clear, unreadable warning), chat id, language, thresholds and timings, per-kind toggles;
   - Save with the revision; a "Send test" button;
   - status: CPA data freshness, the last send result, pending count, a forecast line per provider, the firing alerts table, the recent history table;
   - the demo mode guard like `UsageExportPage.tsx:385-387`.
-- [ ] add `apps/web/src/pages/AlertsPage`, route `/system/alerts` in `apps/web/src/router/MainRoutes.tsx`, and a link card in `apps/web/src/features/system/SystemPage.tsx` next to Usage export
-- [ ] write `AlertsPage.test.tsx`: renders settings and status, saves, conflict message, test button success/error, token never prefilled, unreadable token warning
-- [ ] run `npm run type-check`, `npm run lint`, `npm run test:web`, `npm run check:demo-isolation` - must pass before task 16
+- [x] add `apps/web/src/pages/AlertsPage`, route `/system/alerts` in `apps/web/src/router/MainRoutes.tsx`, and a link card in `apps/web/src/features/system/SystemPage.tsx` next to Usage export
+- [x] write `AlertsPage.test.tsx`: renders settings and status, saves, conflict message, test button success/error, token never prefilled, unreadable token warning
+- [x] run `npm run type-check`, `npm run lint`, `npm run test:web`, `npm run check:demo-isolation` - must pass before task 16
+- ➕ Implemented. Details:
+  - the form keeps the latest server settings plus the unsaved edits per field, so after a 409 `settings_changed` the re-read settings show under the edits and the next save carries the new revision; an empty number field is left out of the save (server default);
+  - the status is re-read every 30 s (`ALERTS_STATUS_POLL_INTERVAL_MS`), after a save and after a test send; the header refresh re-reads settings and status;
+  - validation codes and `send_failed` are shown through `alerts.errors.*`;
+  - the forecast ETA is formatted locally with the `usage_stats.duration_unit_*` strings (two largest units), because `utils/usage.ts` pulls in the i18n bootstrap;
+  - severity pills use their own `severityInfo/Warning/Critical` classes so they do not collide with the `.warning` banner style;
+  - the System card uses `IconTriangleAlert` and the same `updates.available` guard as Usage export.
 
 ### Task 16: Verify acceptance criteria
 - [ ] confirm the Task 10 acceptance tests and the Task 13 endpoint tests pass unchanged
