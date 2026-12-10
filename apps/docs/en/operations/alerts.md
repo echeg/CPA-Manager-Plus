@@ -1,0 +1,100 @@
+---
+title: Alerts
+description: Telegram alerts from Manager Server for failing Claude and Codex subscriptions, low pool capacity, a forecast pool exhaustion and the API-key fallback.
+---
+
+# Alerts
+
+Manager Server can send Telegram messages when a Claude or Codex subscription stops answering, when a provider's subscription pool runs low or is forecast to run out, and when requests go to the API-key fallback. No browser needs to be open. Every alert sends one message when it starts and one recovery message when it ends.
+
+Alerts are part of Manager Server mode and are **off by default**. While they are off, Manager Server does not poll CPA for them and sends nothing.
+
+Open them from **System Info → Alerts**, or directly at `#/system/alerts` in a Manager Server-hosted panel.
+
+## Where The Data Comes From
+
+- **Usage events** that the collector already receives: failures and successes of each credential, and requests served by an API-key fallback.
+- **A poll of CPA every 60 seconds**: `GET /v8/management/credentials` (enabled, blocked and unavailable credentials, `next_retry_after`, the last quota headers) and `GET /v8/management/routing/profiles` (which API-key credential is the fallback of which profile).
+
+The CPA connection is the one Manager Server uses for everything else: the environment first, then the connection saved in the panel. No CPA change is needed.
+
+## Alert Kinds
+
+| Kind              | Fires when                                                                                                                                                                                       | Severity           | Ends when                                                                     |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------ | ----------------------------------------------------------------------------- |
+| Subscription down | A Claude or Codex subscription (OAuth) credential has at least 3 counted failures (401, 403, 408, 5xx, network error) and no success for the **down after** time.                                 | critical           | The next successful request, or the credential is removed or disabled in CPA. |
+| Pool capacity     | The enabled subscriptions of a provider that are neither quota-blocked nor unavailable drop to the **capacity threshold** or fewer. The message has "N of M" and the soonest reset.               | warning; critical at 0 | More subscriptions than the threshold are available again.                    |
+| Pool forecast     | The weekly limits of a provider's pool are forecast to run out within the **forecast horizon**.                                                                                                   | warning            | The forecast moves past the horizon.                                          |
+| API-key fallback  | A request is served by the API-key fallback of a routing profile, or a Claude request is moved to Codex.                                                                                          | warning            | The **fallback quiet window** passes without such requests; the message has the request count and duration. |
+| CPA unreachable   | The CPA poll has failed for 5 minutes.                                                                                                                                                           | critical           | The next successful poll.                                                     |
+
+Notes:
+
+- 429 and other 4xx answers never count as a failure. A single subscription hitting its own limit is not reported; limits show up only at pool level, through capacity, forecast and fallback.
+- A capacity change between warning and critical sends a message in both directions.
+- A long alert is not repeated. Each start, severity change and end is one message.
+- While CPA cannot be polled, capacity and forecast keep their last state instead of resolving.
+
+## Settings
+
+| Field                          | Meaning                                                                                                                                                       |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Send alerts                    | Turns alerts on. Enabling requires a readable bot token and a chat ID.                                                                                        |
+| Bot token                      | The token of your Telegram bot, such as `123456:ABC-def_ghi`. Leave the field empty to keep the stored token; **Remove token** deletes it.                    |
+| Chat ID                        | A numeric chat ID such as `-1001234567890`, or the `@channel` username of a public channel.                                                                   |
+| Message language               | Russian (default) or English. Times in messages use the server's local time zone.                                                                              |
+| Capacity threshold             | Warn when this many available subscriptions or fewer remain in a pool: 0 to 50, default 1. No available subscription is always critical.                        |
+| Forecast horizon, hours        | Alert when the pool is forecast to run out within this many hours: 1 to 72, default 12.                                                                        |
+| Down after, minutes            | How long a credential must fail without a success before it is down: 1 to 60, default 5.                                                                       |
+| Fallback quiet window, minutes | A fallback episode ends after this many minutes without fallback requests: 1 to 240, default 15.                                                               |
+| Alert kinds                    | One switch per kind, all on by default. A kind turned off sends nothing, and its open alerts are dropped without a message.                                   |
+
+Notes:
+
+- The bot token is encrypted in SQLite with `data.key`, like the CPA Management Key. It is never returned by the API, shown on the page or logged. Back up `data.key` together with the database; see [Backup And Restore](./backup.md).
+- If `data.key` is lost or replaced, the stored token can no longer be decrypted: the page warns that it is unreadable and no alert is sent until the token is entered again. Saving other settings with the token field empty keeps the encrypted token, so restoring the original `data.key` makes it readable again.
+- **A save is refused when the settings were saved elsewhere meanwhile** (`settings_changed`). The page then shows the latest settings with your unsaved edits; review them and save again.
+- Turning alerts on, turning a kind back on, the first start without saved alert state, and a changed CPA address all take the current conditions over silently. You get messages for later changes, not a burst of alerts that were already true.
+
+## Telegram Setup
+
+1. In Telegram, open [@BotFather](https://t.me/BotFather), send `/newbot` and follow the prompts. BotFather answers with the bot token.
+2. Send the new bot any message, or add it to a group or as an admin to a channel. A bot cannot write to a private chat that never talked to it.
+3. Find the chat ID: open `https://api.telegram.org/bot<token>/getUpdates` in a browser and take `result[].message.chat.id`. A private chat has a positive number, a group a negative one such as `-1001234567890`. Keep this URL private: it contains the token.
+4. On **System Info → Alerts**, enter the token and the chat ID, pick the language and save.
+5. Press **Send test**. It uses the saved token and chat ID, also while alerts are still off. Then turn on **Send alerts** and save again.
+
+## Status
+
+The page shows:
+
+- **CPA data**: the time of the last CPA poll and the last poll error;
+- **Last delivery**: when the last message was delivered or why it failed. Error texts never contain the token;
+- **Waiting for delivery**: messages that Telegram has not accepted yet;
+- **Forecast**: one line per provider: the expected time until the pool runs out, "not within N h", or "insufficient data";
+- **Current alerts** and **Recent alerts** (the last 50, with their delivery state).
+
+The status refreshes every 30 seconds.
+
+## Delivery
+
+Messages go only to the Telegram Bot API (`sendMessage` on `https://api.telegram.org`, or the address set in `CPA_MANAGER_ALERTS_TELEGRAM_BASE_URL`) for the configured chat. Telegram rate limits (`retry_after`) and server errors are retried within one minute. A message that is still not accepted stays pending and is retried on later polls, in order, for up to 24 hours; after that it is marked as failed in the history.
+
+Each message is saved as pending before it is sent and removed once Telegram accepts it. A crash between Telegram's answer and that save sends the same message once more after the restart. On shutdown Manager Server gives a message in flight up to 10 seconds to finish and saves the alert state; a message cut off there is sent after the restart.
+
+## Forecast In Brief
+
+- Only the weekly window is used: the Claude 7-day limit and the longest Codex window.
+- Each credential's burn rate is its usage change over the last 6 hours. Codex credentials are weighted by plan (plus 0.05, pro 5x and business premium 5x 0.25, pro 20x 1, unknown 1); every Claude credential weighs 1.
+- Pool demand is assumed constant: CPA moves the traffic of an exhausted credential to the others. A credential's capacity comes back at its reset, and a blocked credential counts as fully used until then.
+- The pool is simulated forward in 15-minute steps up to the horizon. A pool whose every subscription is blocked is reported as empty now.
+
+## Known Limitations
+
+- **Forecast warm-up.** Forecast samples are kept in memory only. After a restart the forecast shows "insufficient data" for about 1 hour, until every non-blocked credential has at least 1 hour of samples.
+- **Claude credentials all weigh 1.** Manager Server does not look up Claude plans, so a mixed Max 5x / 20x pool is not weighted and the forecast can differ from the panel's quota totals.
+- **Quota is observed only from traffic through CPA.** CPA updates a credential's quota headers only when a request passes through it. An idle credential keeps its last value, and usage from outside CPA is seen only after the next request.
+- **Fallback detection depends on routing profiles.** Usage records do not mark the fallback. An API-key request counts as fallback only when the routing profile of its client key (or the shared profile) names that credential as its API fallback. Until the first successful routing poll, API-key requests are ignored.
+- **No alerts for individual 429s.** Only the pool kinds report limits.
+- **A crash can repeat one message**, as described under [Delivery](#delivery).
+- **One chat.** Alerts go to one Telegram chat; there are no other channels.

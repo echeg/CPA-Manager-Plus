@@ -38,6 +38,7 @@ CPAMP 轻量面板不会连接或读取 Manager Server SQLite，也没有完整�
 - 将用量事件持久化到 SQLite。
 - 提供仪表盘、请求监控、用量分析、模型价格、API 密钥别名、用量导入导出和服务端 Codex 账号巡检 API。
 - 可选：将按密钥汇总的每小时用量发送到外部计费接收端，见 [用量导出](./usage-export.md)。
+- 可选：通过 Telegram 告警订阅故障、订阅池容量不足、预计耗尽和 API 密钥后备，见 [告警](./alerts.md)。
 
 ::: details 高级：架构和数据流
 
@@ -173,6 +174,7 @@ Manager Server 管理：
 - API 密钥别名。
 - 服务端巡检历史。
 - 用量导出设置和加密后的用量导出服务密钥。
+- 告警设置、加密后的 Telegram Bot 令牌和告警状态。
 
 仍由 CPA 管理：
 
@@ -201,6 +203,7 @@ Manager Server 管理：
 | `CPA_MANAGER_DATA_KEY`                  | 空                                                          | 可选数据加密 key。                                                                                                                                         |
 | `CPA_MANAGER_DATA_KEY_FILE`             | `/run/secrets/cpa_data_key`                                 | 可选数据加密 key 文件。                                                                                                                                    |
 | `CPA_MANAGER_DATA_KEY_PATH`             | Docker: `/data/data.key`; native: `./data/data.key`         | 自动生成的数据 key 路径。                                                                                                                                  |
+| `CPA_MANAGER_ALERTS_TELEGRAM_BASE_URL`  | `https://api.telegram.org`                                  | [告警](./alerts.md) 使用的 Telegram Bot API 地址；也可在配置文件中设置 `alertsTelegramBaseUrl`。仅在使用 Bot API 代理或测试时修改。                                              |
 | `CPA_UPSTREAM_URL`                      | 空                                                          | 可选环境变量管理的 CPA URL。                                                                                                                               |
 | `CPA_MANAGEMENT_KEY`                    | 空                                                          | 可选环境变量管理的 CPA Management Key。                                                                                                                    |
 | `CPA_MANAGEMENT_KEY_FILE`               | `/run/secrets/cpa_management_key`                           | 可选 CPA Management Key 文件。                                                                                                                             |
@@ -382,6 +385,10 @@ Manager Server 在整个生命周期内都会持有 `<数据库绝对路径>.man
 | `GET /usage-service/usage-export`                                | 读取用量导出设置（不含服务密钥）和运行状态。                  |
 | `PUT /usage-service/usage-export`                                | 保存用量导出设置；被拒绝时返回 `400` 和 `code`。              |
 | `POST /usage-service/usage-export/run`                           | 手动运行用量导出，可选 `{"from": "<UTC 整点>"}`；开始后返回 `202`。拒绝时返回 `409`（`run_in_progress`、`not_configured`、`stopping`）或 `400`（`from_malformed`、`from_in_future`、`from_too_old`）。 |
+| `GET /usage-service/alerts/settings`                             | 读取告警设置（不含 Bot 令牌，只返回 `bot_token_set` 和 `bot_token_unreadable`）。 |
+| `PUT /usage-service/alerts/settings`                             | 保存告警设置；被拒绝时返回 `400` 和 `code`，`revision` 过期时返回 `409` `settings_changed`。 |
+| `POST /usage-service/alerts/test`                                | 使用已保存的设置发送 Telegram 测试消息；成功返回 `{"ok":true}`，缺少令牌或聊天 ID 时返回 `400` 和 `code`，发送失败返回 `502` `send_failed` 和脱敏后的 Telegram 错误。 |
+| `GET /usage-service/alerts/status`                               | 读取正在触发的告警、最近 50 条告警变化、各提供方的预测、待发送数量以及最近一次轮询和发送结果。 |
 | `POST /setup`                                                    | 首次 setup。                                                  |
 | `GET /v0/management/usage`                                       | 兼容 usage data。                                             |
 | `GET /v0/management/usage/export`                                | 流式导出当前 raw usage events 的完整稳定 snapshot JSONL；不受 `USAGE_QUERY_LIMIT` 限制。已删除 raw 的 archive segment 不会自动合并回此文件。 |
@@ -439,6 +446,7 @@ usage-archives/
 - `usage.sqlite` 和 `data.key` 同时泄露时，保存的 CPA Management Key 可以被解密。
 - `data.key` 丢失后，保存到 SQLite 的 CPA Management Key 无法恢复。
 - [用量导出](./usage-export.md) 的服务密钥同样用 `data.key` 加密。`data.key` 丢失或被替换后，用量导出会显示服务密钥无法读取，在用量导出页面重新输入密钥之前不会运行。
+- [告警](./alerts.md) 的 Telegram Bot 令牌同样用 `data.key` 加密。`data.key` 丢失或被替换后，告警页面会显示令牌无法读取，在重新输入令牌之前不会发送任何告警。
 - 如果是手工 env/secret 部署，同时备份安装目录里的 secret 文件；一键安装成功后则必须把 SQLite 与 `data.key` 作为一组备份，失败或跳过执行时保留临时 secret 以便重试。
 - 请求元数据可能包含模型名、端点、账号标签、项目快照、Token 用量、延迟和失败摘要。
 - 原始失败 body 只保存在本地 SQLite；普通 API 和 JSONL 导出只暴露脱敏摘要。

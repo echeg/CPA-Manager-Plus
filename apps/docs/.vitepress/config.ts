@@ -47,6 +47,7 @@ const zhSidebar: DefaultTheme.Sidebar = [
     items: [
       { text: '更新 CPAMP', link: '/operations/update' },
       { text: '用量导出', link: '/operations/usage-export' },
+      { text: '告警', link: '/operations/alerts' },
       { text: '备份与恢复', link: '/operations/backup' },
       { text: '重置管理员密钥', link: '/operations/reset-admin-key' },
       { text: '请求监控为空', link: '/troubleshooting/request-monitoring' },
@@ -115,6 +116,7 @@ const enSidebar: DefaultTheme.Sidebar = [
     items: [
       { text: 'Upgrade CPAMP', link: '/en/operations/update' },
       { text: 'Usage Export', link: '/en/operations/usage-export' },
+      { text: 'Alerts', link: '/en/operations/alerts' },
       { text: 'Backup And Restore', link: '/en/operations/backup' },
       { text: 'Reset Admin Key', link: '/en/operations/reset-admin-key' },
       {

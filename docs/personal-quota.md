@@ -644,6 +644,91 @@ An older backend stores the Claude fallback of a profile as
 `claude-fallback: {enabled: false, mode: auto, mappings: []}` instead of
 `providers`.
 
+## Alerts
+
+Manager Server can send Telegram messages about the Claude and Codex subscription
+pools without an open browser. Configure it on **System → Alerts**
+(`#/system/alerts`). Alerts are off by default; while they are off, CPA is not polled
+and nothing is sent. The page also has a **Send test** button, the CPA data
+freshness, the last delivery result, the current and the last 50 alerts, and the
+latest forecast per provider. See also the public
+[Alerts](../apps/docs/en/operations/alerts.md) page.
+
+Data comes from two sources, with no CPA backend change: the usage events the
+collector already receives, and a 60 s poll of CPA `/v8/management/credentials` and
+`/v8/management/routing/profiles`. The CPA connection is the one Manager Server
+uses (environment, then the connection saved in the panel). Every alert sends one
+message when it starts and one when it ends; a long alert is not repeated.
+
+| Kind | Fires when | Severity | Ends when | Default |
+| --- | --- | --- | --- | --- |
+| Subscription down (`down`) | an OAuth Claude or Codex credential has at least 3 failures counted (401, 403, 408, 5xx, network error) and no success for **5 min** (1..60) | critical | the next successful request, or the credential is removed or disabled in CPA | on |
+| Pool capacity (`capacity`) | the enabled subscriptions of a provider that are neither `quota_blocked` nor `unavailable` drop to the **threshold 1** (0..50) or fewer; critical at 0. The text has "N of M" and the soonest `next_retry_after` | warning / critical | more subscriptions than the threshold are available | on |
+| Pool forecast (`forecast`) | the weekly limits of a provider's pool are forecast to run out within **12 h** (1..72) | warning | the forecast moves past the horizon | on |
+| API-key fallback (`fallback`) | a request is served by the API-key fallback of a routing profile, or a Claude request is moved to Codex | warning | **15 min** (1..240) pass without such requests; the message has the request count and duration | on |
+| CPA unreachable (`cpa_unreachable`) | the CPA poll has failed for 5 min | critical | the next successful poll | on |
+
+- A capacity change between warning and critical sends a message both ways.
+- 429 and other 4xx answers never count as "down". Single subscriptions hitting a
+  limit are reported only through the pool kinds (capacity, forecast, fallback).
+- Turning a kind off drops its open alerts silently. Turning it back on, enabling
+  alerts, the first start without saved state and a changed CPA address take the
+  current conditions over silently, so no burst of old alerts is sent.
+- Messages are in Russian (default) or English. Times are in the server's local
+  time zone.
+- A message that Telegram does not accept is retried on the next polls for up to
+  24 h, then marked as failed in the history.
+
+The forecast uses the weekly window only (Claude 7d; the longest Codex window). It
+takes each credential's burn rate over the last 6 hours, weights Codex credentials by
+plan (plus 0.05, pro 5x and business premium 5x 0.25, pro 20x 1, unknown 1),
+assumes the pool demand stays constant (CPA moves an exhausted credential's traffic
+to the others), adds a credential's capacity back at its reset, and steps forward in
+15-minute steps. A blocked credential counts as fully used until its reset. A pool
+whose every subscription is blocked fires the forecast too ("empty now").
+
+### Telegram setup
+
+1. In Telegram, open [@BotFather](https://t.me/BotFather), send `/newbot` and follow
+   the prompts. BotFather answers with a token like `123456789:AA...`.
+2. Send your new bot any message (or add it to a group, or as an admin to a
+   channel). A bot cannot write to a chat that never talked to it.
+3. Find the chat id: open `https://api.telegram.org/bot<token>/getUpdates` in a
+   browser and take `result[].message.chat.id`, for example `123456789` for a
+   private chat or `-1001234567890` for a group. A public channel can use its
+   `@channel` username instead. Keep this URL private: it contains the token.
+4. On **System → Alerts**, paste the token and the chat id, pick the language and
+   save. Press **Send test**; it uses the saved settings and works while alerts are
+   still off. Then turn on **Send alerts** and save again.
+
+The bot token is encrypted with `data.key`, like the CPA Management Key. It is never
+returned by the API, shown on the page or logged. Leave the field empty to keep the
+stored token; **Remove token** deletes it. If `data.key` is lost or replaced, the
+page warns that the token is unreadable and nothing is sent until it is entered
+again.
+
+### Known limits
+
+- **Forecast warm-up.** Forecast samples live in memory only. After a restart the
+  forecast shows "insufficient data" for about 1 hour, until every non-blocked
+  credential has at least 1 hour of samples, and no forecast alert changes meanwhile.
+- **Claude credentials all weigh 1.** There is no server-side Claude plan probe, so
+  a mixed Max 5x / 20x pool is not weighted; the forecast can differ from the Quota
+  page totals. Codex credentials use the plan from `X-Codex-Plan-Type`.
+- **Quota is observed only from traffic through CPA.** CPA updates a credential's
+  quota headers only when a request passes through it. An idle credential keeps its
+  last value, and usage from outside CPA is seen only after the next request.
+- **Fallback detection depends on routing profiles.** The fallback leg is not marked
+  in usage records. An API-key request counts as fallback only when the routing
+  profile of its client key (or the shared profile) names that credential as the
+  `api-credential` with `fallback.target: api` and the provider is not in `api` mode.
+  Until the first successful routing poll, API-key events are ignored.
+- **No alerts for individual 429s.** A subscription hitting its own limit is not
+  reported; only the pool kinds are.
+- **A crash can repeat one message.** Each message is saved as pending before it is
+  sent and removed after Telegram accepts it. A crash between Telegram's answer and
+  that save sends the same message again after the restart.
+
 ## CPA logs storage
 
 The Usage Maintenance overview (`#/usage-maintenance`) has a read-only **CPA logs**

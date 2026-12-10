@@ -489,7 +489,7 @@
 - [x] run `gofmt -l apps/manager-server/internal/service/alerting apps/manager-server/internal/http/controller/alerts apps/manager-server/internal/repository/setting` - must print nothing
 
 ### Task 17: [Final] Update documentation
-- [ ] add an "Alerts" section to `docs/personal-quota.md`:
+- [x] add an "Alerts" section to `docs/personal-quota.md`:
   - what each kind means and its defaults;
   - creating a bot with @BotFather and finding the chat id;
   - known limits:
@@ -499,9 +499,13 @@
     - fallback detection depends on routing profiles;
     - no alerts for individual 429s;
     - a crash between a Telegram ack and the state save can repeat one message.
-- [ ] add `apps/docs/en/operations/alerts.md` and the zh mirror `apps/docs/operations/alerts.md`, following `usage-export.md`. Add the alerts endpoints to the endpoint tables in `apps/docs/{,en/}operations/manager-server.md`, the encrypted bot token to the `data.key` notes (`backup.md`, `manager-server.md`), the System card to `apps/docs/{,en/}manual/system.md`, and the sidebar entries
-- [ ] add the feature to the README feature list (and `README_CN.md` if it lists the usage export)
-- [ ] run `npm run test:repo` and `npm run docs:build` - must pass
+- [x] add `apps/docs/en/operations/alerts.md` and the zh mirror `apps/docs/operations/alerts.md`, following `usage-export.md`. Add the alerts endpoints to the endpoint tables in `apps/docs/{,en/}operations/manager-server.md`, the encrypted bot token to the `data.key` notes (`backup.md`, `manager-server.md`), the System card to `apps/docs/{,en/}manual/system.md`, and the sidebar entries
+- [x] add the feature to the README feature list (and `README_CN.md` if it lists the usage export)
+- [x] run `npm run test:repo` and `npm run docs:build` - must pass
+- ➕ Implemented. Details:
+  - `docs/personal-quota.md` gets an `## Alerts` section (kinds table with defaults, Telegram setup, known limits) linking the public page;
+  - the new `alerts.md` pages also list `CPA_MANAGER_ALERTS_TELEGRAM_BASE_URL`, which is added to the environment tables of both `manager-server.md` pages next to the four alerts endpoints, the stored-data list and the `data.key` notes;
+  - README and README_CN also name the bot token in the `data.key` backup and encryption lines and Telegram alerts among the external calls.
 
 ## Technical Details
 - Condition keys: `down:<provider>:<auth_index>`, `capacity:<provider>`, `forecast:<provider>`, `fallback:<provider>`, `cpa_unreachable`. Severities: `warning`, `critical`, `info` (fallback closed / test). Transitions: `fired`, `escalated`, `deescalated`, `resolved`.
