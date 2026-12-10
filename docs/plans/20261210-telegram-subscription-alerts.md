@@ -270,15 +270,15 @@
 - [x] run `npm run manager-server:test` - must pass before task 5
 
 ### Task 5: Telegram notifier
-- [ ] create `alerting/notifier.go` with `type Notifier interface { Send(ctx, Message) error }`
-- [ ] create `alerting/telegram.go`:
+- [x] create `alerting/notifier.go` with `type Notifier interface { Send(ctx, Message) error }`
+- [x] create `alerting/telegram.go`:
   - a synchronous `Send` that POSTs `<baseURL>/bot<token>/sendMessage` with `chat_id`, `text`, `parse_mode: HTML` and `disable_web_page_preview`;
   - the base URL is a constructor argument (default `https://api.telegram.org`);
   - retries within a total deadline (60 s): wait `parameters.retry_after` on 429; exponential backoff on 5xx and transport errors, at most 5 attempts; no retry on other 4xx;
   - the returned error carries only the status and the redacted Telegram `description`, never the URL or token;
   - text capped at 4096 characters; an injected sleeper for tests.
-- [ ] write tests with `httptest`: success with the exact request body; 429 with `retry_after` honoured; 5xx retry then success; 400 no retry; deadline exceeded; `assertNoSecrets` on every error path including a description that echoes the token
-- [ ] run `cd apps/manager-server && go test -race ./internal/service/alerting/...` - must pass before task 6
+- [x] write tests with `httptest`: success with the exact request body; 429 with `retry_after` honoured; 5xx retry then success; 400 no retry; deadline exceeded; `assertNoSecrets` on every error path including a description that echoes the token
+- [x] run `cd apps/manager-server && go test -race ./internal/service/alerting/...` - must pass before task 6
 
 ### Task 6: Down detector
 - [ ] create `alerting/detect_down.go`:

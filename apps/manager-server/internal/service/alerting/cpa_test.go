@@ -355,7 +355,7 @@ func TestFetchErrors(t *testing.T) {
 		{
 			name: "wrong JSON type echoing secrets",
 			handler: func(w http.ResponseWriter, r *http.Request) {
-				_, _ = w.Write([]byte(fmt.Sprintf(`{"files":%q,"shared":%q,"keys":%q}`, testRawClientKey, testManagementKey, testRawClientKey)))
+				_, _ = fmt.Fprintf(w, `{"files":%q,"shared":%q,"keys":%q}`, testRawClientKey, testManagementKey, testRawClientKey)
 			},
 			wantReason: CPAErrorInvalidJSON,
 		},

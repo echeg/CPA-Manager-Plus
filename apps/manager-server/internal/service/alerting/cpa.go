@@ -224,7 +224,7 @@ func (c *CPAClient) get(ctx context.Context, baseURL string, managementKey strin
 	if err != nil {
 		return nil, fail(transportReason(err), 0, unwrapTransportCause(err))
 	}
-	defer res.Body.Close()
+	defer func() { _ = res.Body.Close() }()
 	if res.StatusCode < http.StatusOK || res.StatusCode >= http.StatusMultipleChoices {
 		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, maxDrainedErrorBody))
 		return nil, fail(CPAErrorStatus, res.StatusCode, nil)
