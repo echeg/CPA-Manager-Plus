@@ -150,6 +150,46 @@ func TestFetchClientKeysValid(t *testing.T) {
 	}
 }
 
+// TestFetchClientKeysAcceptsTrailingWhitespace covers answers ending in a
+// newline, as json.Encoder and many servers write them.
+func TestFetchClientKeysAcceptsTrailingWhitespace(t *testing.T) {
+	for name, body := range map[string]string{
+		"newline":    "{\"api-keys\":[\"a\"]}\n",
+		"whitespace": "{\"api-keys\":[\"a\"]} \t\r\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := clientKeysServer(t, http.StatusOK, body)
+			keys, err := FetchClientKeys(context.Background(), server.URL, "mgmt")
+			if err != nil {
+				t.Fatalf("FetchClientKeys failed: %v", err)
+			}
+			if want := []string{"a"}; !reflect.DeepEqual(keys, want) {
+				t.Fatalf("keys = %v, want %v", keys, want)
+			}
+		})
+	}
+}
+
+// TestFetchClientKeysBodySizeLimit sends a valid answer at the size limit and
+// one byte over it.
+func TestFetchClientKeysBodySizeLimit(t *testing.T) {
+	answer := func(size int) string {
+		const head, tail = `{"api-keys":["`, `"]}`
+		return head + strings.Repeat("k", size-len(head)-len(tail)) + tail
+	}
+	server := clientKeysServer(t, http.StatusOK, answer(maxClientKeysBody))
+	keys, err := FetchClientKeys(context.Background(), server.URL, "mgmt")
+	if err != nil || len(keys) != 1 {
+		t.Fatalf("an answer at the limit: keys = %d, err = %v", len(keys), err)
+	}
+
+	server = clientKeysServer(t, http.StatusOK, answer(maxClientKeysBody+1))
+	keys, err = FetchClientKeys(context.Background(), server.URL, "mgmt")
+	if err == nil || keys != nil {
+		t.Fatalf("an answer over the limit: keys = %d, err = %v, want an error", len(keys), err)
+	}
+}
+
 func TestFetchClientKeysExplicitEmptyList(t *testing.T) {
 	server := clientKeysServer(t, http.StatusOK, `{"api-keys":[]}`)
 	keys, err := FetchClientKeys(context.Background(), server.URL, "mgmt")

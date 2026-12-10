@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"reflect"
 	"slices"
@@ -208,14 +209,15 @@ func TestRunOnceAliasFailureLeavesTheUsageRunAlone(t *testing.T) {
 
 func TestRunOnceAliasOutcomes(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		answer  string
-		outcome string
-		code    string
+		name                      string
+		answer                    string
+		outcome                   string
+		code                      string
+		stored, removed, rejected int64
 	}{
 		{name: "stale", answer: `{"stored":0,"removed":0,"rejected":0,"stale":true}`, outcome: AliasOutcomeStale},
-		{name: "stale wins over rejected", answer: `{"stored":0,"removed":0,"rejected":1,"stale":true}`, outcome: AliasOutcomeStale},
-		{name: "rejected", answer: `{"stored":0,"removed":2,"rejected":1,"stale":false}`, outcome: AliasOutcomeWarning, code: "aliases_rejected"},
+		{name: "stale wins over rejected", answer: `{"stored":0,"removed":0,"rejected":1,"stale":true}`, outcome: AliasOutcomeStale, rejected: 1},
+		{name: "rejected", answer: `{"stored":3,"removed":2,"rejected":1,"stale":false}`, outcome: AliasOutcomeWarning, code: "aliases_rejected", stored: 3, removed: 2, rejected: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logs := captureLogs(t)
@@ -227,15 +229,19 @@ func TestRunOnceAliasOutcomes(t *testing.T) {
 				t.Fatalf("runOnce: %v", err)
 			}
 			alias := loadStatus(t, st).AliasSync
-			if alias == nil || alias.Outcome != tc.outcome || alias.Code != tc.code || alias.Sent != 1 {
-				t.Fatalf("alias_sync = %+v, want %s/%s", alias, tc.outcome, tc.code)
+			if alias == nil || alias.Outcome != tc.outcome || alias.Code != tc.code || alias.Sent != 1 ||
+				alias.Stored != tc.stored || alias.Removed != tc.removed || alias.Rejected != tc.rejected {
+				t.Fatalf("alias_sync = %+v, want %s/%s with stored=%d removed=%d rejected=%d",
+					alias, tc.outcome, tc.code, tc.stored, tc.removed, tc.rejected)
 			}
 			code := tc.code
 			if code == "" {
 				code = "none"
 			}
-			if !strings.Contains(logs.String(), "alias sync: outcome="+tc.outcome+" code="+code) {
-				t.Fatalf("missing log line: %q", logs.String())
+			line := fmt.Sprintf("[usage-export] alias sync: outcome=%s code=%s sent=1 filtered=1 stored=%d removed=%d rejected=%d",
+				tc.outcome, code, tc.stored, tc.removed, tc.rejected)
+			if !strings.Contains(logs.String(), line) {
+				t.Fatalf("missing log line %q in %q", line, logs.String())
 			}
 		})
 	}
@@ -337,6 +343,104 @@ func TestRunOnceCancelDuringAliasPutKeepsThePreviousStatus(t *testing.T) {
 	}
 	if state.LastSuccessAt == nil || state.LastFinishedAt == nil || state.LastRun == nil {
 		t.Fatalf("the usage status was not recorded: %+v", state)
+	}
+}
+
+// TestRunOnceCancelWhileReadingTheAliasInputsKeepsThePreviousStatus stops the
+// run during each input read: the read error is the cancellation, not a
+// missing input, so no skipped status replaces the previous one.
+func TestRunOnceCancelWhileReadingTheAliasInputsKeepsThePreviousStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(svc *Service, source *fakeAliasSource, cancel context.CancelFunc) *int
+	}{
+		{name: "alias read", setup: func(_ *Service, source *fakeAliasSource, cancel context.CancelFunc) *int {
+			source.onLoad = cancel
+			source.err = errors.New("context canceled")
+			return nil
+		}},
+		{name: "client keys read", setup: func(svc *Service, source *fakeAliasSource, cancel context.CancelFunc) *int {
+			calls := 0
+			svc.WithAliasSync(source, func(ctx context.Context) ([]string, error) {
+				calls++
+				cancel()
+				return nil, ctx.Err()
+			})
+			return &calls
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLogs(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			rcv := newFakeReceiver(t)
+			previousAlias := aliasStatusFixture(AliasOutcomeOK, "", runNow.Add(-time.Hour))
+			previousAlias.ReceiverBaseURL = rcv.srv.URL
+			svc, st, source, _ := newAliasSyncService(t, rcv, seededAliasState(t, previousAlias))
+			keyCalls := tc.setup(svc, source, cancel)
+
+			if err := svc.runOnce(ctx, rcv.settings(), TriggerSchedule, nil); err != nil {
+				t.Fatalf("runOnce = %v, want nil: the usage run had finished", err)
+			}
+			if keyCalls != nil && *keyCalls != 1 {
+				t.Fatalf("client key reads = %d, want 1", *keyCalls)
+			}
+			if len(rcv.gotAliasPuts()) != 0 {
+				t.Fatal("a cancelled alias sync sent a snapshot")
+			}
+			state := loadStatus(t, st)
+			if !reflect.DeepEqual(state.AliasSync, previousAlias) {
+				t.Fatalf("alias_sync = %+v, want the previous %+v", state.AliasSync, previousAlias)
+			}
+			if state.LastSuccessAt == nil || state.LastRun == nil {
+				t.Fatalf("the usage status was not recorded: %+v", state)
+			}
+			if !strings.Contains(logs.String(), "alias sync: the run was cancelled") {
+				t.Fatalf("missing cancellation log line: %q", logs.String())
+			}
+		})
+	}
+}
+
+// TestRunOnceTooManyAliasesSendsNothing has one alias more than the receiver
+// takes: a partial snapshot would delete the rest, so none is sent.
+func TestRunOnceTooManyAliasesSendsNothing(t *testing.T) {
+	logs := captureLogs(t)
+	rcv := newFakeReceiver(t)
+	svc, st, source, _ := newAliasSyncService(t, rcv, nil)
+	rows := make([]appmodel.APIKeyAlias, 0, maxAliasEntries+1)
+	for i := range maxAliasEntries + 1 {
+		rows = append(rows, appmodel.APIKeyAlias{
+			APIKeyHash:  sha256Hex(fmt.Sprintf("sk-client-%d", i)),
+			Alias:       fmt.Sprintf("Team %d", i),
+			UpdatedAtMS: syncAliasAt,
+		})
+	}
+	source.rows = rows
+
+	if err := svc.runOnce(context.Background(), rcv.settings(), TriggerSchedule, nil); err != nil {
+		t.Fatalf("runOnce: %v", err)
+	}
+	if len(rcv.gotAliasPuts()) != 0 {
+		t.Fatal("a snapshot over the receiver's limit was sent")
+	}
+	state := loadStatus(t, st)
+	if state.AliasSync == nil {
+		t.Fatal("alias_sync was not recorded")
+	}
+	got := *state.AliasSync
+	want := AliasSyncStatus{
+		Outcome: AliasOutcomeSkipped, Code: "too_many_aliases", At: got.At,
+		ReceiverBaseURL: rcv.srv.URL, Source: "cpa-main",
+	}
+	if got != want || got.At.IsZero() {
+		t.Fatalf("alias_sync = %+v, want %+v", got, want)
+	}
+	if state.LastSuccessAt == nil || state.LastError != "" {
+		t.Fatalf("usage status = %+v", state)
+	}
+	if !strings.Contains(logs.String(), "alias sync: outcome=skipped code=too_many_aliases sent=0") {
+		t.Fatalf("missing skipped log line: %q", logs.String())
 	}
 }
 

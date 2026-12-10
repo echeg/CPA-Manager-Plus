@@ -22,9 +22,6 @@ type setupResolver interface {
 // alias sync never sends a snapshot without the "contains a raw key" filter.
 func ClientKeysFromSetup(resolver setupResolver) func(context.Context) ([]string, error) {
 	return func(ctx context.Context) ([]string, error) {
-		if resolver == nil {
-			return nil, errors.New("CPA setup resolver is not configured")
-		}
 		setup, ok, err := resolver.ResolveSetup(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("resolve CPA setup: %w", err)

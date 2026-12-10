@@ -103,7 +103,7 @@ Manager Server 可以通过 HTTPS 将每个客户端 API 密钥的每小时用�
 
 被丢弃的别名计为**已过滤**。它们的密钥哈希会不带名称地发送，同时发送的还有没有别名的已配置密钥的哈希。
 
-第一条规则需要已配置的客户端 API 密钥列表，Manager Server 通过已保存的 CPA 连接从 CPA 读取（`GET /v0/management/api-keys`）。**没有该列表时不会发送任何内容**：如果未设置 CPA 连接、无法连接 CPA，或其响应中没有 `api-keys` 列表，别名同步会以 `client_keys_unavailable` 跳过，因为无法检查这些别名。空的密钥列表是有效的。
+第一条规则需要已配置的客户端 API 密钥列表，Manager Server 通过它所使用的 CPA 连接（环境变量提供的连接，否则为 setup 或面板中保存的连接）从 CPA 读取（`GET /v0/management/api-keys`）。**没有该列表时不会发送任何内容**：如果未配置 CPA 连接、无法连接 CPA 或 CPA 拒绝 Management Key，或其响应中没有 `api-keys` 列表，别名同步会以 `client_keys_unavailable` 跳过，因为无法检查这些别名。空的密钥列表是有效的。
 
 如果通过过滤的别名超过 1000 个，或请求大于 1 MiB，也不会发送任何内容：不完整的列表会删除接收端的其余别名。
 

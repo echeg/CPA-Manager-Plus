@@ -438,12 +438,16 @@ func (s *Service) recordRun(ctx context.Context, settings appmodel.UsageExportSe
 	finishedAt := now.UTC()
 	state.LastFinishedAt = &finishedAt
 	state.LastRun = &summary
+	// The alias result was sent with the same settings, so one check covers
+	// both it and a manual run's sent gap.
+	sentGap := !failed && from != nil
+	stillConfigured := (sentGap || alias != nil) && s.receiverStillConfigured(writeCtx, settings)
 	var sentFrom *time.Time
-	if !failed && from != nil && s.receiverStillConfigured(writeCtx, settings) {
+	if sentGap && stillConfigured {
 		sentFrom = from
 	}
 	state.applyBackfill(gap, sentFrom, now)
-	if alias != nil && s.aliasReceiverStillConfigured(writeCtx, alias) {
+	if alias != nil && stillConfigured {
 		state.AliasSync = alias
 	}
 	if failed {
@@ -463,36 +467,20 @@ func (s *Service) recordRun(ctx context.Context, settings appmodel.UsageExportSe
 }
 
 // receiverStillConfigured reports whether the stored settings still name the
-// receiver and source a run used. A manual run that sent a gap to a receiver
-// that was replaced while it ran has not sent it to the replacement, so the
-// gap must stay pending. A failed read counts as changed.
+// receiver and source a run used. What the run sent to a receiver that was
+// replaced while it ran says nothing about the replacement: a manual run's
+// gap stays pending and the alias result is not recorded. A failed read
+// counts as changed.
 func (s *Service) receiverStillConfigured(ctx context.Context, used appmodel.UsageExportSettings) bool {
 	current, _, err := s.store.LoadUsageExportSettings(ctx)
 	if err != nil {
-		log.Printf("[usage-export] reading the settings to confirm the receiver failed; the pending backfill stays: %v", err)
+		log.Printf("[usage-export] reading the settings to confirm the receiver failed; the pending backfill and the previous alias sync status stay: %v", err)
 		return false
 	}
 	if sameReceiver(current, used) {
 		return true
 	}
-	log.Printf("[usage-export] the receiver or source changed while the manual run was sending; the pending backfill stays for the new receiver")
-	return false
-}
-
-// aliasReceiverStillConfigured reports whether the stored settings still name
-// the receiver and source an alias result was sent to. A result for a
-// receiver replaced while the run was sending would describe the old one, so
-// it is dropped; a failed read counts as changed.
-func (s *Service) aliasReceiverStillConfigured(ctx context.Context, alias *AliasSyncStatus) bool {
-	current, _, err := s.store.LoadUsageExportSettings(ctx)
-	if err != nil {
-		log.Printf("[usage-export] reading the settings to confirm the receiver failed; the previous alias sync status stays: %v", err)
-		return false
-	}
-	if sameReceiver(current, alias.receiverSettings()) {
-		return true
-	}
-	log.Printf("[usage-export] the receiver or source changed while the alias sync was sending; its result is not recorded")
+	log.Printf("[usage-export] the receiver or source changed while the run was sending; the pending backfill stays for the new receiver and the alias sync result is not recorded")
 	return false
 }
 

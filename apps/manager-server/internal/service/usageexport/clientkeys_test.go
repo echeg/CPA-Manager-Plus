@@ -164,9 +164,3 @@ func TestClientKeysFromSetupErrors(t *testing.T) {
 		})
 	}
 }
-
-func TestClientKeysFromSetupNilResolver(t *testing.T) {
-	if _, err := ClientKeysFromSetup(nil)(context.Background()); err == nil {
-		t.Fatal("expected an error for a nil resolver")
-	}
-}

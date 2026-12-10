@@ -103,7 +103,7 @@ An alias is a free text field, so someone may have pasted a key into it. Before 
 
 Dropped aliases are counted as **filtered**. Their key hashes are sent without a name, together with the hashes of configured keys that have no alias.
 
-The first rule needs the list of configured client API keys, which Manager Server reads from CPA (`GET /v0/management/api-keys`) over the stored CPA connection. **Without that list nothing is sent**: when no CPA connection is set up, CPA cannot be reached, or its answer has no `api-keys` list, the alias sync is skipped with `client_keys_unavailable`, because the aliases cannot be checked. An empty key list is valid.
+The first rule needs the list of configured client API keys, which Manager Server reads from CPA (`GET /v0/management/api-keys`) over the CPA connection it uses (the one from the environment variables, or else the one saved in setup or the panel). **Without that list nothing is sent**: when no CPA connection is configured, CPA cannot be reached or rejects the Management Key, or its answer has no `api-keys` list, the alias sync is skipped with `client_keys_unavailable`, because the aliases cannot be checked. An empty key list is valid.
 
 Nothing is sent either when more than 1000 aliases pass the filter or the request would be larger than 1 MiB: a partial list would delete the rest at the receiver.
 

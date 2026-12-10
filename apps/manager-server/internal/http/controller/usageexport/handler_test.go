@@ -107,14 +107,25 @@ type fixture struct {
 	state interface {
 		SaveUsageExportState(ctx context.Context, data []byte) error
 	}
+	// aliases is the alias table the run's alias sync reads.
+	aliases interface {
+		UpsertAPIKeyAliases(ctx context.Context, aliases []model.APIKeyAlias) error
+	}
 }
+
+// fixtureClientKey is the one configured client key the alias sync's
+// credential filter checks the aliases against.
+const fixtureClientKey = "sk-fixture-client-key-0001"
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	cfg := testutil.NewConfig(t)
 	st := testutil.NewStore(t, cfg)
 	analytics := newGatedAnalytics()
-	service := usageexportsvc.New(st.Settings, analytics)
+	// Wired as in app.Context, with the client keys of CPA stubbed.
+	service := usageexportsvc.New(st.Settings, analytics).WithAliasSync(st, func(context.Context) ([]string, error) {
+		return []string{fixtureClientKey}, nil
+	})
 	t.Cleanup(func() {
 		analytics.open()
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -133,6 +144,7 @@ func newFixture(t *testing.T) *fixture {
 		analytics: analytics,
 		receiver:  newReceiver(t),
 		state:     st.Settings,
+		aliases:   st,
 	}
 }
 
@@ -578,25 +590,33 @@ func TestGetAnswersNullAliasSyncForAnOldStatus(t *testing.T) {
 	}
 }
 
-func TestReceiverAnswersTheAliasPath(t *testing.T) {
-	receiver := newReceiver(t)
-	body := `{"source":"cpa-test","generatedAt":"2026-12-10T10:00:00.000Z","aliases":[{"keyHash":"` +
-		strings.Repeat("a", 64) + `","alias":"Team A","updatedAtMs":1}]}`
-	req, err := http.NewRequest(http.MethodPut, receiver.URL+receiverAliasPath, strings.NewReader(body))
-	if err != nil {
-		t.Fatalf("request: %v", err)
+// TestRunSyncsTheStoredAliases runs the export over the real alias table: the
+// plain alias reaches the receiver, the pasted key is filtered, and the
+// result comes back under status.alias_sync.
+func TestRunSyncsTheStoredAliases(t *testing.T) {
+	f := newFixture(t)
+	f.configure(t)
+	if err := f.aliases.UpsertAPIKeyAliases(context.Background(), []model.APIKeyAlias{
+		{APIKeyHash: strings.Repeat("a", 64), Alias: "Team A"},
+		{APIKeyHash: strings.Repeat("b", 64), Alias: "copy of " + fixtureClientKey},
+	}); err != nil {
+		t.Fatalf("seed aliases: %v", err)
 	}
-	res, err := receiver.Client().Do(req)
-	if err != nil {
-		t.Fatalf("put aliases: %v", err)
+	f.analytics.open()
+
+	if res := f.do(t, http.MethodPost, "/usage-service/usage-export/run", ""); res.Code != http.StatusAccepted {
+		t.Fatalf("run: %d %s", res.Code, res.Body.String())
 	}
-	defer res.Body.Close()
-	var got map[string]any
-	if err := json.NewDecoder(res.Body).Decode(&got); err != nil {
-		t.Fatalf("decode: %v", err)
+	waitIdle(t, f.service)
+
+	res := f.do(t, http.MethodGet, "/usage-service/usage-export", "")
+	if res.Code != http.StatusOK {
+		t.Fatalf("get: %d %s", res.Code, res.Body.String())
 	}
-	if res.StatusCode != http.StatusOK || got["stored"] != float64(1) || got["removed"] != float64(0) ||
-		got["rejected"] != float64(0) || got["stale"] != false {
-		t.Fatalf("answer = %d %v", res.StatusCode, got)
+	got := decodeAnswer(t, res).Status.AliasSync
+	// The receiver answers stored = the number of aliases it got.
+	if got == nil || got.Outcome != usageexportsvc.AliasOutcomeOK || got.Code != "" || got.Sent != 1 ||
+		got.Filtered != 1 || got.Stored != 1 || got.ReceiverBaseURL != f.receiver.URL || got.Source != "cpa-test" {
+		t.Fatalf("status.alias_sync = %+v", got)
 	}
 }
