@@ -220,11 +220,11 @@
 - [x] run `cd apps/manager-server && go test ./internal/service/alerting/...` - must pass before task 2
 
 ### Task 2: Codex plan weights
-- [ ] create `alerting/planweight.go`:
+- [x] create `alerting/planweight.go`:
   - port the Codex raw-alias table from `apps/web/src/utils/plans/providers/codex.ts:18-50` (trimmed, lower-cased) and the weights from `planWeight.ts:8-11` (plus 0.05, pro_5x 0.25, business_premium_5x 0.25, pro_20x 1);
   - `Weight(provider, rawPlan)`: claude -> always 1; codex -> the alias-mapped weight; unknown or empty -> 1 (as `quotaTotalsModel.ts:64`).
-- [ ] write table tests copied from `planWeight.test.ts:6-22` plus every alias in `codex.ts` (`prolite`, `pro-lite`, `pro_lite` -> 0.25, `pro` -> 1, `self_serve_business_prolite` -> 0.25, `team`/`free`/unknown -> 1, case and whitespace), and claude -> 1; add a comment linking `planWeight.test.ts` as the reference
-- [ ] run `cd apps/manager-server && go test ./internal/service/alerting/...` - must pass before task 3
+- [x] write table tests copied from `planWeight.test.ts:6-22` plus every alias in `codex.ts` (`prolite`, `pro-lite`, `pro_lite` -> 0.25, `pro` -> 1, `self_serve_business_prolite` -> 0.25, `team`/`free`/unknown -> 1, case and whitespace), and claude -> 1; add a comment linking `planWeight.test.ts` as the reference
+- [x] run `cd apps/manager-server && go test ./internal/service/alerting/...` - must pass before task 3
 
 ### Task 3: Alert engine, persisted state and message templates
 - [ ] create `alerting/engine.go`:
