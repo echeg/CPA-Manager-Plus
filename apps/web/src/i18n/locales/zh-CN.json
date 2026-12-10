@@ -5918,6 +5918,8 @@
       "copy": "复制",
       "copied": "密钥已复制到剪贴板。",
       "copy_failed": "无法复制。请选中密钥后手动复制。",
+      "copy_row_label": "复制 {{label}} 的密钥",
+      "copy_row_failed": "无法复制密钥。",
       "alias_label": "别名（可选）",
       "alias_placeholder": "笔记本",
       "alias_unavailable": "别名需要管理服务，但该服务不可用。",

@@ -5923,6 +5923,8 @@
       "copy": "Copy",
       "copied": "The key was copied to the clipboard.",
       "copy_failed": "Could not copy. Select the key and copy it manually.",
+      "copy_row_label": "Copy the key of {{label}}",
+      "copy_row_failed": "Could not copy the key.",
       "alias_label": "Alias (optional)",
       "alias_placeholder": "Laptop",
       "alias_unavailable": "Aliases need the manager service, which is unavailable.",

@@ -5918,6 +5918,8 @@
       "copy": "複製",
       "copied": "金鑰已複製到剪貼簿。",
       "copy_failed": "無法複製。請選取金鑰後手動複製。",
+      "copy_row_label": "複製 {{label}} 的金鑰",
+      "copy_row_failed": "無法複製金鑰。",
       "alias_label": "別名（選填）",
       "alias_placeholder": "筆電",
       "alias_unavailable": "別名需要管理服務，但該服務無法使用。",

@@ -199,6 +199,29 @@ describe('client keys modal rows', () => {
     expect(onOpenProfiles).toHaveBeenCalledExactlyOnceWith(RAW_BETA);
   });
 
+  test('each row copies its raw key without showing it', async () => {
+    const showNotification = vi.fn();
+    useNotificationStore.setState({ showNotification });
+    await mount();
+    const rows = keyRows();
+    const copyButton = (row: ReactTestInstance) => buttonIn(row, 'data-client-key-row-copy')!;
+    expect(copyButton(rows[0]).props['aria-label']).toBe('Copy the key of Laptop');
+
+    await click(copyButton(rows[0]));
+    expect(copyToClipboard).toHaveBeenCalledExactlyOnceWith(RAW_ALPHA);
+    expect(showNotification).toHaveBeenLastCalledWith(
+      'The key was copied to the clipboard.',
+      'success'
+    );
+
+    vi.mocked(copyToClipboard).mockResolvedValue(false);
+    await click(copyButton(rows[1]));
+    expect(copyToClipboard).toHaveBeenLastCalledWith(RAW_BETA);
+    expect(showNotification).toHaveBeenLastCalledWith('Could not copy the key.', 'error');
+    for (const raw of RAW_KEYS)
+      expect(JSON.stringify(showNotification.mock.calls)).not.toContain(raw);
+  });
+
   test('the summary names an API key by its config label', async () => {
     const apiProfile: RoutingProfile = {
       ...betaProfile(),

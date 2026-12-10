@@ -1,7 +1,7 @@
 import { useState, type KeyboardEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/Button';
-import { IconEye, IconEyeOff } from '@/components/ui/icons';
+import { IconCopy, IconEye, IconEyeOff } from '@/components/ui/icons';
 import { Modal } from '@/components/ui/Modal';
 import type { AuthFileItem } from '@/features/personal-quota-support/types';
 import { useNotificationStore } from '@/stores';
@@ -47,7 +47,8 @@ const prefix = 'quota_management.client_keys';
 /**
  * Client keys with their profile choice, plus an add form. Rows show the alias, the CP
  * instance name or the masked key only; the raw key appears solely in the add input
- * before it is saved.
+ * before it is saved. A row's copy button puts its raw key on the clipboard without
+ * rendering it.
  */
 export function ClientKeysModal({
   open,
@@ -59,6 +60,7 @@ export function ClientKeysModal({
 }: ClientKeysModalProps) {
   const { t } = useTranslation();
   const showConfirmation = useNotificationStore((store) => store.showConfirmation);
+  const showNotification = useNotificationStore((store) => store.showNotification);
   const [draftKey, setDraftKey] = useState('');
   const [draftAlias, setDraftAlias] = useState('');
   const [showKey, setShowKey] = useState(false);
@@ -106,6 +108,13 @@ export function ClientKeysModal({
     setCopyStatus(copied ? 'copied' : 'failed');
     // Without the clipboard the key has to be copied by hand, so show it.
     if (!copied) setShowKey(true);
+  };
+
+  // A stored key is never revealed, so a failed copy only reports the failure.
+  const copyRowKey = async (row: KeyDisplayRow) => {
+    const copied = await copyToClipboard(row.key);
+    if (copied) showNotification(t(`${prefix}.copied`), 'success');
+    else showNotification(t(`${prefix}.copy_row_failed`), 'error');
   };
 
   const add = async () => {
@@ -319,6 +328,7 @@ export function ClientKeysModal({
                   const mode: ProfileMode = row.profile ? 'own' : 'default';
                   const modeLabel = t(`${prefix}.mode_label`, { label: row.label });
                   const configureLabel = t(`${prefix}.configure_label`, { label: row.label });
+                  const copyLabel = t(`${prefix}.copy_row_label`, { label: row.label });
                   const deleteLabel = lastKey
                     ? t(`${prefix}.last_key_hint`)
                     : t(`${prefix}.delete_label`, { label: row.label });
@@ -331,6 +341,18 @@ export function ClientKeysModal({
                       <div className={styles.rowHead}>
                         <span className={styles.label}>{row.label}</span>
                         {row.hasAlias && <code className={styles.masked}>{row.masked}</code>}
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          iconOnly
+                          data-client-key-row-copy
+                          aria-label={copyLabel}
+                          title={copyLabel}
+                          onClick={() => void copyRowKey(row)}
+                        >
+                          <IconCopy size={14} />
+                        </Button>
                         <div className={styles.rowActions}>
                           <Select
                             size="sm"
