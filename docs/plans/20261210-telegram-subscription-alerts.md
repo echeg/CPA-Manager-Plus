@@ -315,12 +315,12 @@
 - [x] run `cd apps/manager-server && go test ./internal/service/alerting/...` - must pass before task 8
 
 ### Task 8: Forecast
-- [ ] create `alerting/forecast.go` with an in-memory sample buffer per credential:
+- [x] create `alerting/forecast.go` with an in-memory sample buffer per credential:
   - one sample per successful poll: poll time, weekly used percent, reset time;
   - samples older than 24 h are dropped;
   - a new cycle (used drops or the reset time moves forward) discards earlier samples;
   - coverage = newest - oldest sample time in the current cycle.
-- [ ] implement `Forecast(now, credentials, samples, weights, horizon)` per provider:
+- [x] implement `Forecast(now, credentials, samples, weights, horizon)` per provider:
   - per-credential burn = (last - first) / Δt over the samples of the last 6 h in the current cycle (a flat value gives 0);
   - a blocked credential counts as 100% used until its reset / `next_retry_after` and needs no coverage;
   - "insufficient data" unless every non-blocked credential has >= 1 h of coverage;
@@ -329,14 +329,20 @@
   - step 15 min to the horizon: `R -= B·step`; at each credential reset inside the horizon add back `w·min(100, used + burn·(t_reset - now))`;
   - empty when `R <= 0`;
   - result: `ok` with ETA, `not_within_horizon`, or `insufficient_data`, plus remaining weighted percent and burn per hour.
-- [ ] produce the `forecast:<provider>` condition when ETA <= horizon. On `insufficient_data` for any provider, the service skips applying the forecast kind for that tick. The latest result per provider is kept for status
-- [ ] write table tests:
+- [x] produce the `forecast:<provider>` condition when ETA <= horizon. On `insufficient_data` for any provider, the service skips applying the forecast kind for that tick. The latest result per provider is kept for status
+- ➕ Implemented as `ForecastSamples` (the buffer, keyed by auth_index), the pure `Forecast(now, credentials, samples, weights WeightFunc, horizon)`, `ForecastConditions(results) (conditions, ok)` and a `Forecaster` that keeps the latest results for status (`Latest()`) and clears on a base URL change (`Reset()`). Details:
+  - `RemainingPercent`/`BurnPerHour` are normalised to the pool's weighted capacity (`100·R/Σw·100`), so 100% means every credential unused;
+  - a new cycle needs used to drop by more than 1 point or the reset to move forward by more than 10 min, so rounding and `reset-after-seconds` jitter do not wipe the history;
+  - "blocked" means `quota_blocked`; it returns at a future `next_retry_after`, else a future weekly reset, else stays exhausted for the horizon;
+  - a non-blocked credential whose weekly reset already passed counts as unused; an unknown weekly window counts as no coverage (insufficient data);
+  - `not_within_horizon` gives a `SeverityNone` condition carrying `horizon_hours`, so a firing forecast resolves with "lasts beyond N h".
+- [x] write table tests:
   - a steady burn empties at the expected step; a reset inside the horizon postpones exhaustion;
   - weights change the ETA (one Codex pro_20x vs four plus);
   - a flat idle credential over 7 h gives burn 0 and `not_within_horizon`;
   - coverage of 59 min gives insufficient data, 61 min gives a result;
   - a cycle reset clears the slope; blocked credentials need no coverage.
-- [ ] run `cd apps/manager-server && go test ./internal/service/alerting/...` - must pass before task 9
+- [x] run `cd apps/manager-server && go test ./internal/service/alerting/...` - must pass before task 9
 
 ### Task 9: Fallback detector
 - [ ] create `alerting/detect_fallback.go`:
