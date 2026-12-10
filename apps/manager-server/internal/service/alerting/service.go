@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	appmodel "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
@@ -111,6 +112,7 @@ type Status struct {
 //     never waits on the network.
 //   - detectorMu guards the event-fed detectors (down, fallback) and the
 //     settings copy they use. Lock order: stateMu before detectorMu.
+//   - runMu guards the Run lifecycle fields.
 type Service struct {
 	store       Store
 	resolver    SetupResolver
@@ -139,6 +141,10 @@ type Service struct {
 	unconfigured bool
 	routingError string
 	lastSend     LastSend
+	// lastPollAttempt is the time of the latest CPA poll, failed or not.
+	lastPollAttempt time.Time
+	// closed is set by StopAndWait's final write; no write follows it.
+	closed bool
 
 	detectorMu sync.Mutex
 	down       *DownDetector
@@ -146,6 +152,19 @@ type Service struct {
 	// detectorSettings is the copy of the settings the event-fed detectors
 	// use between ticks; it is refreshed by every enabled tick.
 	detectorSettings appmodel.AlertSettings
+
+	// wake (capacity 1) wakes Run; pollRequested asks the woken round to
+	// poll CPA regardless of the last poll's age.
+	wake          chan struct{}
+	pollRequested atomic.Bool
+	// stopCh is closed by StopAndWait.
+	stopCh     chan struct{}
+	runMu      sync.Mutex
+	stopped    bool
+	runDone    chan struct{}
+	cancelWork context.CancelFunc
+	// afterTick, when set (tests), runs after every round of Run.
+	afterTick func()
 }
 
 // New builds the service and restores its persisted state. A telegramBaseURL
@@ -174,6 +193,8 @@ func newService(store Store, resolver SetupResolver, newNotifier NotifierFactory
 		down:             NewDownDetector(DownState{}),
 		fallback:         NewFallbackDetector(FallbackState{}),
 		detectorSettings: defaultSettings(),
+		wake:             make(chan struct{}, 1),
+		stopCh:           make(chan struct{}),
 	}
 }
 
@@ -369,6 +390,7 @@ func (s *Service) switchBaseURL(baseURL string) {
 func (s *Service) recordPoll(now time.Time, credentials []CredentialState, credErr error, routing RoutingState, routingErr error) {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
+	s.lastPollAttempt = now
 	s.reach.RecordPoll(now, credErr)
 	if credErr != nil {
 		log.Printf("[alerts] CPA poll failed: %s", s.reach.LastError())
@@ -403,15 +425,8 @@ func (s *Service) evaluate(now time.Time, settings appmodel.AlertSettings, crede
 	s.detectorMu.Lock()
 	results[KindDown] = evaluation{conditions: s.down.Conditions(now, settings), valid: true}
 	results[KindFallback] = evaluation{conditions: s.fallback.Conditions(now, settings), valid: true}
-	downState := s.down.State()
-	fallbackState := s.fallback.State()
 	s.detectorMu.Unlock()
-	if err := s.engine.SetDetectorState(downDetectorName, downState); err != nil {
-		log.Printf("[alerts] serialising the down detector state failed: %v", err)
-	}
-	if err := s.engine.SetDetectorState(fallbackDetectorName, fallbackState); err != nil {
-		log.Printf("[alerts] serialising the fallback detector state failed: %v", err)
-	}
+	s.syncDetectorStateLocked()
 
 	results[KindCPAUnreachable] = evaluation{conditions: s.reach.Conditions(now), valid: true}
 	if polled {
@@ -483,9 +498,25 @@ func (s *Service) deliver(ctx context.Context, settings appmodel.AlertSettings) 
 	}
 }
 
-// persistLocked saves the engine state when it changed. Caller holds stateMu.
+// syncDetectorStateLocked copies the event-fed detector state into the
+// engine so the next persist saves it. Caller holds stateMu.
+func (s *Service) syncDetectorStateLocked() {
+	s.detectorMu.Lock()
+	downState := s.down.State()
+	fallbackState := s.fallback.State()
+	s.detectorMu.Unlock()
+	if err := s.engine.SetDetectorState(downDetectorName, downState); err != nil {
+		log.Printf("[alerts] serialising the down detector state failed: %v", err)
+	}
+	if err := s.engine.SetDetectorState(fallbackDetectorName, fallbackState); err != nil {
+		log.Printf("[alerts] serialising the fallback detector state failed: %v", err)
+	}
+}
+
+// persistLocked saves the engine state when it changed. After StopAndWait's
+// final write it does nothing. Caller holds stateMu.
 func (s *Service) persistLocked(ctx context.Context) error {
-	if !s.engine.Dirty() {
+	if s.closed || !s.engine.Dirty() {
 		return nil
 	}
 	data, err := json.Marshal(s.engine.Snapshot())

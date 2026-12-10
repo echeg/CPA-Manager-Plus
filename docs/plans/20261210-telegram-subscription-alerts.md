@@ -404,15 +404,20 @@
 - [x] run `npm run manager-server:test` and `cd apps/manager-server && go test -race ./internal/service/alerting/...` - must pass before task 11
 
 ### Task 11: Event intake, run loop and shutdown
-- [ ] implement `HandleUsageEvents(ctx, cfg, events)`: feeds the down and fallback detectors synchronously under the detector mutex (never blocks on I/O), then a non-blocking send on a wake channel (capacity 1) when a fallback episode opened. Implement `UpdateRuntimeConfig` as a wake only
-- [ ] implement `Run(ctx)`: a 60 s ticker plus the wake channel. Each wake runs `Tick`; a wake from events evaluates without a new poll when the last poll is under 60 s old. The engine, the notifier and persistence run only on this goroutine
-- [ ] implement `StopAndWait(ctx)`: stop `Run`, let an in-flight send finish or cancel at the deadline, persist the final state, and return within the deadline
-- [ ] write tests:
+- [x] implement `HandleUsageEvents(ctx, cfg, events)`: feeds the down and fallback detectors synchronously under the detector mutex (never blocks on I/O), then a non-blocking send on a wake channel (capacity 1) when a fallback episode opened. Implement `UpdateRuntimeConfig` as a wake only
+- [x] implement `Run(ctx)`: a 60 s ticker plus the wake channel. Each wake runs `Tick`; a wake from events evaluates without a new poll when the last poll is under 60 s old. The engine, the notifier and persistence run only on this goroutine
+- [x] implement `StopAndWait(ctx)`: stop `Run`, let an in-flight send finish or cancel at the deadline, persist the final state, and return within the deadline
+- [x] write tests:
   - events arriving during a tick under `-race` give exactly one fallback-opened message;
   - `HandleUsageEvents` never blocks when the wake channel is full;
   - a wake triggers an evaluation;
   - `StopAndWait` persists the state and returns within the deadline while the notifier stub hangs.
-- [ ] run `cd apps/manager-server && go test -race ./internal/service/alerting/...` - must pass before task 12
+- ➕ Implemented in `alerting/loop.go`. Details:
+  - `Run` evaluates once at start; ticks run on a context detached from `Run`'s ctx (the process context is cancelled before the stop calls in `main.go`), so only the `StopAndWait` deadline cancels an in-flight send;
+  - an event wake polls when the last poll attempt is `TickInterval` old; `UpdateRuntimeConfig` sets a poll request, so its wake always polls;
+  - `StopAndWait` waits for `Run` until the deadline less a reserve (a quarter of the remaining time, at most 1 s), then cancels the round's I/O, copies the event-fed detector state into the engine and writes the final state. Later writes from an abandoned round are suppressed, and the round's transitions stay pending for after the restart. It returns `ctx.Err()` when the round had to be cut, and `ErrStopped` on a second call;
+  - tests are in `loop_test.go` (a gate notifier holds `Send`; the `afterTick` hook signals finished rounds).
+- [x] run `cd apps/manager-server && go test -race ./internal/service/alerting/...` - must pass before task 12
 
 ### Task 12: Wiring
 - [ ] add `AlertsTelegramBaseURL` to `config.Config` (`internal/config/config.go`), default `https://api.telegram.org`; empty means the default
