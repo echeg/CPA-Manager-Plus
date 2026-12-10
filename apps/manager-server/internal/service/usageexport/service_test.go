@@ -12,6 +12,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -1864,15 +1865,27 @@ func TestRunOnceStatusSaveFailure(t *testing.T) {
 
 func TestRunOnceUnconfiguredReceiverRecordsError(t *testing.T) {
 	clock := newFakeClock(runNow)
-	st := &stateStore{}
-	svc := New(st, hourlyStub(windowStart, idleHours))
+	// The previous alias sync belongs to the receiver the stored settings
+	// name, so only a sync that ran could replace it.
+	previousAlias := aliasStatusFixture(AliasOutcomeOK, "", runNow.Add(-time.Hour))
+	st := &stateStore{data: seededAliasState(t, previousAlias), settings: aliasTestSettings()}
+	source := &fakeAliasSource{rows: aliasSyncRows()}
+	keys, keyCalls := fakeClientKeys([]string{syncRawKey}, nil)
+	svc := New(st, hourlyStub(windowStart, idleHours)).WithAliasSync(source, keys)
 	svc.now = clock.now
 
 	err := svc.runOnce(context.Background(), appmodel.UsageExportSettings{Source: "cpa-main"}, TriggerManual, nil)
 	if !errors.Is(err, ErrReceiverURLRequired) {
 		t.Fatalf("err = %v", err)
 	}
-	if state := loadStatus(t, st); !strings.Contains(state.LastError, "not configured") {
+	state := loadStatus(t, st)
+	if !strings.Contains(state.LastError, "not configured") {
 		t.Fatalf("status = %+v", state)
+	}
+	if source.reads() != 0 || *keyCalls != 0 {
+		t.Fatalf("an unconfigured receiver still ran the alias sync: %d alias reads, %d key reads", source.reads(), *keyCalls)
+	}
+	if !reflect.DeepEqual(state.AliasSync, previousAlias) {
+		t.Fatalf("alias_sync = %+v, want the previous %+v", state.AliasSync, previousAlias)
 	}
 }

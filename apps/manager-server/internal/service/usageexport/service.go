@@ -49,6 +49,12 @@ type Service struct {
 	// initialDelay is waited before the first scheduled tick.
 	initialDelay time.Duration
 
+	// aliases and clientKeys feed the alias sync that follows every run's
+	// usage uploads; both nil (the default) means no alias sync runs. Set
+	// them with WithAliasSync before the service starts.
+	aliases    aliasSource
+	clientKeys func(context.Context) ([]string, error)
+
 	// baseCtx is the context of every run, scheduled or manual, so a run
 	// never depends on Run having started. StopAndWait cancels it.
 	baseCtx    context.Context
@@ -82,10 +88,21 @@ func New(store settingsStore, analytics analyticsSource) *Service {
 	}
 }
 
-// runOnce performs one export run with the given settings and records its
-// outcome in the stored status, once, after the run. It returns the run's own
-// error; when the run succeeded but the status could not be written, it
-// returns that write error instead. from overrides the window start.
+// WithAliasSync enables the alias sync after every run's usage uploads:
+// aliases reads the local alias table and clientKeys the configured raw client
+// keys the credential filter needs (ClientKeysFromSetup). Without both, no
+// alias sync runs. It must be called before the service starts.
+func (s *Service) WithAliasSync(aliases aliasSource, clientKeys func(context.Context) ([]string, error)) *Service {
+	s.aliases = aliases
+	s.clientKeys = clientKeys
+	return s
+}
+
+// runOnce performs one export run with the given settings, then the alias
+// sync, and records both outcomes in the stored status, once, after the run.
+// It returns the usage run's own error (the alias sync never changes it);
+// when the run succeeded but the status could not be written, it returns
+// that write error instead. from overrides the window start.
 func (s *Service) runOnce(ctx context.Context, settings appmodel.UsageExportSettings, trigger string, from *time.Time) error {
 	summary, gap, runErr := s.export(ctx, settings, trigger, from)
 
@@ -113,7 +130,11 @@ func (s *Service) runOnce(ctx context.Context, settings appmodel.UsageExportSett
 		}
 	}
 
-	saveErr := s.recordRun(ctx, settings, summary, gap, runErr != nil, errText, from, nil)
+	// The alias sync runs whatever the usage outcome: alias freshness does
+	// not depend on usage hours.
+	alias := s.syncAliases(ctx, settings)
+
+	saveErr := s.recordRun(ctx, settings, summary, gap, runErr != nil, errText, from, alias)
 	if saveErr != nil {
 		log.Printf("[usage-export] recording the run status failed: %s", sanitizeError(saveErr.Error(), settings.ServiceKey))
 	}
