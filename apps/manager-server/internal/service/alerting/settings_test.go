@@ -379,21 +379,27 @@ func TestSaveSettingsRevision(t *testing.T) {
 	}
 }
 
-type failingSettingsStore struct{ err error }
+// failingSettingsStore fails the operations whose error is set.
+type failingSettingsStore struct{ loadErr, saveErr error }
 
 func (s failingSettingsStore) LoadAlertSettings(context.Context) (appmodel.AlertSettings, bool, error) {
-	return appmodel.AlertSettings{}, false, s.err
+	return appmodel.AlertSettings{}, false, s.loadErr
 }
 func (s failingSettingsStore) SaveAlertSettings(context.Context, appmodel.AlertSettings) error {
-	return s.err
+	return s.saveErr
 }
 
 func TestSaveSettingsStoreErrors(t *testing.T) {
 	boom := errors.New("boom")
-	if _, err := loadSettings(context.Background(), failingSettingsStore{err: boom}); !errors.Is(err, boom) {
+	if _, err := loadSettings(context.Background(), failingSettingsStore{loadErr: boom}); !errors.Is(err, boom) {
 		t.Fatalf("load error: %v", err)
 	}
-	if _, err := saveSettings(context.Background(), failingSettingsStore{err: boom}, SettingsInput{}); !errors.Is(err, boom) {
+	if _, err := saveSettings(context.Background(), failingSettingsStore{loadErr: boom}, SettingsInput{}); !errors.Is(err, boom) {
+		t.Fatalf("save with a failing load: %v", err)
+	}
+	// The load succeeds and the write fails.
+	_, err := saveSettings(context.Background(), failingSettingsStore{saveErr: boom}, SettingsInput{})
+	if !errors.Is(err, boom) || !strings.Contains(err.Error(), "saving the alert settings") {
 		t.Fatalf("save error: %v", err)
 	}
 }

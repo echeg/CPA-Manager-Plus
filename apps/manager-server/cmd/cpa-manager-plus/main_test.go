@@ -625,3 +625,50 @@ func TestStopAlertingServiceIsBounded(t *testing.T) {
 		t.Fatalf("stop calls = %d hasDeadline=%v, want one bounded stop", stopper.calls, stopper.hasDeadline)
 	}
 }
+
+// The collector keeps a single usage event handler. main.go installs the
+// fanout that feeds automation, the rollup workers and alerting; any other
+// production call would replace it and silently cut those consumers off.
+func TestUsageEventFanoutIsTheOnlyCollectorHandler(t *testing.T) {
+	root := filepath.Join("..", "..")
+	var callers []string
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		content, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if n := strings.Count(string(content), ".SetUsageEventHandler("); n > 0 {
+			callers = append(callers, fmt.Sprintf("%s x%d", filepath.ToSlash(path), n))
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk sources: %v", err)
+	}
+	if len(callers) != 1 || callers[0] != "../../cmd/cpa-manager-plus/main.go x1" {
+		t.Fatalf("SetUsageEventHandler callers = %v, want only main.go once", callers)
+	}
+
+	content, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatalf("read main.go: %v", err)
+	}
+	source := string(content)
+	fanoutAt := strings.Index(source, "manager.SetUsageEventHandler(worker.NewUsageEventFanout(")
+	if fanoutAt < 0 {
+		t.Fatal("main.go does not install the usage event fanout")
+	}
+	fanout := source[fanoutAt:]
+	fanout = fanout[:strings.Index(fanout, "))")]
+	for _, handler := range []string{"automationRuntime.UsageEventHandler()", "AlertingService"} {
+		if !strings.Contains(fanout, handler) {
+			t.Fatalf("usage event fanout is missing %s", handler)
+		}
+	}
+}

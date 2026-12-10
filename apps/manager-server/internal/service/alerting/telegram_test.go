@@ -104,7 +104,7 @@ func (r *sleepRecorder) recorded() []time.Duration {
 }
 
 func newTestNotifier(baseURL string) (*TelegramNotifier, *sleepRecorder) {
-	notifier := NewTelegramNotifier(baseURL, tgTestToken, testChatID, nil)
+	notifier := NewTelegramNotifier(baseURL, tgTestToken, testChatID)
 	recorder := &sleepRecorder{}
 	notifier.sleep = recorder.sleep
 	return notifier, recorder
@@ -462,7 +462,7 @@ func TestTelegramSendConfigurationErrors(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			notifier := NewTelegramNotifier(stub.server.URL, tc.token, tc.chat, nil)
+			notifier := NewTelegramNotifier(stub.server.URL, tc.token, tc.chat)
 			if err := notifier.Send(context.Background(), Message{Text: tc.text}); !errors.Is(err, tc.want) {
 				t.Errorf("err = %v, want %v", err, tc.want)
 			}
@@ -475,11 +475,11 @@ func TestTelegramSendConfigurationErrors(t *testing.T) {
 
 func TestNewTelegramNotifierDefaultBaseURL(t *testing.T) {
 	for _, baseURL := range []string{"", "  "} {
-		if got := NewTelegramNotifier(baseURL, tgTestToken, testChatID, nil).baseURL; got != DefaultTelegramBaseURL {
+		if got := NewTelegramNotifier(baseURL, tgTestToken, testChatID).baseURL; got != DefaultTelegramBaseURL {
 			t.Errorf("baseURL(%q) = %q, want %q", baseURL, got, DefaultTelegramBaseURL)
 		}
 	}
-	if got := NewTelegramNotifier("https://tg.example/", tgTestToken, testChatID, nil).baseURL; got != "https://tg.example" {
+	if got := NewTelegramNotifier("https://tg.example/", tgTestToken, testChatID).baseURL; got != "https://tg.example" {
 		t.Errorf("trailing slash kept: %q", got)
 	}
 }
@@ -532,5 +532,5 @@ func TestCapTelegramText(t *testing.T) {
 }
 
 func TestTelegramNotifierImplementsNotifier(t *testing.T) {
-	var _ Notifier = NewTelegramNotifier("", tgTestToken, testChatID, nil)
+	var _ Notifier = NewTelegramNotifier("", tgTestToken, testChatID)
 }

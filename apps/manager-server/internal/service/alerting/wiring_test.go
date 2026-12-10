@@ -54,15 +54,15 @@ func TestWiring_FanoutPassesRuntimeConfigAndEventsToService(t *testing.T) {
 	}
 }
 
-func TestWiring_NewUsesDefaultTelegramBaseURL(t *testing.T) {
+func TestWiring_NewSendsToTheGivenTelegramBaseURL(t *testing.T) {
 	h := newHarness(t)
-	for _, tc := range []struct{ in, want string }{
-		{"", DefaultTelegramBaseURL},
-		{"  ", DefaultTelegramBaseURL},
-		{"http://127.0.0.1:9999/", "http://127.0.0.1:9999"},
-	} {
-		if got := New(h.store, h.resolver, tc.in).TelegramBaseURL(); got != tc.want {
-			t.Fatalf("New(%q).TelegramBaseURL() = %q, want %q", tc.in, got, tc.want)
-		}
+	stub := newTelegramStub(t)
+	svc := New(h.store, h.resolver, stub.server.URL+"/")
+	if err := svc.SendTest(context.Background()); err != nil {
+		t.Fatalf("SendTest: %v", err)
+	}
+	calls := stub.recorded()
+	if len(calls) != 1 || calls[0].path != "/bot"+testBotToken+"/sendMessage" {
+		t.Fatalf("Telegram calls = %+v, want one sendMessage on the given origin", calls)
 	}
 }

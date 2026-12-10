@@ -164,8 +164,7 @@
       "capacity": "池容量",
       "forecast": "池耗尽预测",
       "fallback": "API 密钥后备",
-      "cpa_unreachable": "CPA 不可达",
-      "test": "测试消息"
+      "cpa_unreachable": "CPA 不可达"
     },
     "kind_hints": {
       "down": "Claude 或 Codex 订阅持续失败（401、403、408、5xx、网络）。单个 429 限额不会告警。",
@@ -175,7 +174,6 @@
       "cpa_unreachable": "Manager Server 无法读取 CPA 状态。"
     },
     "severities": {
-      "info": "信息",
       "warning": "警告",
       "critical": "严重"
     },

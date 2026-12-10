@@ -189,7 +189,7 @@ func fromExisting(
 		),
 		MonitoringService:    monitoringService,
 		UsageExportService:   usageexportsvc.New(st.Settings, monitoringService),
-		AlertingService:      newAlertingService(cfg, st, managerConfigService),
+		AlertingService:      alertingsvc.New(st.Settings, managerConfigService, cfg.AlertsTelegramBaseURL),
 		QuotaSnapshotService: quotasnapshotsvc.New(st),
 		ModelPriceService:    modelpricesvc.NewMultiSourceWithModelsDev(st, modelsDevModelPriceSyncURL, modelPriceSyncURL, openRouterModelPriceSyncURL, managerConfigService),
 		APIKeyAliasService:   apikeyaliassvc.New(st),
@@ -208,16 +208,4 @@ func fromExisting(
 		PanelService:             panelsvc.New(cfg.PanelPath, embeddedPanel),
 		AutomationRuntimeService: runtimeService,
 	}
-}
-
-// newAlertingService builds the alerting service on the settings repository.
-// The CPA connection is resolved on every tick through the manager config, so
-// a connection saved in the DB works without environment values. An empty
-// AlertsTelegramBaseURL means the public Bot API.
-func newAlertingService(cfg config.Config, st *store.Store, resolver alertingsvc.SetupResolver) *alertingsvc.Service {
-	baseURL := strings.TrimSpace(cfg.AlertsTelegramBaseURL)
-	if baseURL == "" {
-		baseURL = config.DefaultAlertsTelegramBaseURL
-	}
-	return alertingsvc.New(st.Settings, resolver, baseURL)
 }

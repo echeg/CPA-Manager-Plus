@@ -176,6 +176,27 @@ async function clickTest() {
     byTestId('alerts-test').props.onClick();
   });
 }
+// Runs the refresh the page handed to the header refresh button.
+async function refreshFromHeader() {
+  await act(async () => {
+    void mocks.headerRefresh.mock.lastCall![0]();
+  });
+}
+async function unmount() {
+  await act(async () => renderer?.unmount());
+  renderer = undefined;
+}
+
+// A promise the test settles by hand, to answer a request at a chosen moment.
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
 
 describe('AlertsPage', () => {
   it('renders the settings without the token and the status', async () => {
@@ -345,6 +366,93 @@ describe('AlertsPage', () => {
       chat_id: '@mine',
       forecast_horizon_hours: 6,
     });
+  });
+
+  it('keeps a save when a settings read started before it answers after it', async () => {
+    await renderPage();
+    const stale = deferred<AlertSettings>();
+    mocks.getSettings.mockReturnValue(stale.promise);
+    await refreshFromHeader();
+    expect(mocks.getSettings).toHaveBeenCalledTimes(2);
+
+    mocks.saveSettings.mockResolvedValue(settings({ chat_id: '@new', revision: 4 }));
+    await type('alerts-chat-id', '@new');
+    await submit();
+    expect(input('alerts-chat-id').props.value).toBe('@new');
+
+    // The read answers with the settings from before the save.
+    await act(async () => {
+      stale.resolve(settings());
+      await stale.promise;
+    });
+    expect(input('alerts-chat-id').props.value).toBe('@new');
+
+    // The next save is based on the saved revision, not the stale one.
+    mocks.saveSettings.mockResolvedValue(settings({ chat_id: '@new', revision: 5 }));
+    await submit();
+    expect(mocks.saveSettings.mock.calls[1][2]).toMatchObject({ revision: 4, chat_id: '@new' });
+  });
+
+  it('ignores a settings read that fails after a save', async () => {
+    await renderPage();
+    const stale = deferred<AlertSettings>();
+    mocks.getSettings.mockReturnValue(stale.promise);
+    await refreshFromHeader();
+    mocks.saveSettings.mockResolvedValue(settings({ revision: 4 }));
+    await submit();
+
+    await act(async () => {
+      stale.reject(new AlertsApiError('boom', 503));
+      await stale.promise.catch(() => undefined);
+    });
+    expect(queryTestId('alerts-load-error')).toHaveLength(0);
+  });
+
+  it('drops a save that answers after the page left', async () => {
+    await renderPage();
+    const pending = deferred<AlertSettings>();
+    mocks.saveSettings.mockReturnValue(pending.promise);
+    await submit();
+    const reads = mocks.getStatus.mock.calls.length;
+    await unmount();
+
+    await act(async () => {
+      pending.resolve(settings({ revision: 4 }));
+      await pending.promise;
+    });
+    expect(mocks.notify).not.toHaveBeenCalled();
+    expect(mocks.getStatus).toHaveBeenCalledTimes(reads);
+  });
+
+  it('drops a save conflict that answers after the page left', async () => {
+    await renderPage();
+    const pending = deferred<AlertSettings>();
+    mocks.saveSettings.mockReturnValue(pending.promise);
+    await submit();
+    await unmount();
+
+    await act(async () => {
+      pending.reject(new AlertsApiError('settings changed', 409, 'settings_changed'));
+      await pending.promise.catch(() => undefined);
+    });
+    // A conflict on the page would read the settings again.
+    expect(mocks.getSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it('drops a test message answer that arrives after the page left', async () => {
+    await renderPage();
+    const pending = deferred<void>();
+    mocks.sendTest.mockReturnValue(pending.promise);
+    await clickTest();
+    const reads = mocks.getStatus.mock.calls.length;
+    await unmount();
+
+    await act(async () => {
+      pending.resolve();
+      await pending.promise;
+    });
+    expect(mocks.notify).not.toHaveBeenCalled();
+    expect(mocks.getStatus).toHaveBeenCalledTimes(reads);
   });
 
   it('translates a validation error code', async () => {

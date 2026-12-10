@@ -218,7 +218,6 @@ func TestForecast(t *testing.T) {
 			got := Forecast(forecastNow, credentials, samples, tc.weights, tc.horizon)
 			for i := range tc.want {
 				tc.want[i].HorizonHours = int(tc.horizon / time.Hour)
-				tc.want[i].ComputedAtMS = forecastNow.UnixMilli()
 			}
 			if !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("Forecast() =\n%+v\nwant\n%+v", got, tc.want)
@@ -406,7 +405,7 @@ func TestForecastConditions(t *testing.T) {
 }
 
 func TestForecaster(t *testing.T) {
-	f := NewForecaster(nil)
+	f := NewForecaster()
 	cred := fcCred{used: 50}.state(0)
 	f.Record(forecastNow.Add(-2*time.Hour), []CredentialState{cred})
 	f.Record(forecastNow, []CredentialState{cred})

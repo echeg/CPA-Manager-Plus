@@ -44,6 +44,13 @@ func TestRenderTransitionTemplates(t *testing.T) {
 			en:   []string{"✅ <b>Claude</b>: subscription work@example.com is answering again."},
 		},
 		{
+			name: "down resolved by removal",
+			t: Transition{Kind: KindDown, Type: TransitionResolved, Severity: SeverityCritical,
+				Data: AlertData{Provider: ProviderClaude, AuthIndex: "a1", Label: "work@example.com", Removed: true}},
+			ru: []string{"✅ <b>Claude</b>: подписка work@example.com отключена или удалена в CPA."},
+			en: []string{"✅ <b>Claude</b>: subscription work@example.com was disabled or removed in CPA."},
+		},
+		{
 			name: "capacity critical",
 			t:    Transition{Kind: KindCapacity, Type: TransitionFired, Severity: SeverityCritical, Data: capacityCritical},
 			ru:   []string{"🔴 <b>Claude</b>: доступно 0 из 7 подписок. Ближайший сброс 23:00 (через 6 ч)."},
@@ -78,16 +85,23 @@ func TestRenderTransitionTemplates(t *testing.T) {
 			en: []string{"✅ <b>Claude</b>: 2 of 7 subscriptions available."},
 		},
 		{
-			name: "capacity resolved without data",
+			name: "capacity resolved with an empty pool",
 			t:    Transition{Kind: KindCapacity, Type: TransitionResolved, Data: AlertData{Provider: ProviderClaude}},
-			ru:   []string{"✅ <b>Claude</b>: пул подписок снова доступен."},
-			en:   []string{"✅ <b>Claude</b>: subscription pool is available again."},
+			ru:   []string{"✅ <b>Claude</b>: в пуле не осталось включённых подписок."},
+			en:   []string{"✅ <b>Claude</b>: no enabled subscriptions left in the pool."},
 		},
 		{
 			name: "forecast fired",
 			t:    Transition{Kind: KindForecast, Type: TransitionFired, Severity: SeverityWarning, Data: forecastData},
 			ru:   []string{"🟡 <b>Codex</b>: пул подписок закончится через ~5 ч (к 22:00).", "Осталось 12.3%, расход 2.1%/ч."},
 			en:   []string{"🟡 <b>Codex</b>: subscription pool runs out in ~5 h (by 22:00).", "Remaining 12.3%, burn 2.1%/h."},
+		},
+		{
+			name: "forecast fired with a passed ETA",
+			t: Transition{Kind: KindForecast, Type: TransitionFired, Severity: SeverityWarning,
+				Data: AlertData{Provider: ProviderCodex, ETAAtMS: ms(msgNow.Add(-10 * time.Minute)), RemainingPercent: 0}},
+			ru: []string{"🟡 <b>Codex</b>: по прогнозу пул подписок закончился к 16:50."},
+			en: []string{"🟡 <b>Codex</b>: subscription pool was forecast to run out by 16:50."},
 		},
 		{
 			name: "forecast resolved",
@@ -114,6 +128,13 @@ func TestRenderTransitionTemplates(t *testing.T) {
 			en:   []string{"✅ <b>Claude</b>: fallback ended: 43 requests over 3 h."},
 		},
 		{
+			name: "fallback closed within a minute",
+			t: Transition{Kind: KindFallback, Type: TransitionResolved, Severity: SeverityWarning,
+				Data: AlertData{Provider: ProviderClaude, RequestCount: 1, StartedAtMS: ms(msgNow), LastAtMS: ms(msgNow)}},
+			ru: []string{"✅ <b>Claude</b>: фолбэк завершён: 1 запрос за &lt;1 мин."},
+			en: []string{"✅ <b>Claude</b>: fallback ended: 1 request over &lt;1 min."},
+		},
+		{
 			name: "cpa unreachable",
 			t:    Transition{Kind: KindCPAUnreachable, Type: TransitionFired, Severity: SeverityCritical, Data: cpaData},
 			ru:   []string{"🔴 CPA недоступен, последний успешный опрос 16:54 (6 мин назад).", "Ошибка: GET /v8/management/credentials: timeout."},
@@ -130,6 +151,7 @@ func TestRenderTransitionTemplates(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			for lang, want := range map[string][]string{LanguageRU: tc.ru, LanguageEN: tc.en} {
 				text := RenderTransition(lang, tc.t, msgNow, time.UTC).Text
+				assertTelegramHTML(t, text)
 				for _, fragment := range want {
 					if !strings.Contains(text, fragment) {
 						t.Errorf("%s text %q does not contain %q", lang, text, fragment)
@@ -167,7 +189,7 @@ func TestRenderEscapesInterpolatedValues(t *testing.T) {
 		{Kind: KindFallback, Type: TransitionFired, Severity: SeverityWarning, Data: AlertData{Provider: ProviderClaude, Target: hostile}},
 		{Kind: KindCPAUnreachable, Type: TransitionFired, Severity: SeverityCritical, Data: AlertData{LastError: hostile}},
 		{Kind: KindCapacity, Type: TransitionFired, Severity: SeverityWarning, Data: AlertData{Provider: hostile, Total: 1}},
-		{Kind: "custom", Key: hostile, Type: TransitionFired, Severity: SeverityInfo},
+		{Kind: "custom", Key: hostile, Type: TransitionFired, Severity: SeverityWarning},
 	}
 	for _, lang := range []string{LanguageRU, LanguageEN} {
 		for _, tr := range transitions {
@@ -218,7 +240,7 @@ func TestRenderTimeFormatting(t *testing.T) {
 	if got := en.at(msgNow.Add(30 * time.Hour)); got != "Dec 12 23:00 (in 30 h)" {
 		t.Fatalf("en tomorrow = %q", got)
 	}
-	if got := en.duration(10 * time.Second); got != "<1 min" {
+	if got := en.duration(10 * time.Second); got != "&lt;1 min" {
 		t.Fatalf("en short = %q", got)
 	}
 	// Times are shown in the given zone.
@@ -234,5 +256,74 @@ func TestRuPlural(t *testing.T) {
 		if got := ruPlural(n, "one", "few", "many"); got != want {
 			t.Errorf("ruPlural(%d) = %s, want %s", n, got, want)
 		}
+	}
+}
+
+// assertTelegramHTML fails unless text is valid for Telegram's HTML parse
+// mode as the templates use it: the only tags are <b> and </b>, and every
+// "&" starts one of the entities escapeHTML produces. Telegram rejects the
+// whole message otherwise.
+func assertTelegramHTML(t *testing.T, text string) {
+	t.Helper()
+	for i := 0; i < len(text); i++ {
+		switch text[i] {
+		case '<':
+			rest := text[i:]
+			switch {
+			case strings.HasPrefix(rest, "<b>"):
+				i += len("<b>") - 1
+			case strings.HasPrefix(rest, "</b>"):
+				i += len("</b>") - 1
+			default:
+				t.Fatalf("bare %q at %d in %q", "<", i, text)
+			}
+		case '>':
+			t.Fatalf("bare %q at %d in %q", ">", i, text)
+		case '&':
+			rest := text[i:]
+			ok := false
+			for _, entity := range []string{"&lt;", "&gt;", "&amp;", "&quot;"} {
+				if strings.HasPrefix(rest, entity) {
+					ok = true
+					i += len(entity) - 1
+					break
+				}
+			}
+			if !ok {
+				t.Fatalf("bare %q at %d in %q", "&", i, text)
+			}
+		}
+	}
+	if strings.Count(text, "<b>") != strings.Count(text, "</b>") {
+		t.Fatalf("unbalanced <b> in %q", text)
+	}
+}
+
+func TestRenderedMessagesAreValidTelegramHTML(t *testing.T) {
+	hostile := `<1 & "x" >`
+	now := msgNow
+	var transitions []Transition
+	for _, typ := range []string{TransitionFired, TransitionEscalated, TransitionDeescalated, TransitionResolved} {
+		for _, data := range []AlertData{
+			{},
+			{Provider: ProviderClaude, Label: hostile, AuthIndex: hostile, FailureCount: 3, FirstFailureAtMS: ms(now),
+				LastFailSummary: hostile, Removed: true},
+			{Provider: ProviderCodex, Available: 0, Total: 2, NextResetAtMS: ms(now.Add(30 * time.Second))},
+			{Provider: ProviderCodex, ETAAtMS: ms(now.Add(30 * time.Second)), HorizonHours: 12},
+			{Provider: ProviderCodex, ETAAtMS: ms(now.Add(-time.Hour))},
+			{Provider: ProviderClaude, Target: hostile, RequestCount: 1, StartedAtMS: ms(now), LastAtMS: ms(now)},
+			{LastPollAtMS: ms(now.Add(-20 * time.Second)), LastError: hostile},
+		} {
+			for _, kind := range allKinds {
+				transitions = append(transitions, Transition{Kind: kind, Key: kind, Type: typ, Severity: SeverityWarning, Data: data})
+			}
+			transitions = append(transitions, Transition{Kind: "custom", Key: hostile, Type: typ, Severity: SeverityCritical, Data: data})
+		}
+	}
+	for _, lang := range []string{LanguageRU, LanguageEN} {
+		for _, tr := range transitions {
+			assertTelegramHTML(t, RenderTransition(lang, tr, now, time.UTC).Text)
+		}
+		assertTelegramHTML(t, RenderTest(lang, now, time.UTC).Text)
 	}
 }

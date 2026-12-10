@@ -28,6 +28,12 @@ func claudePool(total, blocked int) []CredentialState {
 	return creds
 }
 
+// emptyPool is the not-firing condition of a provider without enabled
+// subscriptions.
+func emptyPool(provider string) Condition {
+	return Condition{Key: "capacity:" + provider, Kind: KindCapacity, Severity: SeverityNone, Data: AlertData{Provider: provider}}
+}
+
 func TestCapacityConditions(t *testing.T) {
 	settings := appmodel.AlertSettings{CapacityThreshold: 1}
 	cases := []struct {
@@ -39,24 +45,27 @@ func TestCapacityConditions(t *testing.T) {
 			name:  "4 of 7 blocked is above the threshold",
 			creds: claudePool(7, 4),
 			want: []Condition{{Key: "capacity:claude", Kind: KindCapacity, Severity: SeverityNone,
-				Data: AlertData{Provider: ProviderClaude, Available: 3, Total: 7, NextResetAtMS: capacityNow.Add(2 * time.Hour).UnixMilli()}}},
+				Data: AlertData{Provider: ProviderClaude, Available: 3, Total: 7, NextResetAtMS: capacityNow.Add(2 * time.Hour).UnixMilli()}},
+				emptyPool(ProviderCodex)},
 		},
 		{
 			name:  "6 of 7 blocked warns",
 			creds: claudePool(7, 6),
 			want: []Condition{{Key: "capacity:claude", Kind: KindCapacity, Severity: SeverityWarning,
-				Data: AlertData{Provider: ProviderClaude, Available: 1, Total: 7, NextResetAtMS: capacityNow.Add(2 * time.Hour).UnixMilli()}}},
+				Data: AlertData{Provider: ProviderClaude, Available: 1, Total: 7, NextResetAtMS: capacityNow.Add(2 * time.Hour).UnixMilli()}},
+				emptyPool(ProviderCodex)},
 		},
 		{
 			name:  "7 of 7 blocked is critical",
 			creds: claudePool(7, 7),
 			want: []Condition{{Key: "capacity:claude", Kind: KindCapacity, Severity: SeverityCritical,
-				Data: AlertData{Provider: ProviderClaude, Available: 0, Total: 7, NextResetAtMS: capacityNow.Add(2 * time.Hour).UnixMilli()}}},
+				Data: AlertData{Provider: ProviderClaude, Available: 0, Total: 7, NextResetAtMS: capacityNow.Add(2 * time.Hour).UnixMilli()}},
+				emptyPool(ProviderCodex)},
 		},
 		{
-			name:  "no subscriptions gives no condition",
+			name:  "no subscriptions gives empty-pool conditions",
 			creds: nil,
-			want:  []Condition{},
+			want:  []Condition{emptyPool(ProviderClaude), emptyPool(ProviderCodex)},
 		},
 	}
 	for _, tc := range cases {
@@ -82,8 +91,8 @@ func TestCapacityExcludesDisabledAndNonSubscriptions(t *testing.T) {
 		CredentialState{Provider: "gemini", AuthIndex: "g1", AuthType: AuthTypeOAuth},
 	)
 	got := CapacityConditions(capacityNow, appmodel.AlertSettings{CapacityThreshold: 1}, creds)
-	if len(got) != 1 {
-		t.Fatalf("conditions = %+v, want one claude condition", got)
+	if len(got) != 2 || got[1] != emptyPool(ProviderCodex) {
+		t.Fatalf("conditions = %+v, want a claude condition and an empty codex pool", got)
 	}
 	if got[0].Data.Total != 3 || got[0].Data.Available != 2 || got[0].Severity != SeverityNone {
 		t.Fatalf("condition = %+v, want 2 of 3 not firing", got[0])
@@ -105,7 +114,7 @@ func TestCapacitySoonestFutureReset(t *testing.T) {
 		sub("x4", true, true, time.Time{}),                      // unknown retry
 	}
 	got := CapacityConditions(capacityNow, appmodel.AlertSettings{CapacityThreshold: 1}, creds)
-	want := []Condition{{Key: "capacity:codex", Kind: KindCapacity, Severity: SeverityCritical,
+	want := []Condition{emptyPool(ProviderClaude), {Key: "capacity:codex", Kind: KindCapacity, Severity: SeverityCritical,
 		Data: AlertData{Provider: ProviderCodex, Available: 0, Total: 4, NextResetAtMS: capacityNow.Add(90 * time.Minute).UnixMilli()}}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("conditions = %+v, want %+v", got, want)
@@ -151,5 +160,29 @@ func TestCapacityEngineResolveCarriesCounts(t *testing.T) {
 	}
 	if again := engine.Apply(capacityNow, KindCapacity, CapacityConditions(capacityNow, settings, claudePool(7, 5))); len(again) != 0 {
 		t.Fatalf("a not-firing pool must stay quiet, got %+v", again)
+	}
+}
+
+func TestCapacityResolvesWhenThePoolIsEmptied(t *testing.T) {
+	engine := NewEngine(State{})
+	settings := appmodel.AlertSettings{CapacityThreshold: 1}
+	engine.Apply(capacityNow, KindCapacity, CapacityConditions(capacityNow, settings, claudePool(7, 7)))
+
+	// Every Claude subscription is disabled: the alert closes without
+	// claiming the old "0 of 7" is the new state.
+	disabled := claudePool(7, 7)
+	for i := range disabled {
+		disabled[i].Disabled = true
+	}
+	resolved := engine.Apply(capacityNow, KindCapacity, CapacityConditions(capacityNow, settings, disabled))
+	if len(resolved) != 1 || resolved[0].Type != TransitionResolved || resolved[0].Data.Total != 0 {
+		t.Fatalf("resolved = %+v, want one resolve with an empty pool", resolved)
+	}
+	text := RenderTransition(LanguageEN, resolved[0], capacityNow, time.UTC).Text
+	if text != "✅ <b>Claude</b>: no enabled subscriptions left in the pool." {
+		t.Fatalf("resolve message = %q", text)
+	}
+	if again := engine.Apply(capacityNow, KindCapacity, CapacityConditions(capacityNow, settings, disabled)); len(again) != 0 {
+		t.Fatalf("an empty pool must stay quiet, got %+v", again)
 	}
 }

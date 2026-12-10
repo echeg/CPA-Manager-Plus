@@ -170,9 +170,7 @@ func TestEnginePendingBookkeeping(t *testing.T) {
 	}
 
 	// The first send fails, the second succeeds.
-	if dropped := e.MarkFailed(engineT0.Add(2*time.Minute), pending[0].ID, "HTTP 502"); dropped {
-		t.Fatal("fresh pending must not be dropped")
-	}
+	e.MarkFailed(pending[0].ID, "HTTP 502")
 	e.MarkSent(pending[1].ID)
 	left := e.Pending()
 	if len(left) != 1 || left[0].ID != pending[0].ID || left[0].Attempts != 1 || left[0].LastError != "HTTP 502" {
@@ -182,13 +180,15 @@ func TestEnginePendingBookkeeping(t *testing.T) {
 	if !history[1].Sent || history[1].SendError != "" {
 		t.Fatalf("sent history = %+v", history[1])
 	}
-	if history[0].Sent || history[0].Failed || history[0].SendError != "HTTP 502" {
+	// A retried entry stays pending in history: the panel shows "failed"
+	// only once the entry is given up.
+	if history[0].Sent || history[0].Failed || history[0].SendError != "" {
 		t.Fatalf("retrying history = %+v", history[0])
 	}
 
-	// A failure after 24 h drops it and marks it failed.
-	if dropped := e.MarkFailed(engineT0.Add(24*time.Hour), pending[0].ID, "HTTP 502"); !dropped {
-		t.Fatal("pending older than 24 h must be dropped")
+	// Expiry after 24 h gives up with the last send error.
+	if expired := e.ExpirePending(engineT0.Add(24 * time.Hour)); len(expired) != 1 || expired[0].ID != pending[0].ID {
+		t.Fatalf("expired = %+v", expired)
 	}
 	if e.PendingCount() != 0 {
 		t.Fatalf("pending = %+v", e.Pending())
@@ -199,8 +199,34 @@ func TestEnginePendingBookkeeping(t *testing.T) {
 
 	// Unknown ids are ignored.
 	e.MarkSent(999)
-	if e.MarkFailed(engineT0, 999, "x") {
-		t.Fatal("unknown id reported as dropped")
+	e.MarkFailed(999, "x")
+	if e.PendingCount() != 0 {
+		t.Fatalf("unknown ids changed the queue: %+v", e.Pending())
+	}
+}
+
+func TestEngineSupersedePending(t *testing.T) {
+	e := NewEngine(State{})
+	e.Apply(engineT0, KindDown, []Condition{downCondition("a1")})
+	e.Apply(engineT0.Add(time.Minute), KindCapacity, []Condition{capacityCondition(SeverityWarning, 1, 7)})
+	e.MarkSent(e.Pending()[1].ID)
+	e.ClearDirty()
+
+	if n := e.SupersedePending(); n != 1 {
+		t.Fatalf("superseded = %d, want 1", n)
+	}
+	if e.PendingCount() != 0 || !e.Dirty() {
+		t.Fatalf("pending = %+v dirty = %v", e.Pending(), e.Dirty())
+	}
+	history := e.History()
+	if h := history[0]; !h.Failed || h.Sent || h.SendError != PendingSupersededError {
+		t.Fatalf("superseded history = %+v", h)
+	}
+	if h := history[1]; !h.Sent || h.Failed {
+		t.Fatalf("a delivered entry must stay delivered: %+v", h)
+	}
+	if n := e.SupersedePending(); n != 0 {
+		t.Fatalf("second supersede = %d", n)
 	}
 }
 
@@ -259,6 +285,16 @@ func TestEnginePendingCapped(t *testing.T) {
 	if got := e.PendingCount(); got != maxPending {
 		t.Fatalf("pending = %d, want %d", got, maxPending)
 	}
+	// Each round queues a fire and a resolve; the oldest are evicted, so the
+	// queue holds the last maxPending/2 rounds in order.
+	pending := e.Pending()
+	firstKept := maxPending + 5 - maxPending/2
+	if first := pending[0].Transition; first.Key != fmt.Sprintf("down:claude:a%03d", firstKept) || first.Type != TransitionFired {
+		t.Fatalf("oldest kept = %s %s, want the fire of a%03d", first.Key, first.Type, firstKept)
+	}
+	if last := pending[len(pending)-1].Transition; last.Key != fmt.Sprintf("down:claude:a%03d", maxPending+4) || last.Type != TransitionResolved {
+		t.Fatalf("newest kept = %s %s", last.Key, last.Type)
+	}
 }
 
 func TestEngineStateJSONRoundTrip(t *testing.T) {
@@ -296,12 +332,12 @@ func TestEngineStateJSONRoundTrip(t *testing.T) {
 		t.Fatalf("restored pending = %+v", r.Pending())
 	}
 	var down map[string]int
-	ok, err := r.DetectorState("down", &down)
-	if err != nil || !ok || down["a1"] != 3 {
-		t.Fatalf("detector state = %v %v %v", down, ok, err)
+	if err := r.DetectorState("down", &down); err != nil || down["a1"] != 3 {
+		t.Fatalf("detector state = %v %v", down, err)
 	}
-	if ok, _ := r.DetectorState("fallback", &down); ok {
-		t.Fatal("missing detector state reported present")
+	missing := map[string]int{"untouched": 1}
+	if err := r.DetectorState("fallback", &missing); err != nil || len(missing) != 1 || missing["untouched"] != 1 {
+		t.Fatalf("missing detector state changed the target: %v %v", missing, err)
 	}
 
 	// New ids never collide with restored ones.
@@ -341,11 +377,5 @@ func TestEngineDirtyTracking(t *testing.T) {
 	}
 	if e.Dirty() {
 		t.Fatal("identical detector state made the engine dirty")
-	}
-	if err := e.SetDetectorState("down", nil); err != nil {
-		t.Fatal(err)
-	}
-	if !e.Dirty() {
-		t.Fatal("removing detector state not dirty")
 	}
 }

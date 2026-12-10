@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -118,9 +117,7 @@ type Service struct {
 	resolver    SetupResolver
 	cpa         *CPAClient
 	newNotifier NotifierFactory
-	// telegramBaseURL is the Bot API origin New built the notifier with.
-	telegramBaseURL string
-	now             func() time.Time
+	now         func() time.Time
 	// loc is the zone of the times in messages; nil means the server zone.
 	loc *time.Location
 
@@ -173,22 +170,11 @@ type Service struct {
 // of "" means DefaultTelegramBaseURL. Alerts stay off until settings enable
 // them.
 func New(store Store, resolver SetupResolver, telegramBaseURL string) *Service {
-	telegramBaseURL = strings.TrimRight(strings.TrimSpace(telegramBaseURL), "/")
-	if telegramBaseURL == "" {
-		telegramBaseURL = DefaultTelegramBaseURL
-	}
 	s := newService(store, resolver, func(settings appmodel.AlertSettings) Notifier {
-		return NewTelegramNotifier(telegramBaseURL, settings.BotToken, settings.ChatID, nil)
+		return NewTelegramNotifier(telegramBaseURL, settings.BotToken, settings.ChatID)
 	}, time.Now)
-	s.telegramBaseURL = telegramBaseURL
 	s.restore()
 	return s
-}
-
-// TelegramBaseURL is the Bot API origin the service's notifier sends to; it
-// is empty for a service built with an injected notifier factory.
-func (s *Service) TelegramBaseURL() string {
-	return s.telegramBaseURL
 }
 
 // newService builds an unrestored service; tests use it to inject the
@@ -197,11 +183,11 @@ func newService(store Store, resolver SetupResolver, newNotifier NotifierFactory
 	return &Service{
 		store:            store,
 		resolver:         resolver,
-		cpa:              NewCPAClient(&http.Client{Timeout: DefaultCPATimeout}),
+		cpa:              NewCPAClient(nil),
 		newNotifier:      newNotifier,
 		now:              now,
 		engine:           NewEngine(State{}),
-		forecaster:       NewForecaster(nil),
+		forecaster:       NewForecaster(),
 		adopt:            make(map[string]bool, len(allKinds)),
 		down:             NewDownDetector(DownState{}),
 		fallback:         NewFallbackDetector(FallbackState{}),
@@ -236,12 +222,12 @@ func (s *Service) restore() {
 		}
 		engine := NewEngine(state)
 		var downState DownState
-		if _, err := engine.DetectorState(downDetectorName, &downState); err != nil {
+		if err := engine.DetectorState(downDetectorName, &downState); err != nil {
 			log.Printf("[alerts] the stored down detector state is unreadable; it starts empty")
 			downState = DownState{}
 		}
 		var fallbackState FallbackState
-		if _, err := engine.DetectorState(fallbackDetectorName, &fallbackState); err != nil {
+		if err := engine.DetectorState(fallbackDetectorName, &fallbackState); err != nil {
 			log.Printf("[alerts] the stored fallback detector state is unreadable; it starts empty")
 			fallbackState = FallbackState{}
 		}
@@ -342,7 +328,13 @@ func (s *Service) tick(ctx context.Context, poll bool) error {
 	s.stateMu.Lock()
 	s.unconfigured = false
 	if !s.enabledLastTick {
+		// Turning alerts on starts afresh: conditions true now are adopted
+		// silently, and messages queued before they were turned off would
+		// describe a state the adoption has replaced.
 		s.adoptAll()
+		if n := s.engine.SupersedePending(); n > 0 {
+			log.Printf("[alerts] dropped %d undelivered alert(s) queued before alerts were turned off", n)
+		}
 		s.enabledLastTick = true
 	}
 	s.switchBaseURL(baseURL)
@@ -441,7 +433,17 @@ func (s *Service) evaluate(now time.Time, settings appmodel.AlertSettings, crede
 	s.detectorMu.Unlock()
 	s.syncDetectorStateLocked()
 
-	results[KindCPAUnreachable] = evaluation{conditions: s.reach.Conditions(now), valid: true}
+	// cpa_unreachable fires only once an outage is five minutes old, and only
+	// a successful poll ends it: while polls fail for less than that the kind
+	// is not applied, so a key restored from before a restart is not resolved
+	// by the new process's first failed poll. A pending adoption applies at
+	// once (nothing firing), so an outage that spans the start is announced.
+	reachConditions := s.reach.Conditions(now)
+	results[KindCPAUnreachable] = evaluation{
+		conditions: reachConditions,
+		valid: s.adopt[KindCPAUnreachable] || len(reachConditions) > 0 ||
+			(!s.reach.Failing() && !s.reach.LastSuccess().IsZero()),
+	}
 	if polled {
 		results[KindCapacity] = evaluation{conditions: CapacityConditions(now, settings, credentials), valid: true}
 		horizon := time.Duration(settings.ForecastHorizonHours) * time.Hour
@@ -472,8 +474,8 @@ func (s *Service) evaluate(now time.Time, settings appmodel.AlertSettings, crede
 
 // deliver sends the pending transitions oldest first. Every pending entry was
 // persisted before this round. A failed send stops the round: the rest keep
-// their order and are retried on the next tick, and a transition older than
-// 24 h is marked failed instead.
+// their order and are retried on the next tick. ExpirePending gives up on a
+// transition once it is 24 h old.
 func (s *Service) deliver(ctx context.Context, settings appmodel.AlertSettings) {
 	s.stateMu.Lock()
 	for _, expired := range s.engine.ExpirePending(s.now()) {
@@ -499,14 +501,10 @@ func (s *Service) deliver(ctx context.Context, settings appmodel.AlertSettings) 
 			continue
 		}
 		text := sendErrorText(err, settings.BotToken)
-		dropped := s.engine.MarkFailed(at, p.ID, text)
+		s.engine.MarkFailed(p.ID, text)
 		s.lastSend = LastSend{AtMS: at.UnixMilli(), Error: text}
 		s.stateMu.Unlock()
-		if dropped {
-			log.Printf("[alerts] gave up delivering %s %s after 24 h: %s", p.Transition.Key, p.Transition.Type, text)
-		} else {
-			log.Printf("[alerts] delivering %s %s failed; retrying on the next tick: %s", p.Transition.Key, p.Transition.Type, text)
-		}
+		log.Printf("[alerts] delivering %s %s failed; retrying on the next tick: %s", p.Transition.Key, p.Transition.Type, text)
 		return
 	}
 }

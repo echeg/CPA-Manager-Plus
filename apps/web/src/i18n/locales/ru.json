@@ -164,8 +164,7 @@
       "capacity": "Ёмкость пула",
       "forecast": "Прогноз пула",
       "fallback": "Резерв на API-ключи",
-      "cpa_unreachable": "CPA недоступен",
-      "test": "Тестовое сообщение"
+      "cpa_unreachable": "CPA недоступен"
     },
     "kind_hints": {
       "down": "Подписка Claude или Codex продолжает сбоить (401, 403, 408, 5xx, сеть). Отдельные лимиты 429 не сообщаются.",
@@ -175,7 +174,6 @@
       "cpa_unreachable": "Manager Server не может получить состояние CPA."
     },
     "severities": {
-      "info": "Информация",
       "warning": "Предупреждение",
       "critical": "Критично"
     },

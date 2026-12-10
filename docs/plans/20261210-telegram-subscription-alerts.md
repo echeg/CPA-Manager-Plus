@@ -336,6 +336,7 @@
   - "blocked" means `quota_blocked`; it returns at a future `next_retry_after`, else a future weekly reset, else stays exhausted for the horizon;
   - a non-blocked credential whose weekly reset already passed counts as unused; an unknown weekly window counts as no coverage (insufficient data);
   - `not_within_horizon` gives a `SeverityNone` condition carrying `horizon_hours`, so a firing forecast resolves with "lasts beyond N h".
+- ➕ Review: the forecast stays gated for the whole kind, as decided above. A non-blocked credential with no quota data yet keeps its provider at `insufficient_data` until it serves a request, and while any provider is insufficient neither provider's forecast fires or resolves; the docs state this limit. Per-provider gating would also need per-provider silent adoption, so it was left out.
 - [x] write table tests:
   - a steady burn empties at the expected step; a reset inside the horizon postpones exhaustion;
   - weights change the ETA (one Codex pro_20x vs four plus);
@@ -508,7 +509,7 @@
   - README and README_CN also name the bot token in the `data.key` backup and encryption lines and Telegram alerts among the external calls.
 
 ## Technical Details
-- Condition keys: `down:<provider>:<auth_index>`, `capacity:<provider>`, `forecast:<provider>`, `fallback:<provider>`, `cpa_unreachable`. Severities: `warning`, `critical`, `info` (fallback closed / test). Transitions: `fired`, `escalated`, `deescalated`, `resolved`.
+- Condition keys: `down:<provider>:<auth_index>`, `capacity:<provider>`, `forecast:<provider>`, `fallback:<provider>`, `cpa_unreachable`. Severities: `warning`, `critical`. Transitions: `fired`, `escalated`, `deescalated`, `resolved`.
 - Persisted settings `alerts_settings_v1`:
   ```json
   {"enabled": false, "chat_id": "", "bot_token": "enc:v1:…", "language": "ru",
@@ -521,7 +522,7 @@
   - firing conditions `{key, kind, severity, fired_at_ms, data}`;
   - pending `{id, created_at_ms, transition, attempts, last_error}`;
   - history `[{at_ms, key, kind, severity, transition, sent, send_error}]`, capped at 50;
-  - detector state `{down: {<auth_index>: …}, fallback: {<provider>: …}}`;
+  - detector state `{down: {credentials: {<auth_index>: …}}, fallback: {episodes: {<provider>: …}}}`;
   - the CPA base URL the state belongs to.
   - No secrets and no raw client keys anywhere in it.
 - Loop: `Run` ticks every 60 s and on wake. Only the `Run` goroutine touches the engine, the notifier and persistence. `HandleUsageEvents` updates detector state under a mutex and wakes `Run` when a fallback episode opens, so the fallback alert is not delayed by up to 60 s.

@@ -1,45 +1,59 @@
 package app
 
 import (
-	"path/filepath"
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync"
 	"testing"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
 	alertingsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/alerting"
-	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/testutil"
 )
 
-func TestFromExistingBuildsAlertingService(t *testing.T) {
+func TestAlertsTelegramDefaultsAgree(t *testing.T) {
 	if config.DefaultAlertsTelegramBaseURL != alertingsvc.DefaultTelegramBaseURL {
 		t.Fatalf("config default %q differs from the notifier default %q",
 			config.DefaultAlertsTelegramBaseURL, alertingsvc.DefaultTelegramBaseURL)
 	}
-	for _, tc := range []struct {
-		name, baseURL, want string
-	}{
-		{name: "empty means the default", baseURL: "", want: config.DefaultAlertsTelegramBaseURL},
-		{name: "configured stub", baseURL: "http://127.0.0.1:8081", want: "http://127.0.0.1:8081"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			cfg := config.Config{
-				DataDir:               dir,
-				DBPath:                filepath.Join(dir, "usage.sqlite"),
-				AlertsTelegramBaseURL: tc.baseURL,
-			}
-			st, err := store.Open(cfg.DBPath)
-			if err != nil {
-				t.Fatalf("open store: %v", err)
-			}
-			t.Cleanup(func() { _ = st.Close() })
+}
 
-			ctx := FromExisting(cfg, st, nil, 0, nil, nil, nil, "test-service")
-			if ctx.AlertingService == nil {
-				t.Fatal("AlertingService is nil")
-			}
-			if got := ctx.AlertingService.TelegramBaseURL(); got != tc.want {
-				t.Fatalf("TelegramBaseURL() = %q, want %q", got, tc.want)
-			}
-		})
+func TestFromExistingSendsAlertsToTheConfiguredTelegramOrigin(t *testing.T) {
+	const token = "123456789:AAFakeTokenForContextTestsOnly_xyz"
+	var (
+		mu    sync.Mutex
+		paths []string
+	)
+	telegram := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true,"result":{"message_id":1}}`)
+	}))
+	t.Cleanup(telegram.Close)
+
+	cfg := testutil.NewConfig(t)
+	cfg.AlertsTelegramBaseURL = telegram.URL
+	st := testutil.NewStore(t, cfg)
+	appCtx := FromExisting(cfg, st, nil, 0, nil, nil, nil, "test-service")
+	if appCtx.AlertingService == nil {
+		t.Fatal("AlertingService is nil")
+	}
+
+	ctx := context.Background()
+	if _, err := appCtx.AlertingService.SaveSettings(ctx, alertingsvc.SettingsInput{BotToken: token, ChatID: "42"}); err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+	if err := appCtx.AlertingService.SendTest(ctx); err != nil {
+		t.Fatalf("SendTest: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(paths) != 1 || paths[0] != "/bot"+token+"/sendMessage" {
+		t.Fatalf("Telegram calls = %v, want one sendMessage on the configured origin", paths)
 	}
 }

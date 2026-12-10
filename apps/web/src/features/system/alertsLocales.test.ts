@@ -39,9 +39,9 @@ describe('alerts locale strings', () => {
   it('names every value the server can send', () => {
     expect(Object.keys(en.alerts.errors).sort()).toEqual([...ALERTS_ERROR_CODES].sort());
     expect(Object.keys(en.alerts.kinds).sort()).toEqual(
-      ['capacity', 'cpa_unreachable', 'down', 'fallback', 'forecast', 'test'].sort()
+      ['capacity', 'cpa_unreachable', 'down', 'fallback', 'forecast'].sort()
     );
-    expect(Object.keys(en.alerts.severities).sort()).toEqual(['critical', 'info', 'warning']);
+    expect(Object.keys(en.alerts.severities).sort()).toEqual(['critical', 'warning']);
     expect(Object.keys(en.alerts.transitions).sort()).toEqual(
       ['deescalated', 'escalated', 'fired', 'resolved'].sort()
     );

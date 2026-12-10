@@ -709,9 +709,13 @@ again.
 
 ### Known limits
 
-- **Forecast warm-up.** Forecast samples live in memory only. After a restart the
-  forecast shows "insufficient data" for about 1 hour, until every non-blocked
-  credential has at least 1 hour of samples, and no forecast alert changes meanwhile.
+- **Forecast warm-up.** Forecast samples live in memory only. After a restart a
+  provider's forecast shows "insufficient data" for about 1 hour, until every
+  non-blocked credential of that provider has at least 1 hour of samples. A
+  non-blocked subscription with no quota data yet (no request through CPA) keeps
+  its provider at "insufficient data" until it serves a request. While either
+  provider shows "insufficient data", forecast alerts neither fire nor resolve for
+  both providers; the panel still shows the other provider's forecast.
 - **Claude credentials all weigh 1.** There is no server-side Claude plan probe, so
   a mixed Max 5x / 20x pool is not weighted; the forecast can differ from the Quota
   page totals. Codex credentials use the plan from `X-Codex-Plan-Type`.

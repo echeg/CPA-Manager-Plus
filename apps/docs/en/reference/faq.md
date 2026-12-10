@@ -300,6 +300,8 @@ CPA connections saved through setup or the panel are encrypted with `data.key` b
 
 The [usage export](../operations/usage-export.md) service key is encrypted with `data.key` too. If `data.key` is lost or replaced, the usage export page shows the service key as unreadable, and the export does not run until the key is entered again there.
 
+The [alerts](../operations/alerts.md) Telegram bot token is encrypted with `data.key` too. If `data.key` is lost or replaced, the Alerts page shows the token as unreadable, and no alert is sent until the token is entered again there.
+
 After a successful one-click import, the CPA Management Key is stored in the encrypted SQLite configuration; back up `data.key` together with SQLite. The installer's temporary `secrets/cpa-management-key` is normally removed, but may remain after a failed upgrade or skipped execution for a retry. Manual env/secret deployments must still back up their matching secret files together with the data directory.
 
 ## 401 From Manager Server
@@ -388,6 +390,8 @@ If `Disable Panel Auto Updates` is enabled, CPA only downloads the panel again w
 No telemetry is uploaded. CPAMP does not include analytics SDKs and does not require a cloud account. By default it connects only to the CPA Gateway you configure; optional features such as model price sync, OAuth, and provider checks call external services only when you explicitly configure or trigger them.
 
 [Usage export](../operations/usage-export.md) is off by default. When it is enabled or run manually, it sends hourly usage totals per API key hash (calls, tokens, and estimated cost per model) to the billing receiver you configured. Raw API keys and request content are never sent.
+
+[Alerts](../operations/alerts.md) are off by default. When they are enabled, Manager Server sends messages to the configured Telegram chat through the Telegram Bot API (or the address set in `CPA_MANAGER_ALERTS_TELEGRAM_BASE_URL`). A message can contain provider names, credential labels (often account e-mails), HTTP status codes, a short failure summary from the usage event (truncated to 200 characters; the raw failure body is never sent), pool counts and forecast figures. API keys, tokens and request content are never sent.
 
 ## Does The Demo Site Connect To A Real Backend?
 

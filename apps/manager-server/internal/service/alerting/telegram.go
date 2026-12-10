@@ -123,14 +123,10 @@ type TelegramNotifier struct {
 }
 
 // NewTelegramNotifier builds a notifier. An empty baseURL means
-// DefaultTelegramBaseURL. The given http.Client is copied and redirects are
-// refused, since a redirect would carry the token-bearing URL elsewhere; nil
-// means a client with a per-attempt timeout.
-func NewTelegramNotifier(baseURL, token, chatID string, httpClient *http.Client) *TelegramNotifier {
+// DefaultTelegramBaseURL. Its client has a per-attempt timeout and refuses
+// redirects, since a redirect would carry the token-bearing URL elsewhere.
+func NewTelegramNotifier(baseURL, token, chatID string) *TelegramNotifier {
 	hc := http.Client{Timeout: defaultTelegramAttemptTimeout}
-	if httpClient != nil {
-		hc = *httpClient
-	}
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if baseURL == "" {

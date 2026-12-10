@@ -3,6 +3,7 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -71,6 +72,14 @@ func (s *telegramStub) calls() ([]string, []map[string]any) {
 // so the alerting service) is built.
 func newAlertsTestHandler(t *testing.T, telegramURL string, seed *alertingsvc.State) http.Handler {
 	t.Helper()
+	handler, _ := newAlertsTestHandlerAt(t, telegramURL, seed)
+	return handler
+}
+
+// newAlertsTestHandlerAt is newAlertsTestHandler that also returns the
+// database path, for tests that tamper with the stored rows.
+func newAlertsTestHandlerAt(t *testing.T, telegramURL string, seed *alertingsvc.State) (http.Handler, string) {
+	t.Helper()
 	cfg := config.Config{
 		DBPath:                filepath.Join(t.TempDir(), "usage.sqlite"),
 		CORSOrigins:           []string{"*"},
@@ -91,7 +100,7 @@ func newAlertsTestHandler(t *testing.T, telegramURL string, seed *alertingsvc.St
 			t.Fatalf("seed state: %v", err)
 		}
 	}
-	return New(cfg, db, collector.NewManager(cfg, db)).Handler()
+	return New(cfg, db, collector.NewManager(cfg, db)).Handler(), cfg.DBPath
 }
 
 func alertsCall(handler http.Handler, method, path, body string, auth bool) *httptest.ResponseRecorder {
@@ -459,4 +468,57 @@ func TestAlertsStatusFields(t *testing.T) {
 func jsonInt(v int64) string {
 	raw, _ := json.Marshal(v)
 	return string(raw)
+}
+
+func TestAlertsRejectOversizedBodies(t *testing.T) {
+	testutil.CaptureLogs(t)
+	stub := newTelegramStub(t)
+	handler := newAlertsTestHandler(t, stub.server.URL, nil)
+
+	big := `{"chat_id":"` + strings.Repeat("1", 20<<10) + `"}`
+	res := alertsCall(handler, "PUT", "/usage-service/alerts/settings", big, true)
+	if res.Code != http.StatusBadRequest || !strings.Contains(res.Body.String(), `"invalid_request"`) {
+		t.Fatalf("oversized settings: %d %s", res.Code, res.Body.String())
+	}
+	res = alertsCall(handler, "POST", "/usage-service/alerts/test", `{"x":"`+strings.Repeat("a", 2<<10)+`"}`, true)
+	if res.Code != http.StatusBadRequest || !strings.Contains(res.Body.String(), `"invalid_request"`) {
+		t.Fatalf("oversized test body: %d %s", res.Code, res.Body.String())
+	}
+	if paths, _ := stub.calls(); len(paths) != 0 {
+		t.Fatalf("telegram called on a rejected request: %v", paths)
+	}
+}
+
+func TestAlertsStorageFailureAnswers503(t *testing.T) {
+	testutil.CaptureLogs(t)
+	stub := newTelegramStub(t)
+	handler, dbPath := newAlertsTestHandlerAt(t, stub.server.URL, nil)
+
+	// An unreadable settings row makes every settings read fail.
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open the database: %v", err)
+	}
+	t.Cleanup(func() { _ = raw.Close() })
+	if _, err := raw.Exec(`insert into settings(key, value, updated_at_ms) values('alerts_settings_v1', '{broken', 0)`); err != nil {
+		t.Fatalf("corrupt the settings: %v", err)
+	}
+
+	for _, call := range []struct{ method, path, body string }{
+		{"GET", "/usage-service/alerts/settings", ""},
+		{"PUT", "/usage-service/alerts/settings", `{"enabled":false}`},
+		{"POST", "/usage-service/alerts/test", ""},
+	} {
+		res := alertsCall(handler, call.method, call.path, call.body, true)
+		if res.Code != http.StatusServiceUnavailable {
+			t.Fatalf("%s %s: %d %s, want 503", call.method, call.path, res.Code, res.Body.String())
+		}
+		// The internal error stays in the log, not in the answer.
+		if body := res.Body.String(); strings.Contains(body, "invalid character") || strings.Contains(body, "alerts_settings") {
+			t.Fatalf("%s %s leaked the storage error: %s", call.method, call.path, body)
+		}
+	}
+	if paths, _ := stub.calls(); len(paths) != 0 {
+		t.Fatalf("telegram called without readable settings: %v", paths)
+	}
 }

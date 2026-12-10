@@ -3,9 +3,9 @@ import { normalizeUsageServiceBase } from '@/services/api/usageService';
 import { isRecord } from '@/utils/helpers';
 
 // Alert kinds, as the server names them in condition keys, firing entries and
-// history. "test" appears only in the history of a test message.
-export type AlertKind = 'down' | 'capacity' | 'forecast' | 'fallback' | 'cpa_unreachable' | 'test';
-export type AlertSeverity = 'info' | 'warning' | 'critical';
+// history.
+export type AlertKind = 'down' | 'capacity' | 'forecast' | 'fallback' | 'cpa_unreachable';
+export type AlertSeverity = 'warning' | 'critical';
 export type AlertTransition = 'fired' | 'escalated' | 'deescalated' | 'resolved';
 export type AlertLanguage = 'ru' | 'en';
 export type AlertForecastState = 'ok' | 'not_within_horizon' | 'insufficient_data';

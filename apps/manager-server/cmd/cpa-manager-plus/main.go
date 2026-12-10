@@ -227,7 +227,6 @@ func runServer() {
 	})
 	automationRuntime := worker.NewAutomationRuntime(
 		automationSettingsService,
-		manager,
 		rateLimitAutoDisableWorker,
 		accountActionWorker,
 	)

@@ -329,8 +329,8 @@ func TestFallbackDetectorStateRoundTripKeepsOpenEpisode(t *testing.T) {
 	}
 	restoredEngine := NewEngine(restoredState)
 	var fallbackState FallbackState
-	if ok, err := restoredEngine.DetectorState(fallbackDetectorName, &fallbackState); !ok || err != nil {
-		t.Fatalf("detector state ok=%v err=%v", ok, err)
+	if err := restoredEngine.DetectorState(fallbackDetectorName, &fallbackState); err != nil || len(fallbackState.Episodes) == 0 {
+		t.Fatalf("detector state = %+v, err %v", fallbackState, err)
 	}
 	restored := NewFallbackDetector(fallbackState)
 

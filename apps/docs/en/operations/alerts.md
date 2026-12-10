@@ -18,12 +18,14 @@ Open them from **System Info → Alerts**, or directly at `#/system/alerts` in a
 
 The CPA connection is the one Manager Server uses for everything else: the environment first, then the connection saved in the panel. No CPA change is needed.
 
+**Subscription down** and **API-key fallback** come from usage events, so they need usage collection to be running (Request Monitoring shows new requests). Without it, only pool capacity, pool forecast and CPA unreachable are reported.
+
 ## Alert Kinds
 
 | Kind              | Fires when                                                                                                                                                                                       | Severity           | Ends when                                                                     |
 | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------ | ----------------------------------------------------------------------------- |
 | Subscription down | A Claude or Codex subscription (OAuth) credential has at least 3 counted failures (401, 403, 408, 5xx, network error) and no success for the **down after** time.                                 | critical           | The next successful request, or the credential is removed or disabled in CPA. |
-| Pool capacity     | The enabled subscriptions of a provider that are neither quota-blocked nor unavailable drop to the **capacity threshold** or fewer. The message has "N of M" and the soonest reset.               | warning; critical at 0 | More subscriptions than the threshold are available again.                    |
+| Pool capacity     | The enabled subscriptions of a provider that are neither quota-blocked nor unavailable drop to the **capacity threshold** or fewer. The message has "N of M" and the soonest reset.               | warning; critical at 0 | More subscriptions than the threshold are available again, or the provider has no enabled subscriptions left. |
 | Pool forecast     | The weekly limits of a provider's pool are forecast to run out within the **forecast horizon**.                                                                                                   | warning            | The forecast moves past the horizon.                                          |
 | API-key fallback  | A request is served by the API-key fallback of a routing profile, or a Claude request is moved to Codex.                                                                                          | warning            | The **fallback quiet window** passes without such requests; the message has the request count and duration. |
 | CPA unreachable   | The CPA poll has failed for 5 minutes.                                                                                                                                                           | critical           | The next successful poll.                                                     |
@@ -34,6 +36,7 @@ Notes:
 - A capacity change between warning and critical sends a message in both directions.
 - A long alert is not repeated. Each start, severity change and end is one message.
 - While CPA cannot be polled, capacity and forecast keep their last state instead of resolving.
+- A recovery message says why the alert ended: a down subscription that was disabled or removed in CPA is reported as disabled or removed, not as answering again, and a capacity alert of a provider with no enabled subscriptions left ends with "no enabled subscriptions left in the pool". A forecast message whose expected run-out time has already passed says the pool was forecast to run out by that time.
 
 ## Settings
 
@@ -68,17 +71,23 @@ Notes:
 
 The page shows:
 
-- **CPA data**: the time of the last CPA poll and the last poll error;
+- **CPA data**: the time of the last successful CPA poll and the latest poll error, or "CPA connection is not configured" while Manager Server has no CPA connection;
 - **Last delivery**: when the last message was delivered or why it failed. Error texts never contain the token;
 - **Waiting for delivery**: messages that Telegram has not accepted yet;
 - **Forecast**: one line per provider: the expected time until the pool runs out, "not within N h", or "insufficient data";
 - **Current alerts** and **Recent alerts** (the last 50, with their delivery state).
+
+In **Recent alerts**, the delivery column shows **Pending** while a message is still being retried; its last error is visible under **Last delivery**. It shows **Failed** only once the message was given up: after 24 hours, when the delivery queue was full, or when alerts were turned off and on again (see [Delivery](#delivery)).
 
 The status refreshes every 30 seconds.
 
 ## Delivery
 
 Messages go only to the Telegram Bot API (`sendMessage` on `https://api.telegram.org`, or the address set in `CPA_MANAGER_ALERTS_TELEGRAM_BASE_URL`) for the configured chat. Telegram rate limits (`retry_after`) and server errors are retried within one minute. A message that is still not accepted stays pending and is retried on later polls, in order, for up to 24 hours; after that it is marked as failed in the history.
+
+At most 200 messages wait for delivery. Beyond that, the oldest are marked as failed ("dropped: delivery queue full"). Turning alerts off and on again drops the messages still waiting for delivery (the history shows them as failed, "superseded: alerts were re-enabled"), and the conditions that are true at that moment are taken over silently, without a message.
+
+A message can contain provider names, credential labels (often account e-mails), HTTP status codes, a short failure summary from the usage event (truncated to 200 characters; the raw failure body is never sent), pool counts and forecast figures. API keys, tokens and request content are never sent.
 
 Each message is saved as pending before it is sent and removed once Telegram accepts it. A crash between Telegram's answer and that save sends the same message once more after the restart. On shutdown Manager Server gives a message in flight up to 10 seconds to finish and saves the alert state; a message cut off there is sent after the restart.
 
@@ -91,7 +100,7 @@ Each message is saved as pending before it is sent and removed once Telegram acc
 
 ## Known Limitations
 
-- **Forecast warm-up.** Forecast samples are kept in memory only. After a restart the forecast shows "insufficient data" for about 1 hour, until every non-blocked credential has at least 1 hour of samples.
+- **Forecast warm-up.** Forecast samples are kept in memory only. After a restart a provider's forecast shows "insufficient data" for about 1 hour, until every non-blocked credential of that provider has at least 1 hour of samples. A non-blocked subscription with no quota data yet (no request through CPA) keeps its provider at "insufficient data" until it serves a request. While either provider shows "insufficient data", forecast alerts neither fire nor resolve for both providers; the page still shows the other provider's forecast.
 - **Claude credentials all weigh 1.** Manager Server does not look up Claude plans, so a mixed Max 5x / 20x pool is not weighted and the forecast can differ from the panel's quota totals.
 - **Quota is observed only from traffic through CPA.** CPA updates a credential's quota headers only when a request passes through it. An idle credential keeps its last value, and usage from outside CPA is seen only after the next request.
 - **Fallback detection depends on routing profiles.** Usage records do not mark the fallback. An API-key request counts as fallback only when the routing profile of its client key (or the shared profile) names that credential as its API fallback. Until the first successful routing poll, API-key requests are ignored.

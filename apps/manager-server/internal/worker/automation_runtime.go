@@ -21,15 +21,17 @@ type accountAutomationWorker interface {
 	HandleUsageEvents(ctx context.Context, cfg collectorpkg.RuntimeConfig, events []usage.Event)
 }
 
+// AutomationRuntime starts the automation workers. Its usage event handler
+// is installed by main.go as part of the collector's event fanout; Start must
+// not install it again, since that would replace the fanout.
 type AutomationRuntime struct {
 	settings      *automationsvc.Service
-	manager       *collectorpkg.Manager
 	quotaWorker   quotaAutomationWorker
 	accountWorker accountAutomationWorker
 	handler       *automationUsageHandler
 }
 
-func NewAutomationRuntime(settings *automationsvc.Service, manager *collectorpkg.Manager, quotaWorker quotaAutomationWorker, accountWorker accountAutomationWorker) *AutomationRuntime {
+func NewAutomationRuntime(settings *automationsvc.Service, quotaWorker quotaAutomationWorker, accountWorker accountAutomationWorker) *AutomationRuntime {
 	handler := &automationUsageHandler{
 		settings:      settings,
 		quotaWorker:   quotaWorker,
@@ -37,7 +39,6 @@ func NewAutomationRuntime(settings *automationsvc.Service, manager *collectorpkg
 	}
 	return &AutomationRuntime{
 		settings:      settings,
-		manager:       manager,
 		quotaWorker:   quotaWorker,
 		accountWorker: accountWorker,
 		handler:       handler,
@@ -53,9 +54,6 @@ func (r *AutomationRuntime) Start(ctx context.Context) {
 	}
 	if r.accountWorker != nil {
 		r.accountWorker.Start(ctx)
-	}
-	if r.manager != nil && r.handler != nil {
-		r.manager.SetUsageEventHandler(r.handler)
 	}
 	r.logState(ctx, "loaded")
 }

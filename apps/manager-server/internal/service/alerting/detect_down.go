@@ -39,6 +39,9 @@ type DownState struct {
 // concurrent use: the service guards it with the detector mutex.
 type DownDetector struct {
 	credentials map[string]*downCredential
+	// removed holds the failing credentials the last Prune dropped, until
+	// the next Conditions reports them; it is not persisted.
+	removed map[string]downCredential
 }
 
 // NewDownDetector restores a detector from its persisted state.
@@ -66,6 +69,7 @@ func (d *DownDetector) State() DownState {
 // Reset drops all state, for example when the CPA base URL changes.
 func (d *DownDetector) Reset() {
 	d.credentials = make(map[string]*downCredential)
+	d.removed = nil
 }
 
 // Observe feeds usage events in consumed order. Only Claude and Codex OAuth
@@ -121,8 +125,9 @@ func (d *DownDetector) Observe(events []usage.Event) {
 }
 
 // Prune drops the state of every credential that the latest successful poll
-// no longer lists as an enabled subscription, so its down alert resolves.
-// The service calls it only after a successful poll.
+// no longer lists as an enabled subscription, so its down alert resolves; the
+// next Conditions marks that resolve as a removal. The service calls it only
+// after a successful poll.
 func (d *DownDetector) Prune(credentials []CredentialState) {
 	enabled := make(map[string]bool, len(credentials))
 	for _, c := range credentials {
@@ -130,16 +135,26 @@ func (d *DownDetector) Prune(credentials []CredentialState) {
 			enabled[strings.TrimSpace(c.AuthIndex)] = true
 		}
 	}
-	for authIndex := range d.credentials {
-		if !enabled[authIndex] {
-			delete(d.credentials, authIndex)
+	for authIndex, entry := range d.credentials {
+		if enabled[authIndex] {
+			continue
 		}
+		if entry.Failures >= downMinFailures {
+			if d.removed == nil {
+				d.removed = make(map[string]downCredential)
+			}
+			d.removed[authIndex] = *entry
+		}
+		delete(d.credentials, authIndex)
 	}
 }
 
 // Conditions returns a critical down:<provider>:<auth_index> condition for
 // every credential with at least three counted failures in a row whose first
-// failure is at least the configured delay old, with no success since.
+// failure is at least the configured delay old, with no success since. It also
+// reports, once, a SeverityNone condition marked Removed for every failing
+// credential the last Prune dropped, so a firing key resolves as removed
+// rather than "answering again".
 func (d *DownDetector) Conditions(now time.Time, settings appmodel.AlertSettings) []Condition {
 	downAfter := time.Duration(inBounds(settings.DownAfterMinutes, minDownAfterMinutes, maxDownAfterMinutes, defaultDownAfterMinutes)) * time.Minute
 	nowMS := now.UnixMilli()
@@ -151,6 +166,22 @@ func (d *DownDetector) Conditions(now time.Time, settings appmodel.AlertSettings
 	sort.Strings(authIndexes)
 
 	var conditions []Condition
+	removed := make([]string, 0, len(d.removed))
+	for authIndex := range d.removed {
+		removed = append(removed, authIndex)
+	}
+	sort.Strings(removed)
+	for _, authIndex := range removed {
+		entry := d.removed[authIndex]
+		conditions = append(conditions, Condition{
+			Key:      KindDown + ":" + entry.Provider + ":" + authIndex,
+			Kind:     KindDown,
+			Severity: SeverityNone,
+			Data:     AlertData{Provider: entry.Provider, AuthIndex: authIndex, Label: entry.Label, Removed: true},
+		})
+	}
+	d.removed = nil
+
 	for _, authIndex := range authIndexes {
 		entry := d.credentials[authIndex]
 		if entry.Failures < downMinFailures || entry.FirstFailureAtMS <= 0 {

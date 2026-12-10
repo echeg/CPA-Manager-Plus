@@ -300,6 +300,8 @@ data.key
 
 [用量导出](../operations/usage-export.md) 的服务密钥同样用 `data.key` 加密。`data.key` 丢失或被替换后，用量导出页面会显示服务密钥无法读取，在该页面重新输入密钥之前导出不会运行。
 
+[告警](../operations/alerts.md) 的 Telegram Bot 令牌同样用 `data.key` 加密。`data.key` 丢失或被替换后，告警页面会显示令牌无法读取，在该页面重新输入令牌之前不会发送任何告警。
+
 一键安装器成功导入后，CPA Management Key 位于 SQLite 的加密配置中，`data.key` 与 SQLite 必须成对备份；安装器临时的 `secrets/cpa-management-key` 通常会被删除，但升级失败或跳过执行时可能仍需保留以便重试。手工 env/secret 部署则仍需备份对应的 secret 文件和数据目录。
 
 ## Manager Server 返回 401
@@ -386,6 +388,8 @@ rm static/management.html
 不会回传遥测。CPAMP 不包含分析 SDK，也不需要云账号。默认只连接你配置的 CPA 网关；模型价格同步、OAuth、提供商检查等可选功能只会在你明确配置或触发时访问对应外部服务。
 
 [用量导出](../operations/usage-export.md) 默认关闭。启用或手动运行后，它会把按 API 密钥哈希汇总的每小时用量（调用次数、Token 和按模型估算的费用）发送到你配置的计费接收端。原始 API 密钥和请求内容永远不会被发送。
+
+[告警](../operations/alerts.md) 默认关闭。启用后，Manager Server 通过 Telegram Bot API（或 `CPA_MANAGER_ALERTS_TELEGRAM_BASE_URL` 设置的地址）向你配置的 Telegram 聊天发送消息。消息可能包含提供方名称、凭证标签（通常是账号邮箱）、HTTP 状态码、来自用量事件的简短失败摘要（截断到 200 个字符；原始失败响应体永远不会被发送）、订阅池数量和预测数值。API 密钥、令牌和请求内容永远不会被发送。
 
 ## 在线演示站会连接真实后端吗？
 

@@ -13,7 +13,6 @@ const (
 	KindForecast       = "forecast"
 	KindFallback       = "fallback"
 	KindCPAUnreachable = "cpa_unreachable"
-	KindTest           = "test"
 )
 
 // Severities. SeverityNone marks a condition that is observed but not firing:
@@ -21,7 +20,6 @@ const (
 // key (for example "2 of 7 available" when a capacity alert recovers).
 const (
 	SeverityNone     = ""
-	SeverityInfo     = "info"
 	SeverityWarning  = "warning"
 	SeverityCritical = "critical"
 )
@@ -48,6 +46,9 @@ const (
 	// pendingExpiredError is recorded when an entry outlives pendingTTL
 	// without a single delivery attempt.
 	pendingExpiredError = "expired before delivery"
+	// PendingSupersededError is recorded for the entries dropped because
+	// alerts were turned off and on again.
+	PendingSupersededError = "superseded: alerts were re-enabled"
 )
 
 // AlertData is the payload of a condition. It is a flat, comparable struct so
@@ -63,6 +64,9 @@ type AlertData struct {
 	FirstFailureAtMS int64  `json:"first_failure_at_ms,omitempty"`
 	LastStatusCode   int    `json:"last_status_code,omitempty"`
 	LastFailSummary  string `json:"last_fail_summary,omitempty"`
+	// Removed marks the resolve of a credential that a poll no longer lists
+	// as an enabled subscription (disabled or deleted in CPA).
+	Removed bool `json:"removed,omitempty"`
 
 	// capacity
 	Available     int   `json:"available,omitempty"`
@@ -339,24 +343,30 @@ func (e *Engine) MarkSent(id int64) {
 	e.dirty = true
 }
 
-// MarkFailed records a failed delivery attempt. A transition older than 24 h
-// is then dropped from the queue and marked failed in history. It reports
-// whether the transition was dropped.
-func (e *Engine) MarkFailed(now time.Time, id int64, sendError string) bool {
+// MarkFailed records a failed delivery attempt; the transition stays queued.
+// History is left as pending: its send error is set only when the entry is
+// given up (ExpirePending, the queue cap or SupersedePending), so a retried
+// entry is never shown as failed. Unknown ids are ignored.
+func (e *Engine) MarkFailed(id int64, sendError string) {
 	index := e.pendingIndex(id)
 	if index < 0 {
-		return false
+		return
 	}
-	entry := &e.pending[index]
-	entry.Attempts++
-	entry.LastError = sendError
-	e.updateHistory(id, func(h *HistoryEntry) { h.SendError = sendError })
+	e.pending[index].Attempts++
+	e.pending[index].LastError = sendError
 	e.dirty = true
-	if now.UnixMilli()-entry.CreatedAtMS < pendingTTL.Milliseconds() {
-		return false
+}
+
+// SupersedePending drops every queued transition and marks it failed in
+// history with PendingSupersededError. The service calls it when alerts are
+// enabled again: what was queued before describes a state that the silent
+// adoption has replaced. It returns the number of dropped entries.
+func (e *Engine) SupersedePending() int {
+	n := len(e.pending)
+	for len(e.pending) > 0 {
+		e.dropPending(0, PendingSupersededError)
 	}
-	e.dropPending(index, sendError)
-	return true
+	return n
 }
 
 // ExpirePending drops every queued transition older than 24 h, marks it
@@ -406,16 +416,8 @@ func (e *Engine) SetCPABaseURL(baseURL string) {
 	e.dirty = true
 }
 
-// SetDetectorState stores a detector's serialised state under name. A nil
-// value removes it.
+// SetDetectorState stores a detector's serialised state under name.
 func (e *Engine) SetDetectorState(name string, value any) error {
-	if value == nil {
-		if _, ok := e.detectors[name]; ok {
-			delete(e.detectors, name)
-			e.dirty = true
-		}
-		return nil
-	}
 	raw, err := json.Marshal(value)
 	if err != nil {
 		return err
@@ -428,17 +430,14 @@ func (e *Engine) SetDetectorState(name string, value any) error {
 	return nil
 }
 
-// DetectorState decodes the state stored under name into target and reports
-// whether there was any.
-func (e *Engine) DetectorState(name string, target any) (bool, error) {
-	raw, ok := e.detectors[name]
-	if !ok || len(raw) == 0 {
-		return false, nil
+// DetectorState decodes the state stored under name into target; target is
+// left untouched when there is none.
+func (e *Engine) DetectorState(name string, target any) error {
+	raw := e.detectors[name]
+	if len(raw) == 0 {
+		return nil
 	}
-	if err := json.Unmarshal(raw, target); err != nil {
-		return true, err
-	}
-	return true, nil
+	return json.Unmarshal(raw, target)
 }
 
 // Dirty reports whether the state changed since the last ClearDirty.
@@ -552,8 +551,6 @@ func severityRank(severity string) int {
 		return 3
 	case SeverityWarning:
 		return 2
-	case SeverityInfo:
-		return 1
 	default:
 		return 0
 	}

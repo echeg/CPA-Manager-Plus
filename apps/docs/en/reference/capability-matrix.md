@@ -19,6 +19,7 @@ Use this page to confirm which features each usage option provides and what evid
 | Usage and cost analytics                         | ❌                          | ✅              |
 | Model prices and API key aliases                 | ❌                          | ✅              |
 | Usage export to an external billing receiver     | ❌                          | ✅              |
+| Telegram alerts (subscription down, pool capacity and forecast, API-key fallback, CPA unreachable) | ❌ | ✅ |
 | Scheduled account inspection and history         | ❌                          | ✅              |
 | Quota cooldowns and account action queue         | ❌                          | ✅              |
 | Login credential                                 | CPA Management Key          | CPAMP Admin Key |

@@ -15,7 +15,9 @@ var capacityProviders = []string{ProviderClaude, ProviderCodex}
 // latest successful poll. Per provider, over the enabled subscription
 // credentials (M of them), a credential is available when it is neither
 // quota_blocked nor unavailable (N of them):
-//   - M == 0: no condition, so a firing key resolves;
+//   - M == 0: a SeverityNone condition with Total 0, so a firing key
+//     resolves with "no enabled subscriptions left" instead of its stale
+//     counts;
 //   - N == 0: critical;
 //   - N <= threshold: warning;
 //   - otherwise a SeverityNone condition that carries N and M, so the resolve
@@ -53,11 +55,12 @@ func CapacityConditions(now time.Time, settings appmodel.AlertSettings, credenti
 	conditions := make([]Condition, 0, len(capacityProviders))
 	for _, provider := range capacityProviders {
 		p := pools[provider]
-		if p == nil || p.total == 0 {
-			continue
+		if p == nil {
+			p = &pool{}
 		}
 		severity := SeverityNone
 		switch {
+		case p.total == 0:
 		case p.available == 0:
 			severity = SeverityCritical
 		case p.available <= threshold:

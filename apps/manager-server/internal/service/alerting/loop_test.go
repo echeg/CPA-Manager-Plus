@@ -311,8 +311,8 @@ func TestLoop_StopAndWaitPersistsWithinDeadlineWhileSendHangs(t *testing.T) {
 		t.Fatalf("persisted pending = %d, want the unsent fallback opening", engine.PendingCount())
 	}
 	var down DownState
-	if ok, err := engine.DetectorState(downDetectorName, &down); !ok || err != nil {
-		t.Fatalf("no persisted down state: ok=%v err=%v", ok, err)
+	if err := engine.DetectorState(downDetectorName, &down); err != nil {
+		t.Fatalf("persisted down state unreadable: %v", err)
 	}
 	if entry, ok := down.Credentials["a"]; !ok || entry.Failures != 2 {
 		t.Fatalf("persisted down state = %+v, want 2 failures on a", down.Credentials)
@@ -409,7 +409,7 @@ func TestLoop_StopAndWaitWithoutRunPersistsDetectorState(t *testing.T) {
 	}
 	engine, _ := h.persistedState()
 	var down DownState
-	if _, err := engine.DetectorState(downDetectorName, &down); err != nil || down.Credentials["a"].Failures != 1 {
+	if err := engine.DetectorState(downDetectorName, &down); err != nil || down.Credentials["a"].Failures != 1 {
 		t.Fatalf("persisted down state = %+v (err %v), want 1 failure on a", down.Credentials, err)
 	}
 

@@ -208,7 +208,6 @@ function severityLabel(severity: string, t: TFunction): string {
 }
 
 const severityClass: Record<AlertSeverity, string> = {
-  info: styles.severityInfo,
   warning: styles.severityWarning,
   critical: styles.severityCritical,
 };

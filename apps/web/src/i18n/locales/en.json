@@ -164,8 +164,7 @@
       "capacity": "Pool capacity",
       "forecast": "Pool forecast",
       "fallback": "API-key fallback",
-      "cpa_unreachable": "CPA unreachable",
-      "test": "Test message"
+      "cpa_unreachable": "CPA unreachable"
     },
     "kind_hints": {
       "down": "A Claude or Codex subscription keeps failing (401, 403, 408, 5xx, network). Individual 429 limits are not reported.",
@@ -175,7 +174,6 @@
       "cpa_unreachable": "Manager Server cannot read the CPA state."
     },
     "severities": {
-      "info": "Info",
       "warning": "Warning",
       "critical": "Critical"
     },

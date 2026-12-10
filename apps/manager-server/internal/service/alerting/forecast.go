@@ -47,13 +47,12 @@ type ForecastSample struct {
 // RemainingPercent and BurnPerHour are plan-weighted and normalised to the
 // whole pool: 100% is every credential unused.
 type ForecastResult struct {
-	Provider         string  `json:"provider"`
-	Status           string  `json:"status"`
-	ETAAtMS          int64   `json:"eta_at_ms,omitempty"`
-	RemainingPercent float64 `json:"remaining_percent"`
-	BurnPerHour      float64 `json:"burn_per_hour"`
-	HorizonHours     int     `json:"horizon_hours"`
-	ComputedAtMS     int64   `json:"computed_at_ms"`
+	Provider         string
+	Status           string
+	ETAAtMS          int64
+	RemainingPercent float64
+	BurnPerHour      float64
+	HorizonHours     int
 }
 
 // WeightFunc returns the forecast weight of a credential; Weight is the
@@ -255,7 +254,7 @@ func Forecast(now time.Time, credentials []CredentialState, samples *ForecastSam
 		if p == nil || p.credentials == 0 {
 			continue
 		}
-		result := ForecastResult{Provider: provider, HorizonHours: horizonHours, ComputedAtMS: now.UnixMilli()}
+		result := ForecastResult{Provider: provider, HorizonHours: horizonHours}
 		if p.insufficient {
 			result.Status = ForecastInsufficientData
 			results = append(results, result)
@@ -334,13 +333,12 @@ func ForecastConditions(results []ForecastResult) (conditions []Condition, ok bo
 // goroutine.
 type Forecaster struct {
 	samples *ForecastSamples
-	weights WeightFunc
 	latest  []ForecastResult
 }
 
-// NewForecaster returns a forecaster; a nil weights uses Weight.
-func NewForecaster(weights WeightFunc) *Forecaster {
-	return &Forecaster{samples: NewForecastSamples(), weights: weights}
+// NewForecaster returns a forecaster that weighs credentials with Weight.
+func NewForecaster() *Forecaster {
+	return &Forecaster{samples: NewForecastSamples()}
 }
 
 // Record adds the samples of a successful poll.
@@ -351,7 +349,7 @@ func (f *Forecaster) Record(now time.Time, credentials []CredentialState) {
 // Evaluate forecasts the pools, keeps the results for status and returns the
 // conditions and whether the forecast kind may be applied on this tick.
 func (f *Forecaster) Evaluate(now time.Time, credentials []CredentialState, horizon time.Duration) ([]Condition, bool) {
-	f.latest = Forecast(now, credentials, f.samples, f.weights, horizon)
+	f.latest = Forecast(now, credentials, f.samples, nil, horizon)
 	return ForecastConditions(f.latest)
 }
 

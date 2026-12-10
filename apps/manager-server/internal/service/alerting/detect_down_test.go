@@ -300,9 +300,24 @@ func TestDownDetectorPrune(t *testing.T) {
 		{Provider: ProviderClaude, AuthIndex: "a2", AuthType: AuthTypeOAuth, Disabled: true},
 		// a3 was removed from CPA.
 	})
-	got := downKeys(d.Conditions(now, downSettings()))
-	if strings.Join(got, ",") != "down:claude:a1" {
-		t.Fatalf("after prune conditions = %v", got)
+	conditions := d.Conditions(now, downSettings())
+	var firing, removed []string
+	for _, c := range conditions {
+		switch {
+		case c.Severity == SeverityCritical:
+			firing = append(firing, c.Key)
+		case c.Severity == SeverityNone && c.Data.Removed:
+			removed = append(removed, c.Key)
+		default:
+			t.Fatalf("unexpected condition %+v", c)
+		}
+	}
+	if strings.Join(firing, ",") != "down:claude:a1" || strings.Join(removed, ",") != "down:claude:a2,down:claude:a3" {
+		t.Fatalf("after prune: firing %v, removed %v", firing, removed)
+	}
+	// The removal is reported once.
+	if got := downKeys(d.Conditions(now, downSettings())); strings.Join(got, ",") != "down:claude:a1" {
+		t.Fatalf("second evaluation after prune = %v", got)
 	}
 
 	// The engine resolves the pruned keys.
@@ -315,6 +330,14 @@ func TestDownDetectorPrune(t *testing.T) {
 	transitions := engine.Apply(now.Add(time.Minute), KindDown, d2.Conditions(now.Add(time.Minute), downSettings()))
 	if len(transitions) != 2 || transitions[0].Type != TransitionResolved || transitions[1].Type != TransitionResolved {
 		t.Fatalf("transitions = %+v", transitions)
+	}
+	for _, tr := range transitions {
+		if !tr.Data.Removed {
+			t.Fatalf("a pruned credential must resolve as removed: %+v", tr)
+		}
+		if text := RenderTransition(LanguageEN, tr, now, time.UTC).Text; !strings.Contains(text, "was disabled or removed in CPA") {
+			t.Fatalf("resolve message = %q", text)
+		}
 	}
 }
 
@@ -341,8 +364,8 @@ func TestDownDetectorStateRoundTripKeepsFiringCondition(t *testing.T) {
 	}
 	restoredEngine := NewEngine(restoredState)
 	var downState DownState
-	if ok, err := restoredEngine.DetectorState(downDetectorName, &downState); !ok || err != nil {
-		t.Fatalf("detector state ok=%v err=%v", ok, err)
+	if err := restoredEngine.DetectorState(downDetectorName, &downState); err != nil || len(downState.Credentials) == 0 {
+		t.Fatalf("detector state = %+v, err %v", downState, err)
 	}
 	restored := NewDownDetector(downState)
 

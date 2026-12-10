@@ -89,6 +89,12 @@ func (r renderer) down(t Transition) string {
 	}
 	head := providerHead(t, d.Provider)
 	if t.Type == TransitionResolved {
+		if d.Removed {
+			return head + r.pick(
+				"подписка "+escapeHTML(name)+" отключена или удалена в CPA.",
+				"subscription "+escapeHTML(name)+" was disabled or removed in CPA.",
+			)
+		}
 		return head + r.pick(
 			"подписка "+escapeHTML(name)+" снова отвечает.",
 			"subscription "+escapeHTML(name)+" is answering again.",
@@ -123,7 +129,7 @@ func (r renderer) capacity(t Transition) string {
 	head := providerHead(t, d.Provider)
 	if t.Type == TransitionResolved {
 		if d.Total <= 0 {
-			return head + r.pick("пул подписок снова доступен.", "subscription pool is available again.")
+			return head + r.pick("в пуле не осталось включённых подписок.", "no enabled subscriptions left in the pool.")
 		}
 		return head + r.availableOf(d.Available, d.Total, true) + "."
 	}
@@ -171,13 +177,20 @@ func (r renderer) forecast(t Transition) string {
 	}
 	var b strings.Builder
 	b.WriteString(head)
-	if d.ETAAtMS > 0 {
-		eta := time.UnixMilli(d.ETAAtMS)
+	switch eta := time.UnixMilli(d.ETAAtMS); {
+	case d.ETAAtMS > 0 && !eta.After(r.now):
+		// Delivered late, or the pool is already empty: "in ~N" would
+		// point to a time that has passed.
+		b.WriteString(r.pick(
+			"по прогнозу пул подписок закончился к "+r.clock(eta)+".",
+			"subscription pool was forecast to run out by "+r.clock(eta)+".",
+		))
+	case d.ETAAtMS > 0:
 		b.WriteString(r.pick(
 			"пул подписок закончится через ~"+r.duration(eta.Sub(r.now))+" (к "+r.clock(eta)+").",
 			"subscription pool runs out in ~"+r.duration(eta.Sub(r.now))+" (by "+r.clock(eta)+").",
 		))
-	} else {
+	default:
 		b.WriteString(r.pick("пул подписок скоро закончится.", "subscription pool is about to run out."))
 	}
 	b.WriteString(r.pick(" Осталось ", " Remaining ") + formatPercent(d.RemainingPercent) + "%")
@@ -305,15 +318,17 @@ func (r renderer) clock(t time.Time) string {
 	return local.Format("Jan 2 15:04")
 }
 
-// duration renders a coarse duration: minutes under an hour, rounded hours
-// under two days, then days.
+// duration renders a coarse duration as Telegram HTML: minutes under an
+// hour, rounded hours under two days, then days.
 func (r renderer) duration(d time.Duration) string {
 	if d < 0 {
 		d = -d
 	}
 	switch {
 	case d < time.Minute:
-		return r.pick("<1 мин", "<1 min")
+		// "<" must be an entity: Telegram rejects the whole message on a
+		// bare "<1", and the queue would retry it for 24 h.
+		return r.pick("&lt;1 мин", "&lt;1 min")
 	case d < time.Hour:
 		return strconv.Itoa(int(d/time.Minute)) + r.pick(" мин", " min")
 	case d < 48*time.Hour:

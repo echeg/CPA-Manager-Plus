@@ -41,13 +41,16 @@ func (c *fakeClock) Advance(d time.Duration) {
 	c.now = c.now.Add(d)
 }
 
-// memStore is an in-memory Store.
+// memStore is an in-memory Store. failSaves fails the next state saves and
+// loadStateErr fails the state load.
 type memStore struct {
-	mu          sync.Mutex
-	settings    appmodel.AlertSettings
-	hasSettings bool
-	state       []byte
-	stateSaves  int
+	mu           sync.Mutex
+	settings     appmodel.AlertSettings
+	hasSettings  bool
+	state        []byte
+	stateSaves   int
+	failSaves    int
+	loadStateErr error
 }
 
 func (m *memStore) LoadAlertSettings(context.Context) (appmodel.AlertSettings, bool, error) {
@@ -66,15 +69,34 @@ func (m *memStore) SaveAlertSettings(_ context.Context, settings appmodel.AlertS
 func (m *memStore) LoadAlertState(context.Context) ([]byte, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.loadStateErr != nil {
+		return nil, m.loadStateErr
+	}
 	return append([]byte(nil), m.state...), nil
 }
 
 func (m *memStore) SaveAlertState(_ context.Context, data []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.failSaves > 0 {
+		m.failSaves--
+		return errors.New("disk full")
+	}
 	m.state = append([]byte(nil), data...)
 	m.stateSaves++
 	return nil
+}
+
+// persisted decodes the saved state.
+func (m *memStore) persisted(t *testing.T) State {
+	t.Helper()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var state State
+	if err := json.Unmarshal(m.state, &state); err != nil {
+		t.Fatalf("decode the saved state: %v", err)
+	}
+	return state
 }
 
 func (m *memStore) update(fn func(*appmodel.AlertSettings)) {
@@ -86,18 +108,22 @@ func (m *memStore) update(fn func(*appmodel.AlertSettings)) {
 
 // recordingNotifier records delivered messages; failNext makes the next
 // sends fail with an error that echoes the token, as a careless notifier
-// might.
+// might. onSend, when set, runs at the start of every send.
 type recordingNotifier struct {
 	mu       sync.Mutex
 	token    string
 	messages []Message
 	attempts int
 	failNext int
+	onSend   func()
 }
 
 func (n *recordingNotifier) Send(_ context.Context, msg Message) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if n.onSend != nil {
+		n.onSend()
+	}
 	n.attempts++
 	if n.failNext > 0 {
 		n.failNext--
@@ -138,12 +164,16 @@ func (r *staticResolver) set(baseURL string) {
 
 // cpaStub serves /v8/management/credentials and /routing/profiles from
 // mutable state. The routing profiles carry a raw client key.
+// cpaStub serves the CPA management API. down answers every request with
+// 503; routingDown answers the routing profiles with 500.
 type cpaStub struct {
 	server      *httptest.Server
 	mu          sync.Mutex
 	credentials []map[string]any
 	routing     map[string]any
 	requests    int
+	down        bool
+	routingDown bool
 }
 
 func newCPAStub(t *testing.T) *cpaStub {
@@ -155,6 +185,14 @@ func newCPAStub(t *testing.T) *cpaStub {
 		stub.requests++
 		if r.Header.Get("Authorization") != "Bearer "+testManagementKey {
 			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if stub.down {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if stub.routingDown && r.URL.Path == routingProfilesPath {
+			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
 		var payload any
@@ -179,6 +217,18 @@ func (s *cpaStub) setCredentials(credentials ...map[string]any) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.credentials = credentials
+}
+
+func (s *cpaStub) setDown(down bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.down = down
+}
+
+func (s *cpaStub) setRoutingDown(down bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.routingDown = down
 }
 
 func (s *cpaStub) requestCount() int {
@@ -428,7 +478,7 @@ func TestAcceptance_CapacityAlertEscalateDeescalateRecover(t *testing.T) {
 		t.Fatalf("history = %s, want %s", got, want)
 	}
 	msgs := h.notifier.texts()
-	if !strings.Contains(msgs[0], "1") || !strings.Contains(msgs[3], "3") {
+	if !strings.Contains(msgs[0], "1 of 3 subscriptions available") || !strings.Contains(msgs[3], "3 of 3 subscriptions available") {
 		t.Fatalf("capacity messages lack the counts: %q", msgs)
 	}
 	h.assertClean()
@@ -585,35 +635,269 @@ func TestAcceptance_KindToggleOffSuppresses(t *testing.T) {
 
 func TestAcceptance_SendFailureRetriedNextTick(t *testing.T) {
 	h := newHarness(t)
+	h.store.update(func(s *appmodel.AlertSettings) { s.Kinds.Forecast = false })
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"),
+		subscriptionCred(ProviderCodex, "x"), subscriptionCred(ProviderCodex, "y"))
+	h.tick()
+
+	// Both pools reach the threshold on one tick: two transitions, Claude
+	// first. The first send fails, which stops the round.
+	var pendingAtFirstSend int
+	h.notifier.onSend = func() {
+		if h.notifier.attempts == 0 {
+			pendingAtFirstSend = len(h.store.persisted(t).Pending)
+		}
+	}
+	h.notifier.failNext = 1
+	h.clock.Advance(time.Minute)
+	retry := serviceT0.Add(time.Hour)
+	h.cpa.setCredentials(blockedCred(ProviderClaude, "a", retry), subscriptionCred(ProviderClaude, "b"),
+		blockedCred(ProviderCodex, "x", retry), subscriptionCred(ProviderCodex, "y"))
+	h.tick()
+	h.requireMessages(0)
+	if pendingAtFirstSend != 2 {
+		t.Fatalf("pending transitions persisted before the first send = %d, want 2", pendingAtFirstSend)
+	}
+	if h.notifier.attempts != 1 {
+		t.Fatalf("notifier attempts = %d, want 1: a failed send stops the round", h.notifier.attempts)
+	}
+	status := h.svc.Status()
+	if status.PendingCount != 2 || status.LastSend.OK || status.LastSend.Error == "" {
+		t.Fatalf("status after a failed send = %+v", status)
+	}
+	// A transition that is being retried is pending, not failed.
+	for _, entry := range status.History {
+		if entry.Sent || entry.SendError != "" {
+			t.Fatalf("history after a failed send = %+v", status.History)
+		}
+	}
+
+	h.clock.Advance(time.Minute)
+	h.tick()
+	msgs := h.requireMessages(2)
+	if !strings.Contains(msgs[0], "Claude") || !strings.Contains(msgs[1], "Codex") {
+		t.Fatalf("retried messages out of order: %q", msgs)
+	}
+	status = h.svc.Status()
+	if status.PendingCount != 0 || !status.LastSend.OK {
+		t.Fatalf("status after the retry = %+v", status)
+	}
+	for _, entry := range status.History {
+		if !entry.Sent || entry.SendError != "" {
+			t.Fatalf("history after the retry = %+v", status.History)
+		}
+	}
+	if h.notifier.attempts != 3 {
+		t.Fatalf("notifier attempts = %d, want 3", h.notifier.attempts)
+	}
+	h.assertClean()
+}
+
+func TestServiceEventRoundKeepsPollKinds(t *testing.T) {
+	h := newHarness(t)
+	h.store.update(func(s *appmodel.AlertSettings) { s.Kinds.Forecast = false })
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"))
+	h.tick()
+	h.clock.Advance(time.Minute)
+	h.cpa.setCredentials(blockedCred(ProviderClaude, "a", serviceT0.Add(time.Hour)), blockedCred(ProviderClaude, "b", serviceT0.Add(time.Hour)))
+	h.tick()
+	h.requireMessages(1)
+	h.requireFiring("capacity:claude=critical")
+
+	// A round woken by usage events does not poll CPA: capacity has no data
+	// on it and must neither resolve nor re-fire.
+	requests := h.cpa.requestCount()
+	h.clock.Advance(10 * time.Second)
+	if err := h.svc.tick(context.Background(), false); err != nil {
+		t.Fatalf("event round: %v", err)
+	}
+	if got := h.cpa.requestCount(); got != requests {
+		t.Fatalf("an event round polled CPA (%d requests)", got-requests)
+	}
+	h.requireMessages(1)
+	h.requireFiring("capacity:claude=critical")
+	h.assertClean()
+}
+
+func TestServiceStateSaveFailureIsRetried(t *testing.T) {
+	h := newHarness(t)
+	h.store.update(func(s *appmodel.AlertSettings) { s.Kinds.Forecast = false })
 	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"))
 	h.tick()
 
-	h.notifier.failNext = 1
+	h.store.mu.Lock()
+	h.store.failSaves = 2 // both writes of the next tick
+	h.store.mu.Unlock()
 	h.clock.Advance(time.Minute)
-	h.cpa.setCredentials(blockedCred(ProviderClaude, "a", serviceT0.Add(time.Hour)), subscriptionCred(ProviderClaude, "b"))
-	h.tick()
-	h.requireMessages(0)
-	status := h.svc.Status()
-	if status.PendingCount != 1 || status.LastSend.OK || status.LastSend.Error == "" {
-		t.Fatalf("status after a failed send = %+v", status)
+	h.cpa.setCredentials(blockedCred(ProviderClaude, "a", serviceT0.Add(time.Hour)), blockedCred(ProviderClaude, "b", serviceT0.Add(time.Hour)))
+	err := h.svc.Tick(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "saving the alert state") {
+		t.Fatalf("Tick with a failing store = %v, want a save error", err)
 	}
-	if len(status.History) != 1 || status.History[0].Sent || status.History[0].SendError == "" {
-		t.Fatalf("history after a failed send = %+v", status.History)
-	}
-	// The pending transition was persisted before the send.
-	if !strings.Contains(string(h.store.state), `"pending":[{`) {
-		t.Fatalf("the pending transition was not persisted: %s", h.store.state)
+	if got := h.store.persisted(t).Firing; len(got) != 0 {
+		t.Fatalf("a failed save changed the stored state: %+v", got)
 	}
 
+	// The state stays unsaved, so the next tick writes it.
+	h.clock.Advance(time.Minute)
+	h.tick()
+	if got := h.store.persisted(t).Firing; len(got) != 1 || got[0].Key != "capacity:claude" {
+		t.Fatalf("stored firing after the retry = %+v", got)
+	}
+	h.requireMessages(1)
+	h.assertClean()
+}
+
+func TestServiceUnreadableStateAdoptsSilently(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		corrupt func(*memStore)
+	}{
+		{"corrupt JSON", func(m *memStore) { m.state = []byte("{not json") }},
+		{"load failure", func(m *memStore) { m.loadStateErr = errors.New("database is locked") }},
+		{"corrupt detector state", func(m *memStore) {
+			var raw map[string]json.RawMessage
+			if err := json.Unmarshal(m.state, &raw); err != nil {
+				t.Fatalf("decode the saved state: %v", err)
+			}
+			raw["detectors"] = json.RawMessage(`{"down":"oops","fallback":[1]}`)
+			m.state, _ = json.Marshal(raw)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.store.update(func(s *appmodel.AlertSettings) { s.Kinds.Forecast = false })
+			h.cpa.setCredentials(blockedCred(ProviderClaude, "a", serviceT0.Add(time.Hour)))
+			h.tick()
+			h.requireFiring("capacity:claude=critical")
+
+			h.store.mu.Lock()
+			tc.corrupt(h.store)
+			h.store.mu.Unlock()
+			h.svc = h.newService()
+			h.clock.Advance(time.Minute)
+			h.tick()
+			// Conditions that are already true are adopted or kept, never
+			// announced again.
+			h.requireMessages(0)
+			h.requireFiring("capacity:claude=critical")
+			h.assertClean()
+		})
+	}
+}
+
+func TestAcceptance_KindToggleOffWhileFiring(t *testing.T) {
+	h := newHarness(t)
+	h.store.update(func(s *appmodel.AlertSettings) { s.Kinds.Forecast = false })
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"))
+	h.tick()
+	h.clock.Advance(time.Minute)
+	h.cpa.setCredentials(blockedCred(ProviderClaude, "a", serviceT0.Add(time.Hour)), blockedCred(ProviderClaude, "b", serviceT0.Add(time.Hour)))
+	h.tick()
+	h.requireMessages(1)
+	h.requireFiring("capacity:claude=critical")
+
+	// Turning a firing kind off forgets it without a "resolved" message.
+	h.store.update(func(s *appmodel.AlertSettings) { s.Kinds.Capacity = false })
 	h.clock.Advance(time.Minute)
 	h.tick()
 	h.requireMessages(1)
-	status = h.svc.Status()
-	if status.PendingCount != 0 || !status.LastSend.OK || !status.History[0].Sent || status.History[0].SendError != "" {
-		t.Fatalf("status after the retry = %+v", status)
+	h.requireFiring()
+	h.assertClean()
+}
+
+func TestServiceRoutingPollFailureKeepsRouting(t *testing.T) {
+	h := newHarness(t)
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"))
+	h.tick() // loads the routing profiles
+
+	h.cpa.setRoutingDown(true)
+	h.clock.Advance(time.Minute)
+	h.tick()
+	if got := h.svc.Status().LastPollError; !strings.HasPrefix(got, errRoutingPollPrefix) {
+		t.Fatalf("last poll error = %q, want the routing prefix", got)
 	}
-	if h.notifier.attempts != 2 {
-		t.Fatalf("notifier attempts = %d, want 2", h.notifier.attempts)
+
+	// The fallback detector keeps the routing of the last good poll.
+	h.svc.observeEvents(fallbackEvents(h.clock.Now(), 1))
+	h.tick()
+	msgs := h.requireMessages(1)
+	if !strings.Contains(msgs[0], "Claude API") {
+		t.Fatalf("fallback message = %q", msgs[0])
+	}
+
+	h.cpa.setRoutingDown(false)
+	h.clock.Advance(time.Minute)
+	h.tick()
+	if got := h.svc.Status().LastPollError; got != "" {
+		t.Fatalf("last poll error after recovery = %q", got)
+	}
+	h.assertClean()
+}
+
+func TestServiceCPAUnreachableSurvivesRestart(t *testing.T) {
+	h := newHarness(t)
+	h.store.update(func(s *appmodel.AlertSettings) { s.Kinds.Forecast = false })
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"))
+	h.tick()
+
+	h.cpa.setDown(true)
+	for i := 0; i < 6; i++ {
+		h.clock.Advance(time.Minute)
+		h.tick()
+	}
+	h.requireMessages(1)
+	h.requireFiring("cpa_unreachable=critical")
+
+	// The process restarts while CPA is still down. Its first failed polls
+	// must not announce a recovery.
+	h.svc = h.newService()
+	for i := 0; i < 7; i++ {
+		h.clock.Advance(time.Minute)
+		h.tick()
+	}
+	h.requireMessages(1)
+	h.requireFiring("cpa_unreachable=critical")
+
+	// Only a successful poll ends it.
+	h.cpa.setDown(false)
+	h.clock.Advance(time.Minute)
+	h.tick()
+	msgs := h.requireMessages(2)
+	if !strings.Contains(msgs[1], "CPA is reachable again") {
+		t.Fatalf("recovery message = %q", msgs[1])
+	}
+	h.requireFiring()
+	h.assertClean()
+}
+
+func TestServiceReenableSupersedesPending(t *testing.T) {
+	h := newHarness(t)
+	h.store.update(func(s *appmodel.AlertSettings) { s.Kinds.Forecast = false })
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"))
+	h.tick()
+
+	// An alert fails to deliver, then alerts are turned off.
+	h.notifier.failNext = 1
+	h.clock.Advance(time.Minute)
+	h.cpa.setCredentials(blockedCred(ProviderClaude, "a", serviceT0.Add(time.Hour)), blockedCred(ProviderClaude, "b", serviceT0.Add(time.Hour)))
+	h.tick()
+	h.requireMessages(0)
+	h.store.update(func(s *appmodel.AlertSettings) { s.Enabled = false })
+	h.clock.Advance(time.Minute)
+	h.tick()
+
+	// The pool recovered while alerts were off. Turning them on again must
+	// not deliver the stale "0 of 2" that no recovery would ever follow.
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"))
+	h.store.update(func(s *appmodel.AlertSettings) { s.Enabled = true })
+	h.clock.Advance(time.Minute)
+	h.tick()
+	h.requireMessages(0)
+	h.requireFiring()
+	status := h.svc.Status()
+	if status.PendingCount != 0 || len(status.History) != 1 || status.History[0].SendError != PendingSupersededError {
+		t.Fatalf("status after re-enabling = %+v", status)
 	}
 	h.assertClean()
 }
