@@ -160,11 +160,12 @@
 - ➕ a cancellation while the alias sync reads its inputs or sends logs one line and keeps the previous `alias_sync` (`syncAliases` returns nil); the read errors are never logged, since a CPA answer could carry a raw key
 
 ### Task 7: Show the alias sync status on the Usage export page
-- [ ] add `UsageExportAliasSync` and `alias_sync: UsageExportAliasSync | null` to `apps/web/src/features/system/usageExportApi.ts`; if that module parses or normalizes the status, handle `alias_sync` there
-- [ ] in `UsageExportPage.tsx` add an "Aliases" row to the status list: last sync time and outcome; for `ok`/`stale` the counts; for `warning`/`skipped` the text of its code; no row when `alias_sync` is null
-- [ ] add under `usage_export.alias_sync` in `en`, `ru`, `zh-CN`, `zh-TW`: the row label, the outcomes `ok`, `stale`, `warning`, `skipped`, explanations for `not_supported`, `unavailable`, `aliases_rejected`, `client_keys_unavailable`, `too_many_aliases`, `http_status` (with the status interpolated) and a generic fallback naming the code
-- [ ] write component tests in `UsageExportPage.test.tsx`: null hides the row; `ok` and `stale` show counts; each explained code renders its own text, not the fallback; `http_502` renders the status text; an unknown code renders the fallback with the code; add an `alias_sync` case to `usageExportApi.test.ts` if the module touches the status; `usageExportLocales.test.ts` keeps the four locales in parity
-- [ ] run `npm run test` at the repo root - must pass before task 8
+- [x] add `UsageExportAliasSync` and `alias_sync: UsageExportAliasSync | null` to `apps/web/src/features/system/usageExportApi.ts`; if that module parses or normalizes the status, handle `alias_sync` there
+- [x] in `UsageExportPage.tsx` add an "Aliases" row to the status list: last sync time and outcome; for `ok`/`stale` the counts; for `warning`/`skipped` the text of its code; no row when `alias_sync` is null
+- [x] add under `usage_export.alias_sync` in `en`, `ru`, `zh-CN`, `zh-TW`: the row label, the outcomes `ok`, `stale`, `warning`, `skipped`, explanations for `not_supported`, `unavailable`, `aliases_rejected`, `client_keys_unavailable`, `too_many_aliases`, `http_status` (with the status interpolated) and a generic fallback naming the code
+- [x] write component tests in `UsageExportPage.test.tsx`: null hides the row; `ok` and `stale` show counts; each explained code renders its own text, not the fallback; `http_502` renders the status text; an unknown code renders the fallback with the code; add an `alias_sync` case to `usageExportApi.test.ts` if the module touches the status; `usageExportLocales.test.ts` keeps the four locales in parity
+- [x] run `npm run test` at the repo root - must pass before task 8
+- ➕ `npm run lint` failed on a react-hooks/set-state-in-effect error that was already in `useUsageAnalytics.ts`; fixed by storing the routing keys together with the request they answer
 
 ### Task 8: Verify acceptance criteria
 - [ ] verify all requirements from Overview are implemented: snapshot of all aliases after usage uploads, credential filter, isolated status, receiver identity guard
