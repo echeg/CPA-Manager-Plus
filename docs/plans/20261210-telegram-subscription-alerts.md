@@ -227,7 +227,7 @@
 - [x] run `cd apps/manager-server && go test ./internal/service/alerting/...` - must pass before task 3
 
 ### Task 3: Alert engine, persisted state and message templates
-- [ ] create `alerting/engine.go`:
+- [x] create `alerting/engine.go`:
   - `Condition{Key, Kind, Severity, Data}`.
   - `Engine.Apply(now, kind, []Condition) []Transition` reconciles only keys of that kind:
     - a new key fires;
@@ -236,23 +236,23 @@
     - an unchanged key yields nothing.
   - A kind that is not applied on a tick keeps its keys untouched.
   - `AdoptSilently(kind, conditions)` records firing conditions without transitions (used on enable and first start).
-- [ ] define the persisted `State`:
+- [x] define the persisted `State`:
   - firing conditions with first-fired time;
   - pending transitions `{id, created_at_ms, transition, attempts, last_error}`; transitions are queued here before sending, removed on success, and marked failed in history after 24 h;
   - a history ring of the last 50 transitions with send outcome;
   - opaque detector state (down counters, fallback episodes) serialised by the detectors.
   - Expose `Snapshot()` for status.
-- [ ] create `alerting/messages.go`:
+- [x] create `alerting/messages.go`:
   - ru and en templates for every kind and transition: down, capacity warning/critical/escalation/de-escalation/resolved, forecast, fallback opened/closed, cpa_unreachable, test;
   - HTML-escape every interpolated value; format times in the server's local zone with relative "in 6 h".
-- [ ] write engine tests:
+- [x] write engine tests:
   - first fire; a repeated fire gives no transition; resolve;
   - warning -> critical and critical -> warning transitions for `capacity:claude`;
   - a kind not applied keeps its keys; `AdoptSilently` gives no transitions;
   - pending retry bookkeeping and expiry after 24 h; history capped at 50;
   - a JSON round trip of `State` followed by the same conditions gives no transitions.
-- [ ] write template tests: both languages for each kind and transition, escaping of `<>&` in labels
-- [ ] run `cd apps/manager-server && go test ./internal/service/alerting/...` - must pass before task 4
+- [x] write template tests: both languages for each kind and transition, escaping of `<>&` in labels
+- [x] run `cd apps/manager-server && go test ./internal/service/alerting/...` - must pass before task 4
 
 ### Task 4: Settings and state persistence with an encrypted bot token
 - [ ] add `internal/repository/setting/alerts.go`:
@@ -304,6 +304,7 @@
   - per provider (claude, codex) over subscription credentials that are not disabled: M = count, available = not `quota_blocked` and not `unavailable`;
   - `capacity:<provider>` warning when available <= threshold, critical when available == 0; no condition when M == 0;
   - data: N, M, the soonest future `next_retry_after` among blocked credentials.
+  - ➕ above the threshold, emit `capacity:<provider>` with `SeverityNone` and the current N/M so the engine resolve message reads "2 of 7 available" (Task 3 engine: a `SeverityNone` condition resolves a firing key and lends it its data)
 - [ ] create `alerting/detect_cpa.go`: from the last successful poll time, `cpa_unreachable` is present after 5 min of failed polls. While polls fail, the service does not apply the poll-based kinds (capacity, forecast) and down's removal-based resolution.
 - [ ] write table tests:
   - 7 credentials with 4 blocked and threshold 1 give nothing; 6 blocked give a warning; 7 blocked give severity critical;

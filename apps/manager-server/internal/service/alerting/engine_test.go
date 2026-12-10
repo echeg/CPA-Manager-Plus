@@ -1,0 +1,351 @@
+package alerting
+
+import (
+	"encoding/json"
+	"fmt"
+	"testing"
+	"time"
+)
+
+var engineT0 = time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+
+func capacityCondition(severity string, available, total int) Condition {
+	return Condition{
+		Key:      "capacity:claude",
+		Kind:     KindCapacity,
+		Severity: severity,
+		Data:     AlertData{Provider: ProviderClaude, Available: available, Total: total},
+	}
+}
+
+func downCondition(authIndex string) Condition {
+	return Condition{
+		Key:      "down:claude:" + authIndex,
+		Kind:     KindDown,
+		Severity: SeverityCritical,
+		Data:     AlertData{Provider: ProviderClaude, AuthIndex: authIndex, FailureCount: 3},
+	}
+}
+
+func requireTransitions(t *testing.T, got []Transition, want ...string) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("transitions = %+v, want %d (%v)", got, len(want), want)
+	}
+	for i, w := range want {
+		if desc := got[i].Key + "/" + got[i].Type; desc != w {
+			t.Fatalf("transition %d = %s, want %s", i, desc, w)
+		}
+	}
+}
+
+func TestEngineFireRepeatResolve(t *testing.T) {
+	e := NewEngine(State{})
+	got := e.Apply(engineT0, KindDown, []Condition{downCondition("a1")})
+	requireTransitions(t, got, "down:claude:a1/fired")
+	if got[0].Severity != SeverityCritical || got[0].FiredAtMS != engineT0.UnixMilli() {
+		t.Fatalf("fired transition = %+v", got[0])
+	}
+
+	if got := e.Apply(engineT0.Add(time.Minute), KindDown, []Condition{downCondition("a1")}); len(got) != 0 {
+		t.Fatalf("repeated fire gave %+v", got)
+	}
+
+	got = e.Apply(engineT0.Add(2*time.Minute), KindDown, nil)
+	requireTransitions(t, got, "down:claude:a1/resolved")
+	if got[0].Severity != SeverityCritical || got[0].FiredAtMS != engineT0.UnixMilli() {
+		t.Fatalf("resolved transition = %+v", got[0])
+	}
+	if len(e.Firing()) != 0 {
+		t.Fatalf("firing after resolve = %+v", e.Firing())
+	}
+}
+
+func TestEngineCapacityEscalationAndDeescalation(t *testing.T) {
+	e := NewEngine(State{})
+	requireTransitions(t, e.Apply(engineT0, KindCapacity, []Condition{capacityCondition(SeverityWarning, 1, 7)}),
+		"capacity:claude/fired")
+
+	got := e.Apply(engineT0.Add(time.Minute), KindCapacity, []Condition{capacityCondition(SeverityCritical, 0, 7)})
+	requireTransitions(t, got, "capacity:claude/escalated")
+	if got[0].Severity != SeverityCritical || got[0].PreviousSeverity != SeverityWarning {
+		t.Fatalf("escalation = %+v", got[0])
+	}
+	if got[0].FiredAtMS != engineT0.UnixMilli() {
+		t.Fatalf("escalation lost the first-fired time: %+v", got[0])
+	}
+
+	got = e.Apply(engineT0.Add(2*time.Minute), KindCapacity, []Condition{capacityCondition(SeverityWarning, 1, 7)})
+	requireTransitions(t, got, "capacity:claude/deescalated")
+	if got[0].Severity != SeverityWarning || got[0].PreviousSeverity != SeverityCritical || got[0].Data.Available != 1 {
+		t.Fatalf("de-escalation = %+v", got[0])
+	}
+
+	// A SeverityNone observation resolves and lends its data to the message.
+	got = e.Apply(engineT0.Add(3*time.Minute), KindCapacity, []Condition{capacityCondition(SeverityNone, 2, 7)})
+	requireTransitions(t, got, "capacity:claude/resolved")
+	if got[0].Data.Available != 2 || got[0].Severity != SeverityWarning {
+		t.Fatalf("resolve = %+v", got[0])
+	}
+
+	// SeverityNone on a key that is not firing gives nothing.
+	if got := e.Apply(engineT0.Add(4*time.Minute), KindCapacity, []Condition{capacityCondition(SeverityNone, 3, 7)}); len(got) != 0 {
+		t.Fatalf("non-firing observation gave %+v", got)
+	}
+}
+
+func TestEngineUnchangedSeverityRefreshesDataSilently(t *testing.T) {
+	e := NewEngine(State{})
+	fallback := Condition{Key: "fallback:claude", Kind: KindFallback, Severity: SeverityWarning,
+		Data: AlertData{Provider: ProviderClaude, RequestCount: 1}}
+	e.Apply(engineT0, KindFallback, []Condition{fallback})
+	e.ClearDirty()
+
+	if got := e.Apply(engineT0.Add(time.Minute), KindFallback, []Condition{fallback}); len(got) != 0 || e.Dirty() {
+		t.Fatalf("unchanged condition: transitions %+v dirty %v", got, e.Dirty())
+	}
+	fallback.Data.RequestCount = 9
+	if got := e.Apply(engineT0.Add(2*time.Minute), KindFallback, []Condition{fallback}); len(got) != 0 || !e.Dirty() {
+		t.Fatalf("data change: transitions %+v dirty %v", got, e.Dirty())
+	}
+	got := e.Apply(engineT0.Add(3*time.Minute), KindFallback, nil)
+	requireTransitions(t, got, "fallback:claude/resolved")
+	if got[0].Data.RequestCount != 9 {
+		t.Fatalf("resolve should carry the latest data, got %+v", got[0].Data)
+	}
+}
+
+func TestEngineKindNotAppliedKeepsKeys(t *testing.T) {
+	e := NewEngine(State{})
+	e.Apply(engineT0, KindDown, []Condition{downCondition("a1")})
+	e.Apply(engineT0, KindCapacity, []Condition{capacityCondition(SeverityCritical, 0, 7)})
+
+	// Only capacity is applied; down keeps its key.
+	requireTransitions(t, e.Apply(engineT0.Add(time.Minute), KindCapacity, nil), "capacity:claude/resolved")
+	firing := e.Firing()
+	if len(firing) != 1 || firing[0].Key != "down:claude:a1" {
+		t.Fatalf("firing = %+v", firing)
+	}
+
+	// Conditions of another kind passed to Apply are ignored.
+	if got := e.Apply(engineT0.Add(2*time.Minute), KindCapacity, []Condition{downCondition("a2")}); len(got) != 0 {
+		t.Fatalf("foreign-kind condition gave %+v", got)
+	}
+}
+
+func TestEngineAdoptSilently(t *testing.T) {
+	e := NewEngine(State{})
+	e.AdoptSilently(engineT0, KindCapacity, []Condition{capacityCondition(SeverityCritical, 0, 7)})
+	e.AdoptSilently(engineT0, KindDown, []Condition{downCondition("a1"), downCondition("a2")})
+	if e.PendingCount() != 0 || len(e.History()) != 0 {
+		t.Fatalf("adoption queued pending %d history %d", e.PendingCount(), len(e.History()))
+	}
+	if len(e.Firing()) != 3 {
+		t.Fatalf("firing = %+v", e.Firing())
+	}
+	if got := e.Apply(engineT0.Add(time.Minute), KindCapacity, []Condition{capacityCondition(SeverityCritical, 0, 7)}); len(got) != 0 {
+		t.Fatalf("adopted condition re-fired: %+v", got)
+	}
+
+	// Adoption also drops keys that are no longer true, silently.
+	e.AdoptSilently(engineT0.Add(2*time.Minute), KindDown, []Condition{downCondition("a2")})
+	if e.PendingCount() != 0 || len(e.Firing()) != 2 {
+		t.Fatalf("after re-adoption pending %d firing %+v", e.PendingCount(), e.Firing())
+	}
+	for _, f := range e.Firing() {
+		if f.Key == "down:claude:a2" && f.FiredAtMS != engineT0.UnixMilli() {
+			t.Fatalf("re-adoption reset the first-fired time: %+v", f)
+		}
+	}
+}
+
+func TestEnginePendingBookkeeping(t *testing.T) {
+	e := NewEngine(State{})
+	e.Apply(engineT0, KindDown, []Condition{downCondition("a1")})
+	e.Apply(engineT0.Add(time.Minute), KindCapacity, []Condition{capacityCondition(SeverityWarning, 1, 7)})
+
+	pending := e.Pending()
+	if len(pending) != 2 || pending[0].Transition.Key != "down:claude:a1" || pending[1].Transition.Key != "capacity:claude" {
+		t.Fatalf("pending not oldest first: %+v", pending)
+	}
+
+	// The first send fails, the second succeeds.
+	if dropped := e.MarkFailed(engineT0.Add(2*time.Minute), pending[0].ID, "HTTP 502"); dropped {
+		t.Fatal("fresh pending must not be dropped")
+	}
+	e.MarkSent(pending[1].ID)
+	left := e.Pending()
+	if len(left) != 1 || left[0].ID != pending[0].ID || left[0].Attempts != 1 || left[0].LastError != "HTTP 502" {
+		t.Fatalf("pending after one failure = %+v", left)
+	}
+	history := e.History()
+	if !history[1].Sent || history[1].SendError != "" {
+		t.Fatalf("sent history = %+v", history[1])
+	}
+	if history[0].Sent || history[0].Failed || history[0].SendError != "HTTP 502" {
+		t.Fatalf("retrying history = %+v", history[0])
+	}
+
+	// A failure after 24 h drops it and marks it failed.
+	if dropped := e.MarkFailed(engineT0.Add(24*time.Hour), pending[0].ID, "HTTP 502"); !dropped {
+		t.Fatal("pending older than 24 h must be dropped")
+	}
+	if e.PendingCount() != 0 {
+		t.Fatalf("pending = %+v", e.Pending())
+	}
+	if h := e.History()[0]; !h.Failed || h.Sent || h.SendError != "HTTP 502" {
+		t.Fatalf("expired history = %+v", h)
+	}
+
+	// Unknown ids are ignored.
+	e.MarkSent(999)
+	if e.MarkFailed(engineT0, 999, "x") {
+		t.Fatal("unknown id reported as dropped")
+	}
+}
+
+func TestEngineExpirePending(t *testing.T) {
+	e := NewEngine(State{})
+	e.Apply(engineT0, KindDown, []Condition{downCondition("a1")})
+	e.Apply(engineT0.Add(time.Hour), KindDown, []Condition{downCondition("a1"), downCondition("a2")})
+
+	if expired := e.ExpirePending(engineT0.Add(24*time.Hour - time.Millisecond)); len(expired) != 0 {
+		t.Fatalf("expired too early: %+v", expired)
+	}
+	expired := e.ExpirePending(engineT0.Add(24 * time.Hour))
+	if len(expired) != 1 || expired[0].Transition.Key != "down:claude:a1" {
+		t.Fatalf("expired = %+v", expired)
+	}
+	if e.PendingCount() != 1 {
+		t.Fatalf("pending = %+v", e.Pending())
+	}
+	if h := e.History()[0]; !h.Failed || h.SendError != pendingExpiredError {
+		t.Fatalf("expired history = %+v", h)
+	}
+}
+
+func TestEngineHistoryCappedAt50(t *testing.T) {
+	e := NewEngine(State{})
+	for i := 0; i < 40; i++ {
+		at := engineT0.Add(time.Duration(i) * time.Minute)
+		e.Apply(at, KindDown, []Condition{downCondition(fmt.Sprintf("a%d", i))})
+		e.Apply(at.Add(time.Second), KindDown, nil)
+	}
+	history := e.History()
+	if len(history) != maxHistory {
+		t.Fatalf("history len = %d, want %d", len(history), maxHistory)
+	}
+	last := history[len(history)-1]
+	if last.Key != "down:claude:a39" || last.Transition != TransitionResolved {
+		t.Fatalf("newest history entry = %+v", last)
+	}
+	if first := history[0]; first.Key != "down:claude:a15" || first.Transition != TransitionFired {
+		t.Fatalf("oldest kept history entry = %+v", first)
+	}
+	// Restoring an oversized history trims it too.
+	state := e.Snapshot()
+	state.History = append(state.History, state.History...)
+	if got := len(NewEngine(state).History()); got != maxHistory {
+		t.Fatalf("restored history len = %d", got)
+	}
+}
+
+func TestEnginePendingCapped(t *testing.T) {
+	e := NewEngine(State{})
+	for i := 0; i < maxPending+5; i++ {
+		e.Apply(engineT0, KindDown, []Condition{downCondition(fmt.Sprintf("a%03d", i))})
+		e.Apply(engineT0, KindDown, nil)
+	}
+	if got := e.PendingCount(); got != maxPending {
+		t.Fatalf("pending = %d, want %d", got, maxPending)
+	}
+}
+
+func TestEngineStateJSONRoundTrip(t *testing.T) {
+	e := NewEngine(State{})
+	e.SetCPABaseURL("http://cpa.local:8317")
+	conditions := []Condition{capacityCondition(SeverityCritical, 0, 7)}
+	e.Apply(engineT0, KindCapacity, conditions)
+	e.Apply(engineT0, KindDown, []Condition{downCondition("a1")})
+	if err := e.SetDetectorState("down", map[string]int{"a1": 3}); err != nil {
+		t.Fatal(err)
+	}
+	pending := e.Pending()
+	e.MarkSent(pending[0].ID)
+
+	raw, err := json.Marshal(e.Snapshot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored State
+	if err := json.Unmarshal(raw, &restored); err != nil {
+		t.Fatal(err)
+	}
+	r := NewEngine(restored)
+
+	if got := r.Apply(engineT0.Add(time.Minute), KindCapacity, conditions); len(got) != 0 {
+		t.Fatalf("restored engine re-fired capacity: %+v", got)
+	}
+	if got := r.Apply(engineT0.Add(time.Minute), KindDown, []Condition{downCondition("a1")}); len(got) != 0 {
+		t.Fatalf("restored engine re-fired down: %+v", got)
+	}
+	if r.CPABaseURL() != "http://cpa.local:8317" {
+		t.Fatalf("base URL = %q", r.CPABaseURL())
+	}
+	if r.PendingCount() != 1 || r.Pending()[0].ID != pending[1].ID {
+		t.Fatalf("restored pending = %+v", r.Pending())
+	}
+	var down map[string]int
+	ok, err := r.DetectorState("down", &down)
+	if err != nil || !ok || down["a1"] != 3 {
+		t.Fatalf("detector state = %v %v %v", down, ok, err)
+	}
+	if ok, _ := r.DetectorState("fallback", &down); ok {
+		t.Fatal("missing detector state reported present")
+	}
+
+	// New ids never collide with restored ones.
+	r.Apply(engineT0.Add(2*time.Minute), KindDown, nil)
+	newest := r.Pending()[len(r.Pending())-1]
+	for _, h := range restored.History {
+		if h.ID == newest.ID {
+			t.Fatalf("id %d reused after restore", newest.ID)
+		}
+	}
+}
+
+func TestEngineDirtyTracking(t *testing.T) {
+	e := NewEngine(State{})
+	if e.Dirty() {
+		t.Fatal("new engine is dirty")
+	}
+	e.Apply(engineT0, KindCapacity, nil)
+	if e.Dirty() {
+		t.Fatal("empty apply made the engine dirty")
+	}
+	e.SetCPABaseURL("http://a")
+	if !e.Dirty() {
+		t.Fatal("base URL change not dirty")
+	}
+	e.ClearDirty()
+	e.SetCPABaseURL("http://a")
+	if err := e.SetDetectorState("down", map[string]int{"a": 1}); err != nil {
+		t.Fatal(err)
+	}
+	if !e.Dirty() {
+		t.Fatal("detector state change not dirty")
+	}
+	e.ClearDirty()
+	if err := e.SetDetectorState("down", map[string]int{"a": 1}); err != nil {
+		t.Fatal(err)
+	}
+	if e.Dirty() {
+		t.Fatal("identical detector state made the engine dirty")
+	}
+	if err := e.SetDetectorState("down", nil); err != nil {
+		t.Fatal(err)
+	}
+	if !e.Dirty() {
+		t.Fatal("removing detector state not dirty")
+	}
+}
