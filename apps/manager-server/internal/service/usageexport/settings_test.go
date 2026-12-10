@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -394,7 +396,7 @@ func TestLoadStateCorruptValueIsNoStatusYet(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a corrupt status must not be an error: %v", err)
 	}
-	if state != (storedState{}) {
+	if !reflect.DeepEqual(state, storedState{}) {
 		t.Fatalf("want an empty status, got %+v", state)
 	}
 	if !strings.Contains(logs.String(), "[usage-export]") {
@@ -405,12 +407,48 @@ func TestLoadStateCorruptValueIsNoStatusYet(t *testing.T) {
 func TestLoadStateMissingAndReadError(t *testing.T) {
 	ctx := context.Background()
 	state, err := loadState(ctx, &stateStore{})
-	if err != nil || state != (storedState{}) {
+	if err != nil || !reflect.DeepEqual(state, storedState{}) {
 		t.Fatalf("missing state: %+v err=%v", state, err)
 	}
 	boom := errors.New("disk gone")
 	if _, err := loadState(ctx, &stateStore{loadErr: boom}); !errors.Is(err, boom) {
 		t.Fatalf("a failed read must be returned: %v", err)
+	}
+}
+
+// TestLoadStateKeepsTheUsageFieldsOfDamagedAliasSyncFields damages only the
+// alias sync's fields: the usage fields, backfill_from above all, are kept,
+// and so is every fingerprint entry that still reads. The damaged fields are
+// logged without their content.
+func TestLoadStateKeepsTheUsageFieldsOfDamagedAliasSyncFields(t *testing.T) {
+	const fingerprint = "00ff.abcdef"
+	usage := `"last_error":"boom","backfill_from":"2026-12-09T03:00:00Z","backfill_until":"2026-12-09T05:00:00Z"`
+	for name, tc := range map[string]struct {
+		fields string
+		want   []string
+	}{
+		"a fingerprint entry":     {fields: `"admin_key_fingerprints":[true,"` + fingerprint + `"]`, want: []string{fingerprint}},
+		"the fingerprints":        {fields: `"admin_key_fingerprints":{"a":"` + fingerprint + `"}`},
+		"the alias sync result":   {fields: `"alias_sync":{"outcome":"ok","sent":"many"},"admin_key_fingerprints":["` + fingerprint + `"]`, want: []string{fingerprint}},
+		"an alias sync non-value": {fields: `"alias_sync":5,"admin_key_fingerprints":["` + fingerprint + `"]`, want: []string{fingerprint}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			logs := captureLogs(t)
+			got, err := loadState(context.Background(), &stateStore{data: []byte(`{` + tc.fields + `,` + usage + `}`)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.LastError != "boom" || got.BackfillFrom == nil || *got.BackfillFrom != "2026-12-09T03:00:00Z" ||
+				got.BackfillUntil == nil || *got.BackfillUntil != "2026-12-09T05:00:00Z" {
+				t.Fatalf("state = %+v, want the usage fields kept", got)
+			}
+			if got.AliasSync != nil || !slices.Equal(got.AdminKeyFingerprints, tc.want) {
+				t.Fatalf("alias_sync = %+v, fingerprints = %v; want no alias sync result and fingerprints %v", got.AliasSync, got.AdminKeyFingerprints, tc.want)
+			}
+			if !strings.Contains(logs.String(), "[usage-export]") || strings.Contains(logs.String(), fingerprint) {
+				t.Fatalf("logs = %q, want the damage logged without the fingerprint", logs.String())
+			}
+		})
 	}
 }
 

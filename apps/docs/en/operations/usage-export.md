@@ -29,7 +29,7 @@ After the usage uploads, every run also sends the **key aliases**, the names Man
 
 It also sends the key hashes of keys it knows but sends no alias for. Aliases that could be a credential are never sent; see [Key Aliases](#key-aliases).
 
-The rows and the aliases go only to the receiver URL configured on the page. Every request to the receiver, including the position lookup and the alias list, carries the service key entered for that receiver as `Authorization: Bearer <key>`. Nothing else leaves Manager Server, and the admin key is never involved.
+The rows and the aliases go only to the receiver URL configured on the page. Every request to the receiver, including the position lookup and the alias list, carries the service key entered for that receiver as `Authorization: Bearer <key>`. Nothing else leaves Manager Server. The admin key is never sent as a credential, and an alias that holds it is dropped; see [Credential Filter](#credential-filter).
 
 ## Settings
 
@@ -96,20 +96,21 @@ Every run, scheduled or manual, ends by sending the complete alias list of its s
 
 An alias is a free text field, so someone may have pasted a key into it. Before sending, Manager Server drops every alias that could be a credential or that the receiver would refuse:
 
-- an alias that equals or contains a configured client API key;
+- an alias that equals or contains a configured client API key, the CPA Management Key or the receiver service key (the alias sync never sends the hashes of these two keys, also not when one of them is configured as a client key too: the alias of such a key is dropped);
+- an alias that contains the Manager admin key. Manager Server stores the admin key only as a salted hash, so it checks every part of every alias against that hash; the admin key given in the configuration (`CPA_MANAGER_ADMIN_KEY` or its file, see [Admin Key](./configuration.md#admin-key)) is also looked for directly. Once a client API key, a part of an alias or the admin key of the configuration turns out to be the admin key, Manager Server treats the key like the Management Key above: its hash is never sent, and the alias of that key is dropped. Manager Server remembers that this hash is the admin key's, as a salted fingerprint rather than the hash itself, so the hash stays unsent after the key is removed from CPA's client list or from the configuration, also when the key gets its alias only later. A [Reset Admin Key](./reset-admin-key.md) keeps the remembered fingerprints: a key that once was the admin key stays unsent, also after a reset to another key: its hash is not sent, and an alias that contains the key is dropped, because every part of every alias is also checked against the remembered fingerprints. The CPA Management Key and the receiver service key are stored encrypted with `data.key` and may still work after an admin key reset or a move to another CPA or receiver, and a plain fingerprint would let a copy of the database test guesses of them. So when one of them is the admin key, its fingerprint is encrypted with `data.key` as well: it is remembered like any other admin key, while a copy of the database without `data.key` cannot test guesses of it;
 - an alias that is itself a key whose hash Manager Server knows;
 - an alias that looks like a token: a known secret format such as `sk-…`, `sk-ant-…`, `ghp_…` or `AIza…`, or any run of 32 or more letters, digits, `-` and `_` (a pasted key hash included);
 - an empty alias, an alias longer than 120 characters as the receiver counts them (UTF-16 code units, so some emoji count twice), an invalid key hash or a missing change time.
 
 Dropped aliases are counted as **filtered**. Their key hashes are sent without a name, together with the hashes of configured keys that have no alias.
 
-The first rule needs the list of configured client API keys, which Manager Server reads from CPA (`GET /v0/management/api-keys`) over the CPA connection it uses (the one from the environment variables, or else the one saved in setup or the panel). **Without that list nothing is sent**: when no CPA connection is configured, CPA cannot be reached or rejects the Management Key, or its answer has no `api-keys` list, the alias sync is skipped with `client_keys_unavailable`, because the aliases cannot be checked. An empty key list is valid.
+The first rule needs the list of configured client API keys, which Manager Server reads from CPA (`GET /v0/management/api-keys`) over the CPA connection it uses (the one from the environment variables, or else the one saved in setup or the panel). **Without that list nothing is sent**: when no CPA connection is configured, CPA cannot be reached, rejects the Management Key or answers with a redirect, or its answer has no `api-keys` list, the alias sync is skipped with `client_keys_unavailable`, because the aliases cannot be checked. An empty key list (`"api-keys": []`) is valid. CPA, however, may answer `"api-keys": null` when it has no client keys, for example after the whole list was replaced with an empty one: that answer is not read as an empty list, so every alias sync is skipped with `client_keys_unavailable`, and the receiver keeps the aliases it last received until a client key is configured again.
 
 Nothing is sent either when more than 1000 aliases pass the filter or the request would be larger than 1 MiB: a partial list would delete the rest at the receiver.
 
 ### Alias Sync Status
 
-The alias step is best effort and kept apart from the usage export. Its failure does not fail the run, does not set **Last error**, and does not move **Last success**, the receiver's position or a capped catch-up. It uses the same service key, timeout, redirect refusal and `429`/`503` retries as the usage uploads, so retries can lengthen a run by a few minutes; **Last finished run** includes the alias step. When the run is stopped, the receiver URL, service key or source name is missing, or the position request fails (the URL may not be the receiver at all, so it is sent no aliases), no alias sync runs and the previous result stays.
+The alias step is best effort and kept apart from the usage export. Its failure does not fail the run, does not set **Last error**, and does not move **Last success**, the receiver's position or a capped catch-up. It uses the same service key, timeout, redirect refusal and `429`/`503` retries as the usage uploads, so retries can lengthen a run by a few minutes; **Last finished run** includes the alias step. When the run is stopped, the receiver URL, service key or source name is missing, or the position request fails or, on a run without a start hour (every scheduled run, and a manual run with the start hour left blank), answers a `latestBucket` text that is not an hour (the URL may not be the receiver at all, so it is sent no aliases), or when the receiver URL, service key or source name was saved anew while the run read the aliases (the aliases are filtered with the service key the run started with), no alias sync runs and the previous result stays.
 
 The status API reports the last alias sync as `alias_sync`, for example:
 
@@ -128,7 +129,7 @@ The status API reports the last alias sync as `alias_sync`, for example:
 }
 ```
 
-`sent` and `filtered` count aliases on this side; `stored`, `removed` and `rejected` are the receiver's answer. The status never contains an alias, a key hash or the receiver's error text. It belongs to the receiver URL and source name it was sent to: after either one changes, `alias_sync` is `null` until the next run, and a result of a run during which they changed is not recorded. Each alias sync also writes one `[usage-export] alias sync:` line with the outcome, the code and the counts to the Manager Server log.
+`sent` and `filtered` count aliases on this side; `stored`, `removed` and `rejected` are the receiver's answer. The status never contains an alias, a key hash or the receiver's error text. It belongs to the receiver URL and source name it was sent to: after either one changes, `alias_sync` is `null` until the next run, and a result of a run during which they changed is not recorded. If the settings are saved while the alias sync reads the aliases and the client keys, that run sends no alias snapshot; the next run sends it. Each alias sync also writes one `[usage-export] alias sync:` line with the outcome, the code and the counts to the Manager Server log.
 
 | Outcome   | Meaning                                                                                                                  |
 | --------- | ------------------------------------------------------------------------------------------------------------------------ |
@@ -150,7 +151,7 @@ The status API reports the last alias sync as `alias_sync`, for example:
 | `too_many_aliases`        | `skipped` | More than 1000 aliases passed the filter.                                                                  |
 | `body_too_large`          | `skipped` | The request would be larger than 1 MiB.                                                                    |
 | `client_keys_unavailable` | `skipped` | The client key list could not be read from CPA, so the aliases could not be checked.                       |
-| `aliases_unavailable`     | `skipped` | The local alias table could not be read.                                                                   |
+| `aliases_unavailable`     | `skipped` | The local alias table, the admin credential or the stored export status could not be read.                 |
 
 ## Manual Run
 

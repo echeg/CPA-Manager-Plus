@@ -688,6 +688,22 @@ describe('useUsageAnalytics request orchestration', () => {
       expect(routingLabel()).toBeUndefined();
       await answer(2, 'Server B renamed');
       expect(routingLabel()).toMatch(/^Server B renamed · /);
+
+      // Returning to a server before the other one answers does not reuse
+      // the answer of the earlier visit: it waits for its own.
+      await act(async () => {
+        useAuthStore.setState({ apiBase: 'https://cpa-a.example' });
+      });
+      expect(get).toHaveBeenCalledTimes(4);
+      await act(async () => {
+        useAuthStore.setState({ apiBase: 'https://cpa-b.example' });
+      });
+      expect(get).toHaveBeenCalledTimes(5);
+      expect(routingLabel()).toBeUndefined();
+      await answer(3, 'Server A');
+      expect(routingLabel()).toBeUndefined();
+      await answer(4, 'Server B again');
+      expect(routingLabel()).toMatch(/^Server B again · /);
     } finally {
       get.mockRestore();
       useAuthStore.setState(initialAuth, true);

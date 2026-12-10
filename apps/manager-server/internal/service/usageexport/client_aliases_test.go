@@ -347,6 +347,28 @@ func TestPutAliasesCancellation(t *testing.T) {
 		}
 	})
 
+	// A cancelled run is reported as cancelled, not as a local size-limit
+	// outcome the caller would record over the previous alias_sync.
+	t.Run("before a local limit check", func(t *testing.T) {
+		srv, capture := newAliasServer(t, http.StatusOK, aliasOKAnswer)
+		c, _ := newTestClient(t, srv, testServiceKey)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		for name, request := range map[string]aliasRequest{
+			"too many aliases": {GeneratedAt: testAliasAt, Aliases: aliasEntries(maxAliasEntries + 1)},
+			"body too large":   requestOfSize(t, c, maxAliasBodyBytes+1),
+		} {
+			_, code, err := c.putAliases(ctx, request)
+			if !errors.Is(err, context.Canceled) || code != "" {
+				t.Fatalf("%s: code = %q, err = %v, want the cancellation", name, code, err)
+			}
+		}
+		if capture.hits.Load() != 0 {
+			t.Fatalf("hits = %d", capture.hits.Load())
+		}
+	})
+
 	t.Run("during the request", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()

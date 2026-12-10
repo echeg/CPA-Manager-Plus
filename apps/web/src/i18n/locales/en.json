@@ -59,7 +59,7 @@
   },
   "usage_export": {
     "title": "Usage export",
-    "description": "Sends the hourly usage of every client API key (calls, tokens, estimated cost per model) to an external billing receiver.",
+    "description": "Sends the hourly usage of every client API key (calls, tokens, estimated cost per model) and the key aliases, also those of keys no longer configured, to an external billing receiver.",
     "link_description": "Send hourly usage of client API keys to an external billing receiver.",
     "open": "Configure",
     "unavailable": "Usage export requires a Manager Server.",

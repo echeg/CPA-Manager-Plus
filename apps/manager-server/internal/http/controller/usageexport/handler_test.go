@@ -123,8 +123,8 @@ func newFixture(t *testing.T) *fixture {
 	st := testutil.NewStore(t, cfg)
 	analytics := newGatedAnalytics()
 	// Wired as in app.Context, with the client keys of CPA stubbed.
-	service := usageexportsvc.New(st.Settings, analytics).WithAliasSync(st, func(context.Context) ([]string, error) {
-		return []string{fixtureClientKey}, nil
+	service := usageexportsvc.New(st.Settings, analytics).WithAliasSync(st, func(context.Context) (usageexportsvc.CPAKeys, error) {
+		return usageexportsvc.CPAKeys{ClientKeys: []string{fixtureClientKey}, ManagementKey: "fixture-management-key"}, nil
 	})
 	t.Cleanup(func() {
 		analytics.open()

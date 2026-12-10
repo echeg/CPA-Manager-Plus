@@ -59,7 +59,7 @@
   },
   "usage_export": {
     "title": "用量匯出",
-    "description": "將每個用戶端 API 金鑰的每小時用量（呼叫次數、Token、按模型估算的費用）傳送到外部計費接收端。",
+    "description": "將每個用戶端 API 金鑰的每小時用量（呼叫次數、Token、按模型估算的費用）以及金鑰別名（包括已不再設定的金鑰的別名）傳送到外部計費接收端。",
     "link_description": "將用戶端 API 金鑰的每小時用量傳送到外部計費接收端。",
     "open": "設定",
     "unavailable": "用量匯出需要 Manager Server。",

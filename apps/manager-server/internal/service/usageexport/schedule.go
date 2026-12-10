@@ -204,6 +204,8 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 	if err != nil {
 		return Status{}, fmt.Errorf("loading the usage export status: %w", err)
 	}
+	// The admin key fingerprints are never shown.
+	state.AdminKeyFingerprints = nil
 	// The pending backfill as of now, so the page never offers a start hour
 	// the receiver has meanwhile aged out.
 	// A gap that is lost entirely is not offered at all.

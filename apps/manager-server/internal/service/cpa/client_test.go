@@ -3,6 +3,7 @@ package cpa
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -250,5 +251,43 @@ func TestFetchClientKeysErrorDoesNotEchoKeys(t *testing.T) {
 func TestFetchClientKeysEmptyBaseURL(t *testing.T) {
 	if _, err := FetchClientKeys(context.Background(), "  ", "mgmt"); err == nil {
 		t.Fatal("expected an error for an empty base URL")
+	}
+}
+
+// TestFetchClientKeysRefusesRedirects redirects the api-keys request to
+// another server, which would answer a valid key list: the strict read fails
+// before following it, so the target never sees the Management Key and its
+// list is never used.
+func TestFetchClientKeysRefusesRedirects(t *testing.T) {
+	var targetHits int
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"api-keys":["other-key"]}`))
+	}))
+	t.Cleanup(target.Close)
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+r.URL.Path, http.StatusFound)
+	}))
+	t.Cleanup(origin.Close)
+
+	keys, err := FetchClientKeys(context.Background(), origin.URL, "mgmt")
+	if err == nil {
+		t.Fatalf("keys = %v, want an error for a redirect", keys)
+	}
+	if !errors.Is(err, errAPIKeysRedirected) {
+		t.Fatalf("err = %v, want the redirect refusal", err)
+	}
+	if targetHits != 0 {
+		t.Fatalf("the redirect target was requested %d times", targetHits)
+	}
+	if strings.Contains(err.Error(), "mgmt") {
+		t.Fatalf("error echoes the management key: %v", err)
+	}
+
+	// The lenient read keeps following redirects (model price discovery).
+	lenient, err := FetchAPIKeys(context.Background(), origin.URL, "mgmt")
+	if err != nil || !reflect.DeepEqual(lenient, []string{"other-key"}) {
+		t.Fatalf("FetchAPIKeys = %v, %v, want the redirect followed", lenient, err)
 	}
 }

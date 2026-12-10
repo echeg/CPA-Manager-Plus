@@ -116,6 +116,13 @@ type storedState struct {
 	// independent of the usage fields above: an alias result never changes
 	// them, and the usage outcome never changes it.
 	AliasSync *AliasSyncStatus `json:"alias_sync"`
+	// AdminKeyFingerprints remember the key hashes the alias sync found to
+	// be the admin key's (aliasSnapshot.AdminKeyHashes), so they stay unsent
+	// after the key leaves CPA's client list. Each is a salted fingerprint
+	// (newAdminKeyFingerprint), never the hash itself; a reset of the admin
+	// key keeps them. The one of the Management Key or the service key is
+	// sealed with the data key (newFingerprints). Status never returns them.
+	AdminKeyFingerprints []string `json:"admin_key_fingerprints,omitempty"`
 }
 
 // backfillGap is a range of hours a capped catch-up left unsent.
@@ -245,7 +252,13 @@ type Status struct {
 
 // loadState reads the stored status. A value that cannot be parsed is logged
 // and treated as "no status yet" so a damaged row never breaks the page or the
-// next run, which overwrites it. Only a failed read is returned as an error.
+// next run, which overwrites it. The alias sync's fields are read on their
+// own: damage confined to one of them costs only that field, never the usage
+// fields, whose backfill_from is the only record of hours still owed. The
+// admin key fingerprints that can still be read are kept, each one alone:
+// damage elsewhere, or in another entry, must not let the alias sync send a
+// hash it remembered, nor the next write erase it. Only a failed read is
+// returned as an error.
 func loadState(ctx context.Context, store settingsStore) (storedState, error) {
 	data, err := store.LoadUsageExportState(ctx)
 	if err != nil {
@@ -254,10 +267,55 @@ func loadState(ctx context.Context, store settingsStore) (storedState, error) {
 	if len(data) == 0 {
 		return storedState{}, nil
 	}
-	var state storedState
-	if err := json.Unmarshal(data, &state); err != nil {
-		log.Printf("[usage-export] ignoring an unreadable stored status: %v", err)
-		return storedState{}, nil
+	// The usage fields: the outer fields hide the embedded alias sync ones,
+	// so damage there does not fail this decode.
+	var usage struct {
+		storedState
+		AliasSync            json.RawMessage `json:"alias_sync"`
+		AdminKeyFingerprints json.RawMessage `json:"admin_key_fingerprints"`
 	}
+	state := storedState{}
+	if err := json.Unmarshal(data, &usage); err != nil {
+		log.Printf("[usage-export] ignoring an unreadable stored status, except the alias sync fields that still read: %v", err)
+	} else {
+		state = usage.storedState
+	}
+	// The alias sync's fields, in a pass of their own: a usage field that
+	// fails to decode can stop the first pass before them.
+	var aliasFields struct {
+		AliasSync            json.RawMessage `json:"alias_sync"`
+		AdminKeyFingerprints json.RawMessage `json:"admin_key_fingerprints"`
+	}
+	if json.Unmarshal(data, &aliasFields) != nil {
+		return state, nil
+	}
+	if len(aliasFields.AliasSync) > 0 && json.Unmarshal(aliasFields.AliasSync, &state.AliasSync) != nil {
+		log.Printf("[usage-export] ignoring the unreadable alias sync result of the stored status")
+		state.AliasSync = nil
+	}
+	state.AdminKeyFingerprints = decodeFingerprints(aliasFields.AdminKeyFingerprints)
 	return state, nil
+}
+
+// decodeFingerprints reads the stored admin key fingerprints, keeping every
+// entry that is a non-empty string. The entries' text is never logged.
+func decodeFingerprints(raw json.RawMessage) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var entries []json.RawMessage
+	if json.Unmarshal(raw, &entries) != nil {
+		log.Printf("[usage-export] ignoring the unreadable admin key fingerprints of the stored status")
+		return nil
+	}
+	var fingerprints []string
+	for _, entry := range entries {
+		var fingerprint string
+		if json.Unmarshal(entry, &fingerprint) != nil || fingerprint == "" {
+			log.Printf("[usage-export] ignoring an unreadable admin key fingerprint of the stored status")
+			continue
+		}
+		fingerprints = append(fingerprints, fingerprint)
+	}
+	return fingerprints
 }

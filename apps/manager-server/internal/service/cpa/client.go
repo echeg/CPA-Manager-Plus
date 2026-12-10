@@ -198,7 +198,7 @@ func readStringField(raw map[string]any, keys ...string) string {
 }
 
 func FetchAPIKeys(ctx context.Context, baseURL string, managementKey string) ([]string, error) {
-	res, err := requestAPIKeys(ctx, baseURL, managementKey)
+	res, err := requestAPIKeys(ctx, baseURL, managementKey, false)
 	if err != nil {
 		return nil, err
 	}
@@ -216,13 +216,18 @@ func FetchAPIKeys(ctx context.Context, baseURL string, managementKey string) ([]
 // maxClientKeysBody bounds the api-keys answer read by FetchClientKeys.
 const maxClientKeysBody = 8 << 20
 
+// errAPIKeysRedirected fails a strict api-keys read that met a redirect.
+var errAPIKeysRedirected = errors.New("management API api-keys request was redirected")
+
 // FetchClientKeys reads the configured client keys like FetchAPIKeys, but
 // strictly: the answer must be exactly one JSON object whose "api-keys" member
 // is present, not null, and an array of strings. Anything else is an error, so
 // a caller never mistakes a broken answer for "no keys configured". An
-// explicit empty array returns an empty slice. Errors never carry key text.
+// explicit empty array returns an empty slice. A redirect is refused before it
+// is followed, so the Management Key goes to no other address and no other
+// server's answer is read as the key list. Errors never carry key text.
 func FetchClientKeys(ctx context.Context, baseURL string, managementKey string) ([]string, error) {
-	res, err := requestAPIKeys(ctx, baseURL, managementKey)
+	res, err := requestAPIKeys(ctx, baseURL, managementKey, true)
 	if err != nil {
 		return nil, err
 	}
@@ -269,8 +274,9 @@ func FetchClientKeys(ctx context.Context, baseURL string, managementKey string) 
 }
 
 // requestAPIKeys sends GET /v0/management/api-keys and returns the response
-// of a 2xx answer; the caller closes its body.
-func requestAPIKeys(ctx context.Context, baseURL string, managementKey string) (*http.Response, error) {
+// of a 2xx answer; the caller closes its body. With refuseRedirects a redirect
+// fails the request instead of being followed.
+func requestAPIKeys(ctx context.Context, baseURL string, managementKey string, refuseRedirects bool) (*http.Response, error) {
 	normalizedURL := NormalizeBaseURL(baseURL)
 	if normalizedURL == "" {
 		return nil, errors.New("CPA base URL cannot be empty")
@@ -281,6 +287,9 @@ func requestAPIKeys(ctx context.Context, baseURL string, managementKey string) (
 	}
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(managementKey))
 	client := &http.Client{Timeout: 30 * time.Second}
+	if refuseRedirects {
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return errAPIKeysRedirected }
+	}
 	res, err := client.Do(req)
 	if err != nil {
 		return nil, err

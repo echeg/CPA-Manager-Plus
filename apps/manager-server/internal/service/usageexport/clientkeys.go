@@ -16,29 +16,40 @@ type setupResolver interface {
 	ResolveSetup(ctx context.Context) (appmodel.Setup, bool, error)
 }
 
+// CPAKeys is what the alias sync's credential filter reads from CPA.
+type CPAKeys struct {
+	// ClientKeys are the configured raw client keys.
+	ClientKeys []string
+	// ManagementKey is the CPA Management Key the client keys were read
+	// with. An alias that contains it is filtered too, but unlike a client
+	// key its hash is never sent.
+	ManagementKey string
+}
+
 // ClientKeysFromSetup returns a reader of the configured raw client keys that
 // resolves the CPA connection on every call and reads the key list strictly
 // (cpa.FetchClientKeys). A missing or incomplete setup is an error, so the
 // alias sync never sends a snapshot without the "contains a raw key" filter.
-func ClientKeysFromSetup(resolver setupResolver) func(context.Context) ([]string, error) {
-	return func(ctx context.Context) ([]string, error) {
+func ClientKeysFromSetup(resolver setupResolver) func(context.Context) (CPAKeys, error) {
+	return func(ctx context.Context) (CPAKeys, error) {
 		setup, ok, err := resolver.ResolveSetup(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("resolve CPA setup: %w", err)
+			return CPAKeys{}, fmt.Errorf("resolve CPA setup: %w", err)
 		}
 		if !ok {
-			return nil, errors.New("CPA setup is not configured")
+			return CPAKeys{}, errors.New("CPA setup is not configured")
 		}
 		if strings.TrimSpace(setup.CPAUpstreamURL) == "" {
-			return nil, errors.New("CPA base URL is not configured")
+			return CPAKeys{}, errors.New("CPA base URL is not configured")
 		}
-		if strings.TrimSpace(setup.ManagementKey) == "" {
-			return nil, errors.New("CPA management key is not configured")
+		managementKey := strings.TrimSpace(setup.ManagementKey)
+		if managementKey == "" {
+			return CPAKeys{}, errors.New("CPA management key is not configured")
 		}
 		keys, err := cpa.FetchClientKeys(ctx, setup.CPAUpstreamURL, setup.ManagementKey)
 		if err != nil {
-			return nil, fmt.Errorf("read CPA client keys: %w", err)
+			return CPAKeys{}, fmt.Errorf("read CPA client keys: %w", err)
 		}
-		return keys, nil
+		return CPAKeys{ClientKeys: keys, ManagementKey: managementKey}, nil
 	}
 }

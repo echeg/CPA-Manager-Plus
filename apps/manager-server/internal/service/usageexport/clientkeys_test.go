@@ -46,15 +46,18 @@ func fakeCPA(t *testing.T, status int, body string) (*httptest.Server, *atomic.I
 func TestClientKeysFromSetupSuccess(t *testing.T) {
 	server, calls := fakeCPA(t, http.StatusOK, `{"api-keys":[" key-b ","key-a","key-b"]}`)
 	read := ClientKeysFromSetup(fakeSetupResolver{
-		setup: appmodel.Setup{CPAUpstreamURL: server.URL, ManagementKey: "mgmt-key"},
+		setup: appmodel.Setup{CPAUpstreamURL: server.URL, ManagementKey: " mgmt-key "},
 		ok:    true,
 	})
 	keys, err := read(context.Background())
 	if err != nil {
 		t.Fatalf("read client keys: %v", err)
 	}
-	if want := []string{"key-b", "key-a"}; !slices.Equal(keys, want) {
-		t.Fatalf("keys = %v, want %v", keys, want)
+	if want := []string{"key-b", "key-a"}; !slices.Equal(keys.ClientKeys, want) {
+		t.Fatalf("keys = %v, want %v", keys.ClientKeys, want)
+	}
+	if keys.ManagementKey != "mgmt-key" {
+		t.Fatalf("management key = %q, want the trimmed key it read with", keys.ManagementKey)
 	}
 	if calls.Load() != 1 {
 		t.Fatalf("CPA requests = %d, want 1", calls.Load())
@@ -71,8 +74,8 @@ func TestClientKeysFromSetupExplicitEmptyList(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read client keys: %v", err)
 	}
-	if keys == nil || len(keys) != 0 {
-		t.Fatalf("keys = %#v, want an empty non-nil slice", keys)
+	if keys.ClientKeys == nil || len(keys.ClientKeys) != 0 {
+		t.Fatalf("keys = %#v, want an empty non-nil slice", keys.ClientKeys)
 	}
 }
 
@@ -152,8 +155,8 @@ func TestClientKeysFromSetupErrors(t *testing.T) {
 			if err == nil {
 				t.Fatalf("keys = %v, want an error", keys)
 			}
-			if keys != nil {
-				t.Fatalf("keys = %v, want nil on error", keys)
+			if keys.ClientKeys != nil || keys.ManagementKey != "" {
+				t.Fatalf("keys = %+v, want none on error", keys)
 			}
 			if tc.wantIs != nil && !errors.Is(err, tc.wantIs) {
 				t.Fatalf("err = %v, want it to wrap %v", err, tc.wantIs)

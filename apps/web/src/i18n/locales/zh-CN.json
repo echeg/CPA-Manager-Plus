@@ -59,7 +59,7 @@
   },
   "usage_export": {
     "title": "用量导出",
-    "description": "将每个客户端 API 密钥的每小时用量（调用次数、Token、按模型估算的费用）发送到外部计费接收端。",
+    "description": "将每个客户端 API 密钥的每小时用量（调用次数、Token、按模型估算的费用）以及密钥别名（包括已不再配置的密钥的别名）发送到外部计费接收端。",
     "link_description": "将客户端 API 密钥的每小时用量发送到外部计费接收端。",
     "open": "配置",
     "unavailable": "用量导出需要 Manager Server。",

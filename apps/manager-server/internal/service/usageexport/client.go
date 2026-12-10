@@ -631,8 +631,12 @@ type aliasResult struct {
 // `error`/`details`, which may echo an alias or a hash, so it is never
 // returned. The returned error is only the run's cancellation (ctx.Err()),
 // with no code. A snapshot over the receiver's limits is refused without a
-// request, since a partial one would delete the rest on the receiver.
+// request, since a partial one would delete the rest on the receiver; a
+// cancelled run is reported as cancelled before that local check.
 func (c *receiverClient) putAliases(ctx context.Context, request aliasRequest) (aliasResult, aliasSyncCode, error) {
+	if err := ctx.Err(); err != nil {
+		return aliasResult{}, "", err
+	}
 	if len(request.Aliases) > maxAliasEntries {
 		return aliasResult{}, aliasCodeTooManyAliases, nil
 	}

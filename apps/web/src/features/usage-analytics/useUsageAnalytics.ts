@@ -156,10 +156,15 @@ export function useUsageAnalytics() {
   const managementKey = useAuthStore((state) => state.managementKey);
   // The routing keys are kept with the request they answer, so a change of
   // server, key or refresh shows none until its own answer arrives, without
-  // a synchronous reset inside the effect.
-  const routingRequest = `${apiBase}\n${managementKey}\n${refreshGeneration}`;
+  // a synchronous reset inside the effect. The request is an object compared
+  // by identity: every change makes a new one, so returning to an earlier
+  // server and key does not reuse the answer of its earlier visit.
+  const routingRequest = useMemo(
+    () => ({ apiBase, managementKey, refreshGeneration }),
+    [apiBase, managementKey, refreshGeneration]
+  );
   const [routingAnswer, setRoutingAnswer] = useState<{
-    request: string;
+    request: typeof routingRequest;
     keys: ApiCredentials;
   } | null>(null);
   const routingKeys = routingAnswer?.request === routingRequest ? routingAnswer.keys : null;

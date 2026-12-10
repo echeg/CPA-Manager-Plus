@@ -60,7 +60,7 @@ func TestRecordRunStoresTheAliasSyncStatus(t *testing.T) {
 	svc := newAliasStatusService(st)
 	alias := aliasStatusFixture(AliasOutcomeWarning, string(aliasCodeNotSupported), runNow)
 
-	if err := svc.recordRun(context.Background(), aliasTestSettings(), RunSummary{Trigger: TriggerSchedule}, nil, false, "", nil, alias); err != nil {
+	if err := svc.recordRun(context.Background(), aliasTestSettings(), RunSummary{Trigger: TriggerSchedule}, nil, false, "", nil, runNow, alias); err != nil {
 		t.Fatalf("recordRun: %v", err)
 	}
 	got := loadStatus(t, st).AliasSync
@@ -92,7 +92,7 @@ func TestRecordRunWithoutAliasResultKeepsThePreviousOne(t *testing.T) {
 	st := &stateStore{data: seededAliasState(t, previous), settings: aliasTestSettings()}
 	svc := newAliasStatusService(st)
 
-	if err := svc.recordRun(context.Background(), aliasTestSettings(), RunSummary{Trigger: TriggerSchedule}, nil, true, "receiver down", nil, nil); err != nil {
+	if err := svc.recordRun(context.Background(), aliasTestSettings(), RunSummary{Trigger: TriggerSchedule}, nil, true, "receiver down", nil, runNow, nil); err != nil {
 		t.Fatalf("recordRun: %v", err)
 	}
 	state := loadStatus(t, st)
@@ -121,7 +121,7 @@ func TestRecordRunDropsAnAliasResultOfAChangedReceiver(t *testing.T) {
 			svc := newAliasStatusService(st)
 			fresh := aliasStatusFixture(AliasOutcomeStale, "", runNow)
 
-			if err := svc.recordRun(context.Background(), aliasTestSettings(), RunSummary{Trigger: TriggerSchedule}, nil, false, "", nil, fresh); err != nil {
+			if err := svc.recordRun(context.Background(), aliasTestSettings(), RunSummary{Trigger: TriggerSchedule}, nil, false, "", nil, runNow, fresh); err != nil {
 				t.Fatalf("recordRun: %v", err)
 			}
 			state := loadStatus(t, st)
@@ -144,7 +144,7 @@ func TestRecordRunAcceptsAnEquivalentReceiverURL(t *testing.T) {
 	svc := newAliasStatusService(st)
 	alias := aliasStatusFixture(AliasOutcomeOK, "", runNow)
 
-	if err := svc.recordRun(context.Background(), settings, RunSummary{}, nil, false, "", nil, alias); err != nil {
+	if err := svc.recordRun(context.Background(), settings, RunSummary{}, nil, false, "", nil, runNow, alias); err != nil {
 		t.Fatalf("recordRun: %v", err)
 	}
 	if got := loadStatus(t, st).AliasSync; got == nil {
@@ -172,7 +172,7 @@ func TestRecordRunAliasResultLeavesUsageFieldsAlone(t *testing.T) {
 			if failed {
 				errText = "receiver answered 500"
 			}
-			if err := svc.recordRun(context.Background(), aliasTestSettings(), summary, gap, failed, errText, nil, alias); err != nil {
+			if err := svc.recordRun(context.Background(), aliasTestSettings(), summary, gap, failed, errText, nil, runNow, alias); err != nil {
 				t.Fatalf("recordRun: %v", err)
 			}
 			return loadStatus(t, st)
