@@ -145,9 +145,9 @@
 - [x] run `go test ./...` in `apps/manager-server` - must pass before task 5
 
 ### Task 5: Update the test receivers for the alias endpoint
-- [ ] extend `fakeReceiver` in `service_test.go` to serve `aliasPath` (record method, body and order of every request; configurable status and answer) and the controller test receiver in `handler_test.go` to answer the alias path
-- [ ] write a test that the fake receiver records the alias request and its configured answer
-- [ ] run `go test ./...` in `apps/manager-server` - the existing suite passes unchanged apart from the receivers - must pass before task 6
+- [x] extend `fakeReceiver` in `service_test.go` to serve `aliasPath` (record method, body and order of every request; configurable status and answer) and the controller test receiver in `handler_test.go` to answer the alias path
+- [x] write a test that the fake receiver records the alias request and its configured answer
+- [x] run `go test ./...` in `apps/manager-server` - the existing suite passes unchanged apart from the receivers - must pass before task 6
 
 ### Task 6: Run the alias sync after the usage uploads
 - [ ] add `aliasSource` (`LoadAPIKeyAliases(ctx) ([]appmodel.APIKeyAlias, error)`), the fields `aliases` and `clientKeys`, and `func (s *Service) WithAliasSync(aliases aliasSource, clientKeys func(context.Context) ([]string, error)) *Service`; without them no alias sync runs

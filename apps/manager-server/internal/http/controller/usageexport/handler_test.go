@@ -50,12 +50,28 @@ func (g *gatedAnalytics) Analytics(ctx context.Context, _ monitoring.Request) (m
 
 func (g *gatedAnalytics) open() { g.once.Do(func() { close(g.release) }) }
 
+// receiverAliasPath is the receiver's alias endpoint.
+const receiverAliasPath = "/api/service/gateway-key-aliases"
+
 // newReceiver is a receiver with no cursor that acknowledges every upload and
-// answers its checkpoint as the cursor, as the real receiver does.
+// answers its checkpoint as the cursor, as the real receiver does. An alias
+// snapshot is answered as fully stored.
 func newReceiver(t *testing.T) *httptest.Server {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == receiverAliasPath {
+			if r.Method != http.MethodPut {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			var snapshot struct {
+				Aliases []json.RawMessage `json:"aliases"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&snapshot)
+			_ = json.NewEncoder(w).Encode(map[string]any{"stored": len(snapshot.Aliases), "removed": 0, "rejected": 0, "stale": false})
+			return
+		}
 		if r.Method == http.MethodGet {
 			_ = json.NewEncoder(w).Encode(map[string]any{"source": r.URL.Query().Get("source"), "latestBucket": nil, "lastUploadAt": nil})
 			return
@@ -559,5 +575,28 @@ func TestGetAnswersNullAliasSyncForAnOldStatus(t *testing.T) {
 	}
 	if decodeAnswer(t, res).Status.LastSuccessAt == nil {
 		t.Fatalf("the old status lost last_success_at: %s", res.Body.String())
+	}
+}
+
+func TestReceiverAnswersTheAliasPath(t *testing.T) {
+	receiver := newReceiver(t)
+	body := `{"source":"cpa-test","generatedAt":"2026-12-10T10:00:00.000Z","aliases":[{"keyHash":"` +
+		strings.Repeat("a", 64) + `","alias":"Team A","updatedAtMs":1}]}`
+	req, err := http.NewRequest(http.MethodPut, receiver.URL+receiverAliasPath, strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	res, err := receiver.Client().Do(req)
+	if err != nil {
+		t.Fatalf("put aliases: %v", err)
+	}
+	defer res.Body.Close()
+	var got map[string]any
+	if err := json.NewDecoder(res.Body).Decode(&got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if res.StatusCode != http.StatusOK || got["stored"] != float64(1) || got["removed"] != float64(0) ||
+		got["rejected"] != float64(0) || got["stale"] != false {
+		t.Fatalf("answer = %d %v", res.StatusCode, got)
 	}
 }
