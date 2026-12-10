@@ -154,14 +154,38 @@ export function useUsageAnalytics() {
   const browserTimeZone = useMemo(() => getBrowserTimeZone(), []);
   const apiBase = useAuthStore((state) => state.apiBase);
   const managementKey = useAuthStore((state) => state.managementKey);
-  const [routingKeys, setRoutingKeys] = useState<ApiCredentials | null>(null);
+  // The routing keys are kept with the connection and refresh they were
+  // loaded for, so a changed connection or a refresh shows none until the new
+  // answer arrives, without resetting state inside the effect.
+  const [loadedRoutingKeys, setLoadedRoutingKeys] = useState<{
+    apiBase: string;
+    managementKey: string;
+    refreshGeneration: number;
+    keys: ApiCredentials;
+  } | null>(null);
+  const routingKeys =
+    loadedRoutingKeys &&
+    loadedRoutingKeys.apiBase === apiBase &&
+    loadedRoutingKeys.managementKey === managementKey &&
+    loadedRoutingKeys.refreshGeneration === refreshGeneration
+      ? loadedRoutingKeys.keys
+      : null;
   useEffect(() => {
-    setRoutingKeys(null);
     if (!apiBase || !managementKey || (__DEMO_SITE__ && isDemoMode())) return;
     let active = true;
-    void routingProfilesApi.get().catch(() => null).then((profiles) => {
-      if (active && profiles) setRoutingKeys(profiles.apiCredentials);
-    });
+    void routingProfilesApi
+      .get()
+      .catch(() => null)
+      .then((profiles) => {
+        if (active && profiles) {
+          setLoadedRoutingKeys({
+            apiBase,
+            managementKey,
+            refreshGeneration,
+            keys: profiles.apiCredentials,
+          });
+        }
+      });
     return () => {
       active = false;
     };
@@ -621,7 +645,8 @@ export function useUsageAnalytics() {
     const labels = new Map<string, string>();
     for (const row of filterOptions?.account_stats ?? []) {
       for (const index of row.auth_indices ?? []) {
-        const name = authFileMap.get(index)?.name || row.auth_label_snapshot || row.account_snapshot;
+        const name =
+          authFileMap.get(index)?.name || row.auth_label_snapshot || row.account_snapshot;
         labels.set(index, maskEmailLike(name || row.auth_provider_snapshot || index));
       }
     }

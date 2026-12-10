@@ -15,6 +15,7 @@ import type {
   MonitoringAnalyticsRequest,
   MonitoringAnalyticsResponse,
 } from '@/services/api/usageService';
+import type { ApiCredentials } from '@/features/personal-quota-support/services/api/routingProfiles';
 import { useUsageAnalytics } from './useUsageAnalytics';
 
 vi.mock('@/features/monitoring/hooks/useMonitoringAnalytics', () => ({
@@ -31,6 +32,24 @@ const monitoringMetaMocks = vi.hoisted(() => ({
 
 vi.mock('@/features/monitoring/services/monitoringMetaService', () => ({
   loadMonitoringMetaPayload: monitoringMetaMocks.load,
+}));
+
+const routingProfilesMocks = vi.hoisted(() => ({
+  get: vi.fn(),
+  // Without a connection the hook never asks for the routing profiles.
+  auth: { apiBase: null as string | null, managementKey: null as string | null },
+}));
+
+vi.mock('@/stores/useAuthStore', () => ({
+  useAuthStore: Object.assign(
+    (selector: (state: typeof routingProfilesMocks.auth) => unknown) =>
+      selector(routingProfilesMocks.auth),
+    { getState: () => routingProfilesMocks.auth }
+  ),
+}));
+
+vi.mock('@/features/personal-quota-support/services/api/routingProfiles', () => ({
+  routingProfilesApi: { get: routingProfilesMocks.get },
 }));
 
 vi.mock('@/stores', () => ({
@@ -361,11 +380,13 @@ describe('useUsageAnalytics request orchestration', () => {
     });
     useMonitoringAnalyticsMock.mockReset();
     useMonitoringAnalyticsMock.mockImplementation(resultFor);
+    routingProfilesMocks.get.mockReset().mockRejectedValue(new Error('not configured'));
   });
 
   afterEach(() => {
     renderer?.unmount();
     renderer = null;
+    routingProfilesMocks.auth = { apiBase: null, managementKey: null };
   });
 
   const renderHook = async (initialEntry = '/usage-analytics') => {
@@ -378,6 +399,48 @@ describe('useUsageAnalytics request orchestration', () => {
       await Promise.resolve();
     });
   };
+
+  it('labels API-key credentials from the routing profiles and reloads them on refresh', async () => {
+    const credentials = (label: string): ApiCredentials => ({
+      claude: [
+        { authIndex: 'api-claude-0001', label, baseUrl: 'http://mini.local', disabled: false },
+      ],
+      codex: [],
+    });
+    let answerSecond: (value: { apiCredentials: ApiCredentials }) => void = () => {};
+    routingProfilesMocks.get
+      .mockReset()
+      .mockResolvedValueOnce({ apiCredentials: credentials('Mac mini') })
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          answerSecond = resolve;
+        })
+      );
+    routingProfilesMocks.auth = { apiBase: 'http://cpa.local', managementKey: 'management-key' };
+
+    await renderHook();
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const option = (label: string) => ({ value: 'api-claude-0001', label: `${label} · ude-0001` });
+    expect(latestResult?.providerCredentialOptions).toContainEqual(option('Mac mini'));
+
+    // A refresh drops the keys of the previous answer until the new one arrives.
+    await act(async () => {
+      latestResult?.refresh();
+      await Promise.resolve();
+    });
+    expect(routingProfilesMocks.get).toHaveBeenCalledTimes(2);
+    expect(
+      latestResult?.providerCredentialOptions.some((entry) => entry.value === 'api-claude-0001')
+    ).toBe(false);
+
+    await act(async () => {
+      answerSecond({ apiCredentials: credentials('Mac mini 2') });
+      await Promise.resolve();
+    });
+    expect(latestResult?.providerCredentialOptions).toContainEqual(option('Mac mini 2'));
+  });
 
   it('uses a tab-scoped main request and a tab-independent selector request', async () => {
     await renderHook();

@@ -454,11 +454,15 @@
 - [x] run `npm run manager-server:test` - must pass before task 14
 
 ### Task 14: Panel API client and locale strings
-- [ ] create `apps/web/src/features/system/alertsApi.ts` (pattern `usageExportApi.ts`): typed settings, status and test calls using the field names pinned in Task 13
-- [ ] add an `alerts` object to `apps/web/src/i18n/locales/{en,ru,zh-CN,zh-TW}.json`: page title, field labels and hints, kinds, severities, status labels, the forecast line ("Claude: pool runs out in ~{{eta}}" / "not within {{hours}} h" / "insufficient data"), error codes
-- [ ] write `alertsApi.test.ts` (request shapes, error mapping; fixtures use the Task 13 field names)
-- [ ] write `apps/web/src/features/system/alertsLocales.test.ts` mirroring `usageExportLocales.test.ts`: the same `alerts.*` key paths in all 4 locales, no empty strings
-- [ ] run `npm run type-check`, `npm run lint`, `npm run test:web` - must pass before task 15
+- [x] create `apps/web/src/features/system/alertsApi.ts` (pattern `usageExportApi.ts`): typed settings, status and test calls using the field names pinned in Task 13
+- [x] add an `alerts` object to `apps/web/src/i18n/locales/{en,ru,zh-CN,zh-TW}.json`: page title, field labels and hints, kinds, severities, status labels, the forecast line ("Claude: pool runs out in ~{{eta}}" / "not within {{hours}} h" / "insufficient data"), error codes
+- [x] write `alertsApi.test.ts` (request shapes, error mapping; fixtures use the Task 13 field names)
+- [x] write `apps/web/src/features/system/alertsLocales.test.ts` mirroring `usageExportLocales.test.ts`: the same `alerts.*` key paths in all 4 locales, no empty strings
+- [x] run `npm run type-check`, `npm run lint`, `npm run test:web` - must pass before task 15
+- ➕ Implemented. Details:
+  - `alertsApi.ts` exports `getAlertSettings`, `saveAlertSettings`, `getAlertStatus` and `sendAlertTest` (POST `{}`), `AlertsApiError` (message, status, code) and `ALERTS_ERROR_CODES` / `isAlertsErrorCode`; the test call waits 75 s (`TEST_TIMEOUT_MS`), longer than the server's 60 s Telegram send deadline, so the server's answer wins;
+  - the `alerts` locale object sits after `usage_export` and already holds the Task 15 page strings (token set/replace/clear, thresholds, kind toggles and hints, firing/history columns, delivery states); `alertsLocales.test.ts` also checks that `errors`, `kinds`, `severities` and `transitions` name exactly the server values and that the forecast placeholders survive translation;
+  - ⚠️ `npm run lint` failed on a pre-existing `react-hooks/set-state-in-effect` error in `usage-analytics/useUsageAnalytics.ts` (routing keys reset inside the effect). Fixed by keeping the loaded keys tagged with the connection and refresh they answer and deriving `null` otherwise; a new hook test pins the behaviour (keys shown, dropped on refresh, shown again) and passes on both the old and new code.
 
 ### Task 15: Panel page, route and System link
 - [ ] create `apps/web/src/features/system/AlertsPage.tsx` + `.module.scss` (pattern `UsageExportPage.tsx`):
