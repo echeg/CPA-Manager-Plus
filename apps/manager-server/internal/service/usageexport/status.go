@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"log"
 	"time"
+
+	appmodel "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 )
 
 // Run triggers recorded in the status.
@@ -52,6 +54,40 @@ func (r *RunSummary) dropAgedStarts(now time.Time) {
 	}
 }
 
+// Alias sync outcomes recorded in AliasSyncStatus.Outcome.
+const (
+	AliasOutcomeOK      = "ok"
+	AliasOutcomeStale   = "stale"
+	AliasOutcomeWarning = "warning"
+	AliasOutcomeSkipped = "skipped"
+)
+
+// AliasSyncStatus is the outcome of the last alias sync. It carries counts and
+// a fixed code only, never an alias, a key hash or the receiver's error text.
+// ReceiverBaseURL and Source name where the snapshot went, so a result of a
+// receiver that is no longer configured is never shown for the current one.
+type AliasSyncStatus struct {
+	// Outcome is ok, stale, warning or skipped.
+	Outcome string `json:"outcome"`
+	// Code explains a warning or a skipped sync; empty otherwise.
+	Code     string    `json:"code"`
+	At       time.Time `json:"at"`
+	Sent     int       `json:"sent"`
+	Filtered int       `json:"filtered"`
+	Stored   int64     `json:"stored"`
+	Removed  int64     `json:"removed"`
+	Rejected int64     `json:"rejected"`
+	// ReceiverBaseURL is the normalized base URL the snapshot was sent to.
+	ReceiverBaseURL string `json:"receiver_base_url"`
+	Source          string `json:"source"`
+}
+
+// receiverSettings returns the receiver identity the alias result belongs to,
+// in the form sameReceiver compares.
+func (a *AliasSyncStatus) receiverSettings() appmodel.UsageExportSettings {
+	return appmodel.UsageExportSettings{ReceiverBaseURL: a.ReceiverBaseURL, Source: a.Source}
+}
+
 // storedState is the persisted part of the status, written once per run.
 type storedState struct {
 	LastFinishedAt *time.Time  `json:"last_finished_at"`
@@ -76,6 +112,10 @@ type storedState struct {
 	// can no longer be sent; BackfillFrom names the oldest one that still
 	// can. Cleared together with BackfillFrom.
 	BackfillExpired bool `json:"backfill_expired"`
+	// AliasSync is the last alias sync's outcome; nil until one ran. It is
+	// independent of the usage fields above: an alias result never changes
+	// them, and the usage outcome never changes it.
+	AliasSync *AliasSyncStatus `json:"alias_sync"`
 }
 
 // backfillGap is a range of hours a capped catch-up left unsent.

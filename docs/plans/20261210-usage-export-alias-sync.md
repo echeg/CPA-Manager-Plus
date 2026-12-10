@@ -137,12 +137,12 @@
 - [x] run `go test ./internal/service/usageexport/...` - must pass before task 4
 
 ### Task 4: Record the alias sync status
-- [ ] add `AliasSyncStatus` (`outcome` `ok|stale|warning|skipped`, `code`, `at`, `sent`, `filtered`, `stored`, `removed`, `rejected`, `receiver_base_url`, `source`) and `AliasSync *AliasSyncStatus` (`json:"alias_sync"`) to `storedState` in `status.go`
-- [ ] give `recordRun` an `alias *AliasSyncStatus` parameter: nil keeps the stored value; a result whose receiver base URL or source no longer matches the stored settings (via `sameReceiver`) is dropped and the stored value kept; it never changes `last_error`, `last_success_at`, `last_run` or the backfill fields
-- [ ] in `Status` (`schedule.go:199`), report `alias_sync: null` when the stored value's receiver or source differs from the current settings
-- [ ] write service tests: a recorded value round-trips; nil keeps the previous value; a changed receiver drops the new value; `Status` hides a value of another receiver or source; the usage fields are unchanged by an alias result
-- [ ] write controller tests in `internal/http/controller/usageexport/handler_test.go`: a seeded state with `alias_sync` comes back under `status.alias_sync`; an old blob without it answers `alias_sync: null`
-- [ ] run `go test ./...` in `apps/manager-server` - must pass before task 5
+- [x] add `AliasSyncStatus` (`outcome` `ok|stale|warning|skipped`, `code`, `at`, `sent`, `filtered`, `stored`, `removed`, `rejected`, `receiver_base_url`, `source`) and `AliasSync *AliasSyncStatus` (`json:"alias_sync"`) to `storedState` in `status.go`
+- [x] give `recordRun` an `alias *AliasSyncStatus` parameter: nil keeps the stored value; a result whose receiver base URL or source no longer matches the stored settings (via `sameReceiver`) is dropped and the stored value kept; it never changes `last_error`, `last_success_at`, `last_run` or the backfill fields
+- [x] in `Status` (`schedule.go:199`), report `alias_sync: null` when the stored value's receiver or source differs from the current settings
+- [x] write service tests: a recorded value round-trips; nil keeps the previous value; a changed receiver drops the new value; `Status` hides a value of another receiver or source; the usage fields are unchanged by an alias result
+- [x] write controller tests in `internal/http/controller/usageexport/handler_test.go`: a seeded state with `alias_sync` comes back under `status.alias_sync`; an old blob without it answers `alias_sync: null`
+- [x] run `go test ./...` in `apps/manager-server` - must pass before task 5
 
 ### Task 5: Update the test receivers for the alias endpoint
 - [ ] extend `fakeReceiver` in `service_test.go` to serve `aliasPath` (record method, body and order of every request; configurable status and answer) and the controller test receiver in `handler_test.go` to answer the alias path

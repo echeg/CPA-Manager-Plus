@@ -113,7 +113,7 @@ func (s *Service) runOnce(ctx context.Context, settings appmodel.UsageExportSett
 		}
 	}
 
-	saveErr := s.recordRun(ctx, settings, summary, gap, runErr != nil, errText, from)
+	saveErr := s.recordRun(ctx, settings, summary, gap, runErr != nil, errText, from, nil)
 	if saveErr != nil {
 		log.Printf("[usage-export] recording the run status failed: %s", sanitizeError(saveErr.Error(), settings.ServiceKey))
 	}
@@ -394,7 +394,10 @@ func (r *RunSummary) addBucket(bucket uploadBucket, named bool) {
 // already sanitized. The previous last_success_at is kept by a failed run.
 // gap is a capped run's unsent range; from is the run's manual start hour,
 // which may clear the pending backfill. settings are the ones the run used.
-func (s *Service) recordRun(ctx context.Context, settings appmodel.UsageExportSettings, summary RunSummary, gap *backfillGap, failed bool, errText string, from *time.Time) error {
+// alias is the run's alias sync result: nil keeps the stored one, and so does
+// a result for a receiver or source the settings no longer name. It never
+// touches the usage fields.
+func (s *Service) recordRun(ctx context.Context, settings appmodel.UsageExportSettings, summary RunSummary, gap *backfillGap, failed bool, errText string, from *time.Time, alias *AliasSyncStatus) error {
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusWriteTimeout)
 	defer cancel()
 
@@ -419,6 +422,9 @@ func (s *Service) recordRun(ctx context.Context, settings appmodel.UsageExportSe
 		sentFrom = from
 	}
 	state.applyBackfill(gap, sentFrom, now)
+	if alias != nil && s.aliasReceiverStillConfigured(writeCtx, alias) {
+		state.AliasSync = alias
+	}
 	if failed {
 		state.LastError = errText
 	} else {
@@ -449,6 +455,23 @@ func (s *Service) receiverStillConfigured(ctx context.Context, used appmodel.Usa
 		return true
 	}
 	log.Printf("[usage-export] the receiver or source changed while the manual run was sending; the pending backfill stays for the new receiver")
+	return false
+}
+
+// aliasReceiverStillConfigured reports whether the stored settings still name
+// the receiver and source an alias result was sent to. A result for a
+// receiver replaced while the run was sending would describe the old one, so
+// it is dropped; a failed read counts as changed.
+func (s *Service) aliasReceiverStillConfigured(ctx context.Context, alias *AliasSyncStatus) bool {
+	current, _, err := s.store.LoadUsageExportSettings(ctx)
+	if err != nil {
+		log.Printf("[usage-export] reading the settings to confirm the receiver failed; the previous alias sync status stays: %v", err)
+		return false
+	}
+	if sameReceiver(current, alias.receiverSettings()) {
+		return true
+	}
+	log.Printf("[usage-export] the receiver or source changed while the alias sync was sending; its result is not recorded")
 	return false
 }
 

@@ -87,6 +87,10 @@ type fixture struct {
 	service   *usageexportsvc.Service
 	analytics *gatedAnalytics
 	receiver  *httptest.Server
+	// state writes the stored status blob, to seed a previous run.
+	state interface {
+		SaveUsageExportState(ctx context.Context, data []byte) error
+	}
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -112,6 +116,7 @@ func newFixture(t *testing.T) *fixture {
 		service:   service,
 		analytics: analytics,
 		receiver:  newReceiver(t),
+		state:     st.Settings,
 	}
 }
 
@@ -479,5 +484,80 @@ func TestUnknownMethodOrSuffixAndMissingService(t *testing.T) {
 	f.handler.App.UsageExportService = nil
 	if res := f.do(t, http.MethodGet, "/usage-service/usage-export", ""); res.Code != http.StatusServiceUnavailable {
 		t.Fatalf("missing service: %d", res.Code)
+	}
+}
+
+// statusMember returns the raw JSON of one member of the answer's status.
+func statusMember(t *testing.T, res *httptest.ResponseRecorder, name string) string {
+	t.Helper()
+	var out struct {
+		Status map[string]json.RawMessage `json:"status"`
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode %q: %v", res.Body.String(), err)
+	}
+	raw, ok := out.Status[name]
+	if !ok {
+		t.Fatalf("status has no %q member: %s", name, res.Body.String())
+	}
+	return string(raw)
+}
+
+func TestGetShowsTheStoredAliasSync(t *testing.T) {
+	f := newFixture(t)
+	f.configure(t)
+	at := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+	seeded := usageexportsvc.AliasSyncStatus{
+		Outcome:         usageexportsvc.AliasOutcomeWarning,
+		Code:            "not_supported",
+		At:              at,
+		Sent:            0,
+		Filtered:        1,
+		ReceiverBaseURL: f.receiver.URL,
+		Source:          "cpa-test",
+	}
+	blob, err := json.Marshal(map[string]any{"last_error": "", "alias_sync": seeded})
+	if err != nil {
+		t.Fatalf("encode state: %v", err)
+	}
+	if err := f.state.SaveUsageExportState(context.Background(), blob); err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
+
+	res := f.do(t, http.MethodGet, "/usage-service/usage-export", "")
+	if res.Code != http.StatusOK {
+		t.Fatalf("get: %d %s", res.Code, res.Body.String())
+	}
+	got := decodeAnswer(t, res).Status.AliasSync
+	if got == nil || *got != seeded {
+		t.Fatalf("status.alias_sync = %+v, want %+v", got, seeded)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal([]byte(statusMember(t, res, "alias_sync")), &fields); err != nil {
+		t.Fatalf("decode alias_sync: %v", err)
+	}
+	if fields["outcome"] != "warning" || fields["code"] != "not_supported" || fields["at"] != "2026-12-10T10:00:00Z" ||
+		fields["filtered"] != float64(1) || fields["source"] != "cpa-test" {
+		t.Fatalf("status.alias_sync = %v", fields)
+	}
+}
+
+func TestGetAnswersNullAliasSyncForAnOldStatus(t *testing.T) {
+	f := newFixture(t)
+	f.configure(t)
+	blob := `{"last_finished_at":"2026-12-10T09:00:00Z","last_success_at":"2026-12-10T09:00:00Z","last_error":"","last_run":null,"backfill_from":null}`
+	if err := f.state.SaveUsageExportState(context.Background(), []byte(blob)); err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
+
+	res := f.do(t, http.MethodGet, "/usage-service/usage-export", "")
+	if res.Code != http.StatusOK {
+		t.Fatalf("get: %d %s", res.Code, res.Body.String())
+	}
+	if got := statusMember(t, res, "alias_sync"); got != "null" {
+		t.Fatalf("status.alias_sync = %s, want null", got)
+	}
+	if decodeAnswer(t, res).Status.LastSuccessAt == nil {
+		t.Fatalf("the old status lost last_success_at: %s", res.Body.String())
 	}
 }

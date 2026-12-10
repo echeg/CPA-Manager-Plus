@@ -212,6 +212,14 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 	state.setBackfill(gap)
 	// Nor a warning's hour that aged out since the run.
 	state.LastRun.dropAgedStarts(now)
+	// An alias result of a receiver or source no longer configured says
+	// nothing about the current one.
+	if state.AliasSync != nil {
+		current, _, err := s.store.LoadUsageExportSettings(ctx)
+		if err != nil || !sameReceiver(current, state.AliasSync.receiverSettings()) {
+			state.AliasSync = nil
+		}
+	}
 	return Status{Running: running, storedState: state}, nil
 }
 
