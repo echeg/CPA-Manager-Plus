@@ -176,9 +176,9 @@
 - [x] run `go test -coverprofile=c.out ./internal/service/usageexport/ && go tool cover -func=c.out` and confirm `buildAliasSnapshot`, `putAliases`, `syncAliases` and `ClientKeysFromSetup` are at least 80% covered
 
 ### Task 9: [Final] Update documentation
-- [ ] update `apps/docs/en/operations/usage-export.md` and `apps/docs/operations/usage-export.md`: "What Is Sent And To Whom" now includes key aliases (alias text, key hash, update time) and the hashes of keys without a sent alias; describe the credential filter, that the client key list is read from CPA and its absence sends nothing, the `alias_sync` status, its outcomes and every code from Technical Details, and that an older receiver (404) only produces a warning; keep both language versions in step
-- [ ] update the usage export lines in `README.md` and `README_CN.md` so they mention aliases
-- [ ] check that both docs pages name `alias_sync` and every code listed in Technical Details, then run `npm run test:repo` (docs page parity) - must pass
+- [x] update `apps/docs/en/operations/usage-export.md` and `apps/docs/operations/usage-export.md`: "What Is Sent And To Whom" now includes key aliases (alias text, key hash, update time) and the hashes of keys without a sent alias; describe the credential filter, that the client key list is read from CPA and its absence sends nothing, the `alias_sync` status, its outcomes and every code from Technical Details, and that an older receiver (404) only produces a warning; keep both language versions in step
+- [x] update the usage export lines in `README.md` and `README_CN.md` so they mention aliases
+- [x] check that both docs pages name `alias_sync` and every code listed in Technical Details, then run `npm run test:repo` (docs page parity) - must pass
 
 ## Technical Details
 - **Receiver contract** (separate endpoint, same service key and scope as the usage upload):
