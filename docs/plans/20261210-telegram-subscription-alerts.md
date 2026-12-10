@@ -366,7 +366,7 @@
 - [x] run `cd apps/manager-server && go test ./internal/service/alerting/...` - must pass before task 10
 
 ### Task 10: Alerting service core (one tick)
-- [ ] create `alerting/service.go`:
+- [x] create `alerting/service.go`:
   - `Service` holding the settings store, the engine and its state, the detectors (under a mutex), the notifier factory, a `SetupResolver` interface (`ResolveSetup(ctx)`, satisfied by `managerconfig.Service`) and an injected clock.
   - Exported `Tick(ctx)`:
     1. load the settings; return if disabled or unconfigured;
@@ -379,8 +379,8 @@
     8. send the pending transitions oldest first through the notifier;
     9. persist the state (including detector state) when it changed.
   - Restore the state and detector state from `LoadAlertState` at construction.
-- [ ] add `SendTest(ctx)` and `Status()`: firing conditions, the last 50 history entries, the latest forecast per provider, the last poll time/error, the last send result, and pending count
-- [ ] write named acceptance tests driving `Tick` with stub CPA (`httptest`), a recording notifier and an injected clock:
+- [x] add `SendTest(ctx)` and `Status()`: firing conditions, the last 50 history entries, the latest forecast per provider, the last poll time/error, the last send result, and pending count
+- [x] write named acceptance tests driving `Tick` with stub CPA (`httptest`), a recording notifier and an injected clock:
   - `TestAcceptance_DownOneAlertOneRecovery`
   - `TestAcceptance_CapacityAlertEscalateDeescalateRecover`
   - `TestAcceptance_ForecastFiresUnderHorizon`
@@ -392,7 +392,16 @@
   - `TestAcceptance_DBConfiguredConnection`: no environment values, the connection comes from the resolver
   - `TestAcceptance_BaseURLChangeClearsCaches`
   - all of them run `assertNoSecrets` on logs and status
-- [ ] run `npm run manager-server:test` and `cd apps/manager-server && go test -race ./internal/service/alerting/...` - must pass before task 11
+- ➕ Implemented in `alerting/service.go` (`New(store, resolver, telegramBaseURL)`; tests use `newService` + `restore` to inject the notifier and clock). Details:
+  - adoption is tracked per kind: every kind is marked on a start without saved state, on the first tick after enabling (or at construction when settings are disabled) and on a CPA base URL change; each kind is adopted silently on its first valid evaluation, so capacity waits for a successful poll and forecast for coverage;
+  - a kind whose toggle is off drops its firing keys silently and adopts again when turned back on;
+  - a base URL change also adopts every kind, so the old CPA's alerts neither resolve nor repeat;
+  - the routing poll runs only after a successful credentials poll; reachability follows the credentials poll, and a routing failure only keeps the last routing and shows in `last_poll_error`;
+  - a send round stops at the first failure so order is kept; non-Telegram notifier errors are redacted with `redactDescription` and bounded;
+  - `Settings`/`SaveSettings` wrap the Task 4 helpers for Task 13; `Status` already uses the Task 13 JSON field names (history newest first; a provider with no result reports `insufficient_data`);
+  - `observeEvents` feeds the down and fallback detectors under the detector mutex; Task 11's `HandleUsageEvents` wraps it. `tick(ctx, poll=false)` is ready for Task 11's no-poll wake;
+  - an entirely blocked pool also fires `forecast` ("empty now", Task 8 behaviour), so capacity-only tests switch the forecast kind off.
+- [x] run `npm run manager-server:test` and `cd apps/manager-server && go test -race ./internal/service/alerting/...` - must pass before task 11
 
 ### Task 11: Event intake, run loop and shutdown
 - [ ] implement `HandleUsageEvents(ctx, cfg, events)`: feeds the down and fallback detectors synchronously under the detector mutex (never blocks on I/O), then a non-blocking send on a wake channel (capacity 1) when a fallback episode opened. Implement `UpdateRuntimeConfig` as a wake only

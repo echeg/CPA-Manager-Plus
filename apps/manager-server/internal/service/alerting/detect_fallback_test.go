@@ -267,8 +267,11 @@ func TestFallbackDetectorIgnoresAPIKeyEventsWithoutRouting(t *testing.T) {
 		apiKeyEvent("claude", fallbackClaudeCredential, "", 0),
 		apiKeyEvent("codex", fallbackCodexCredential, "", 0),
 	}
-	if d.Observe(fallbackBase, fallbackSettings(), events) || d.Observe(fallbackBase, fallbackSettings(), events) {
-		t.Fatal("api-key events opened an episode without routing data")
+	// Observed twice: the "no routing yet" line is logged only once.
+	for i := 0; i < 2; i++ {
+		if d.Observe(fallbackBase, fallbackSettings(), events) {
+			t.Fatal("api-key events opened an episode without routing data")
+		}
 	}
 	if got := strings.Count(logs.String(), "routing poll"); got != 1 {
 		t.Fatalf("log lines = %d, want 1: %q", got, logs.String())
