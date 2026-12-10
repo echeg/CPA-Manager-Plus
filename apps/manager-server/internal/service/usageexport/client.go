@@ -574,3 +574,132 @@ func describeReceiverError(errValue, details any) string {
 	}
 	return strings.Join(parts, ": ")
 }
+
+const (
+	// aliasPath is the fixed path of the key alias contract under the
+	// configured base URL.
+	aliasPath = "/api/service/gateway-key-aliases"
+	// maxAliasEntries is the receiver's limit of aliases in one snapshot.
+	maxAliasEntries = 1000
+	// maxAliasBodyBytes is the receiver's limit of an encoded alias body.
+	maxAliasBodyBytes = 1 << 20
+)
+
+// aliasSyncCode names why an alias sync did not end in a plain success. It is
+// one of a fixed set (plus http_<status>), so it never carries receiver text.
+type aliasSyncCode string
+
+const (
+	aliasCodeNotSupported    aliasSyncCode = "not_supported"
+	aliasCodeUnavailable     aliasSyncCode = "unavailable"
+	aliasCodeInvalidResponse aliasSyncCode = "invalid_response"
+	aliasCodeRedirect        aliasSyncCode = "redirect"
+	aliasCodeTimeout         aliasSyncCode = "timeout"
+	aliasCodeNetwork         aliasSyncCode = "network"
+	aliasCodeTooManyAliases  aliasSyncCode = "too_many_aliases"
+	aliasCodeBodyTooLarge    aliasSyncCode = "body_too_large"
+)
+
+// aliasRequest is one alias snapshot to send; the client adds its source.
+type aliasRequest struct {
+	// GeneratedAt is the time the alias list was read (formatGeneratedAt).
+	GeneratedAt string
+	// Aliases is the complete snapshot; nil is sent as an empty list.
+	Aliases []aliasEntry
+	// OtherKeyHashes is omitted from the body when empty.
+	OtherKeyHashes []string
+}
+
+// aliasBody is the wire form of an alias snapshot.
+type aliasBody struct {
+	Source         string       `json:"source"`
+	GeneratedAt    string       `json:"generatedAt"`
+	Aliases        []aliasEntry `json:"aliases"`
+	OtherKeyHashes []string     `json:"otherKeyHashes,omitempty"`
+}
+
+// aliasResult is the receiver's answer to an accepted alias snapshot.
+type aliasResult struct {
+	Stored   int64
+	Removed  int64
+	Rejected int64
+	Stale    bool
+}
+
+// putAliases sends the complete alias snapshot of the client's source. A
+// failure is reduced to a code: call's error text can carry the receiver's
+// `error`/`details`, which may echo an alias or a hash, so it is never
+// returned. The returned error is only the run's cancellation (ctx.Err()),
+// with no code. A snapshot over the receiver's limits is refused without a
+// request, since a partial one would delete the rest on the receiver.
+func (c *receiverClient) putAliases(ctx context.Context, request aliasRequest) (aliasResult, aliasSyncCode, error) {
+	if len(request.Aliases) > maxAliasEntries {
+		return aliasResult{}, aliasCodeTooManyAliases, nil
+	}
+	body := aliasBody{
+		Source:         c.source,
+		GeneratedAt:    request.GeneratedAt,
+		Aliases:        request.Aliases,
+		OtherKeyHashes: request.OtherKeyHashes,
+	}
+	if body.Aliases == nil {
+		body.Aliases = []aliasEntry{}
+	}
+	payload, err := json.Marshal(body)
+	if err != nil {
+		// aliasBody holds only strings and integers; this cannot happen.
+		return aliasResult{}, aliasCodeInvalidResponse, nil
+	}
+	if len(payload) > maxAliasBodyBytes {
+		return aliasResult{}, aliasCodeBodyTooLarge, nil
+	}
+
+	data, err := c.call(ctx, http.MethodPut, c.baseURL+aliasPath, func() ([]byte, error) { return payload, nil }, "alias sync")
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return aliasResult{}, "", ctxErr
+		}
+		return aliasResult{}, aliasFailureCode(err), nil
+	}
+	var answer struct {
+		Stored, Removed, Rejected *int64
+		Stale                     *bool
+	}
+	if !decodeMembers(data, map[string]any{
+		"stored":   &answer.Stored,
+		"removed":  &answer.Removed,
+		"rejected": &answer.Rejected,
+		"stale":    &answer.Stale,
+	}) || answer.Stored == nil || answer.Removed == nil || answer.Rejected == nil || answer.Stale == nil ||
+		*answer.Stored < 0 || *answer.Removed < 0 || *answer.Rejected < 0 {
+		return aliasResult{}, aliasCodeInvalidResponse, nil
+	}
+	return aliasResult{Stored: *answer.Stored, Removed: *answer.Removed, Rejected: *answer.Rejected, Stale: *answer.Stale}, "", nil
+}
+
+// aliasFailureCode maps a failed alias request (not a cancellation) to its
+// code. A refused redirect and a per-attempt timeout come first, since they
+// carry no status; a 2xx status means the answer body was unreadable.
+func aliasFailureCode(err error) aliasSyncCode {
+	var receiverErr *ReceiverError
+	status := 0
+	if errors.As(err, &receiverErr) {
+		status = receiverErr.Status
+	}
+	switch {
+	case errors.Is(err, errRedirectRefused):
+		return aliasCodeRedirect
+	case errors.Is(err, context.DeadlineExceeded):
+		return aliasCodeTimeout
+	case status >= 200 && status < 300:
+		return aliasCodeInvalidResponse
+	case status == http.StatusNotFound:
+		return aliasCodeNotSupported
+	case status == http.StatusServiceUnavailable:
+		return aliasCodeUnavailable
+	case status != 0:
+		return aliasSyncCode("http_" + strconv.Itoa(status))
+	default:
+		return aliasCodeNetwork
+	}
+}
