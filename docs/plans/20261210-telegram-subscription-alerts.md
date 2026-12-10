@@ -281,7 +281,7 @@
 - [x] run `cd apps/manager-server && go test -race ./internal/service/alerting/...` - must pass before task 6
 
 ### Task 6: Down detector
-- [ ] create `alerting/detect_down.go`:
+- [x] create `alerting/detect_down.go`:
   - per auth_index state: consecutive counted failures, first failure time, last status code, last fail summary (truncated), last success time, newest event time, label/account snapshot. The state serialises into the engine `State`.
   - `Observe([]usage.Event)` takes events of subscription credentials only (`AuthType` oauth, provider claude/codex).
     - Counted failures: 401, 403, 408, 5xx, status 0.
@@ -290,14 +290,15 @@
     - All times use `event.TimestampMS`. An event older than the credential's newest seen event neither counts nor resets.
   - `Conditions(now, settings, credentials)` returns `down:<provider>:<auth_index>` when failures >= 3 and the first failure is older than `down after`, with no success since. A credential removed or disabled in the latest poll drops its state, so the engine resolves it.
   - Never use `FailBody`.
-- [ ] write table tests:
+  - ➕ Implemented as `Conditions(now, settings)` plus a separate `Prune(credentials)` that drops removed/disabled credentials; the service calls `Prune` only after a successful poll, so removal-based resolution is skipped while polls fail (Task 7). `Reset()` clears state on a CPA base URL change (Task 10). The state is stored under `State.Detectors["down"]`.
+- [x] write table tests:
   - the token-expiry pattern (401 then 200 within 1 s) never fires;
   - 3 failures over 5 min fire; 3 failures replayed in one batch with 6-min-old timestamps fire;
   - 429 and 400 are ignored; `5xx, 429, 5xx, 5xx` counts 3;
   - a success resolves; a stale success older than the failures does not;
   - a disabled credential resolves; apikey events are ignored;
   - a state round trip keeps a firing condition.
-- [ ] run `cd apps/manager-server && go test ./internal/service/alerting/...` - must pass before task 7
+- [x] run `cd apps/manager-server && go test ./internal/service/alerting/...` - must pass before task 7
 
 ### Task 7: Capacity and CPA-unreachable detectors
 - [ ] create `alerting/detect_capacity.go`:
