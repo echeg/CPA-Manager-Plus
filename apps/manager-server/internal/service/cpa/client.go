@@ -1,10 +1,12 @@
 package cpa
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"sort"
 	"strconv"
@@ -196,6 +198,79 @@ func readStringField(raw map[string]any, keys ...string) string {
 }
 
 func FetchAPIKeys(ctx context.Context, baseURL string, managementKey string) ([]string, error) {
+	res, err := requestAPIKeys(ctx, baseURL, managementKey)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+
+	var payload struct {
+		APIKeys []string `json:"api-keys"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&payload); err != nil {
+		return nil, err
+	}
+	return uniqueTrimmedKeys(payload.APIKeys), nil
+}
+
+// maxClientKeysBody bounds the api-keys answer read by FetchClientKeys.
+const maxClientKeysBody = 8 << 20
+
+// FetchClientKeys reads the configured client keys like FetchAPIKeys, but
+// strictly: the answer must be exactly one JSON object whose "api-keys" member
+// is present, not null, and an array of strings. Anything else is an error, so
+// a caller never mistakes a broken answer for "no keys configured". An
+// explicit empty array returns an empty slice. Errors never carry key text.
+func FetchClientKeys(ctx context.Context, baseURL string, managementKey string) ([]string, error) {
+	res, err := requestAPIKeys(ctx, baseURL, managementKey)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(res.Body, maxClientKeysBody+1))
+	if err != nil {
+		return nil, fmt.Errorf("read management API api-keys answer: %w", err)
+	}
+	if len(body) > maxClientKeysBody {
+		return nil, errors.New("management API api-keys answer is too large")
+	}
+
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	var members map[string]json.RawMessage
+	if err := decoder.Decode(&members); err != nil {
+		return nil, errors.New("management API api-keys answer is not a JSON object")
+	}
+	if members == nil {
+		return nil, errors.New("management API api-keys answer is not a JSON object")
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return nil, errors.New("management API api-keys answer has trailing data")
+	}
+	raw, ok := members["api-keys"]
+	if !ok {
+		return nil, errors.New("management API api-keys answer has no api-keys member")
+	}
+	var values []*string
+	if err := json.Unmarshal(raw, &values); err != nil {
+		return nil, errors.New("management API api-keys member is not an array of strings")
+	}
+	if values == nil {
+		return nil, errors.New("management API api-keys member is null")
+	}
+	keys := make([]string, 0, len(values))
+	for _, value := range values {
+		if value == nil {
+			return nil, errors.New("management API api-keys member has a non-string element")
+		}
+		keys = append(keys, *value)
+	}
+	return uniqueTrimmedKeys(keys), nil
+}
+
+// requestAPIKeys sends GET /v0/management/api-keys and returns the response
+// of a 2xx answer; the caller closes its body.
+func requestAPIKeys(ctx context.Context, baseURL string, managementKey string) (*http.Response, error) {
 	normalizedURL := NormalizeBaseURL(baseURL)
 	if normalizedURL == "" {
 		return nil, errors.New("CPA base URL cannot be empty")
@@ -210,21 +285,19 @@ func FetchAPIKeys(ctx context.Context, baseURL string, managementKey string) ([]
 	if err != nil {
 		return nil, err
 	}
-	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		res.Body.Close()
 		return nil, fmt.Errorf("management API api-keys request failed: %s", res.Status)
 	}
+	return res, nil
+}
 
-	var payload struct {
-		APIKeys []string `json:"api-keys"`
-	}
-	if err := json.NewDecoder(res.Body).Decode(&payload); err != nil {
-		return nil, err
-	}
-
-	keys := make([]string, 0, len(payload.APIKeys))
-	seen := make(map[string]struct{}, len(payload.APIKeys))
-	for _, rawKey := range payload.APIKeys {
+// uniqueTrimmedKeys trims every key, drops empty ones and removes duplicates,
+// keeping the first occurrence order.
+func uniqueTrimmedKeys(rawKeys []string) []string {
+	keys := make([]string, 0, len(rawKeys))
+	seen := make(map[string]struct{}, len(rawKeys))
+	for _, rawKey := range rawKeys {
 		trimmed := strings.TrimSpace(rawKey)
 		if trimmed == "" {
 			continue
@@ -235,7 +308,7 @@ func FetchAPIKeys(ctx context.Context, baseURL string, managementKey string) ([]
 		seen[trimmed] = struct{}{}
 		keys = append(keys, trimmed)
 	}
-	return keys, nil
+	return keys
 }
 
 func FetchModels(ctx context.Context, baseURL string, apiKey string) ([]string, error) {

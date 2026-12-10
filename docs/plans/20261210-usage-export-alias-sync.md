@@ -121,11 +121,11 @@
 - ➕ a second row with the same (lowercased) hash is counted as filtered instead of sent, so a snapshot never carries a duplicate `keyHash` (the receiver rejects the whole body for one); rows are unique in the table, so this is defensive only (`TestBuildAliasSnapshotDuplicateHashSentOnce`)
 
 ### Task 2: Read the configured client keys strictly
-- [ ] add `FetchClientKeys(ctx, baseURL, managementKey string) ([]string, error)` to `internal/service/cpa/client.go`: same request as `FetchAPIKeys`, but the answer must be one JSON object whose `api-keys` member is present, not null, and an array of strings (trailing data after the object is an error); keys are trimmed, empty ones skipped, duplicates removed; an explicit `[]` returns an empty slice without error
-- [ ] add `internal/service/usageexport/clientkeys.go` with a local `setupResolver` interface (`ResolveSetup(ctx) (appmodel.Setup, bool, error)`; `store.Setup` is an alias of it, `store.go:35`) and `ClientKeysFromSetup(resolver setupResolver) func(context.Context) ([]string, error)`: a resolver error, `ok == false`, or an empty `CPAUpstreamURL` / `ManagementKey` is an error
-- [ ] write `cpa` tests with `httptest`: valid list (trimmed, deduplicated), explicit `[]`, missing `api-keys`, `null` body, `{"api-keys": null}`, a null or number element, trailing JSON, non-2xx
-- [ ] write `ClientKeysFromSetup` tests with a fake resolver and an `httptest` CPA: success, resolver error, `ok == false`, empty URL, CPA 500, malformed JSON
-- [ ] run `go test ./internal/service/cpa/... ./internal/service/usageexport/...` - must pass before task 3
+- [x] add `FetchClientKeys(ctx, baseURL, managementKey string) ([]string, error)` to `internal/service/cpa/client.go`: same request as `FetchAPIKeys`, but the answer must be one JSON object whose `api-keys` member is present, not null, and an array of strings (trailing data after the object is an error); keys are trimmed, empty ones skipped, duplicates removed; an explicit `[]` returns an empty slice without error
+- [x] add `internal/service/usageexport/clientkeys.go` with a local `setupResolver` interface (`ResolveSetup(ctx) (appmodel.Setup, bool, error)`; `store.Setup` is an alias of it, `store.go:35`) and `ClientKeysFromSetup(resolver setupResolver) func(context.Context) ([]string, error)`: a resolver error, `ok == false`, or an empty `CPAUpstreamURL` / `ManagementKey` is an error
+- [x] write `cpa` tests with `httptest`: valid list (trimmed, deduplicated), explicit `[]`, missing `api-keys`, `null` body, `{"api-keys": null}`, a null or number element, trailing JSON, non-2xx
+- [x] write `ClientKeysFromSetup` tests with a fake resolver and an `httptest` CPA: success, resolver error, `ok == false`, empty URL, CPA 500, malformed JSON
+- [x] run `go test ./internal/service/cpa/... ./internal/service/usageexport/...` - must pass before task 3
 
 ### Task 3: Send the snapshot to the receiver's alias endpoint
 - [ ] add `aliasPath = "/api/service/gateway-key-aliases"` and `func (c *receiverClient) putAliases(ctx, request aliasRequest) (aliasResult, aliasSyncCode, error)`: `PUT` with `{source, generatedAt, aliases, otherKeyHashes}`; `otherKeyHashes` omitted when empty; `aliases` always an array (`[]`, never `null`); the returned error is only the run's cancellation (`ctx.Err()`), never `call`'s error

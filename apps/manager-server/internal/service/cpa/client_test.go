@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -118,5 +119,96 @@ func TestFetchModelsAnonymous(t *testing.T) {
 	expected := []string{"anon-model-1", "anon-model-2"}
 	if !reflect.DeepEqual(models, expected) {
 		t.Errorf("expected models %v, got %v", expected, models)
+	}
+}
+
+func clientKeysServer(t *testing.T, status int, body string) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v0/management/api-keys" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer mgmt" {
+			t.Errorf("unexpected auth header: %q", got)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func TestFetchClientKeysValid(t *testing.T) {
+	server := clientKeysServer(t, http.StatusOK, `{"api-keys":["  key-1  ","","key-2","key-1","   ","key-3"],"other":1}`)
+	keys, err := FetchClientKeys(context.Background(), server.URL+"/v0/management", " mgmt ")
+	if err != nil {
+		t.Fatalf("FetchClientKeys failed: %v", err)
+	}
+	if want := []string{"key-1", "key-2", "key-3"}; !reflect.DeepEqual(keys, want) {
+		t.Fatalf("keys = %v, want %v", keys, want)
+	}
+}
+
+func TestFetchClientKeysExplicitEmptyList(t *testing.T) {
+	server := clientKeysServer(t, http.StatusOK, `{"api-keys":[]}`)
+	keys, err := FetchClientKeys(context.Background(), server.URL, "mgmt")
+	if err != nil {
+		t.Fatalf("FetchClientKeys failed: %v", err)
+	}
+	if keys == nil || len(keys) != 0 {
+		t.Fatalf("keys = %#v, want an empty non-nil slice", keys)
+	}
+}
+
+func TestFetchClientKeysRejectsMalformedAnswers(t *testing.T) {
+	cases := map[string]struct {
+		status int
+		body   string
+	}{
+		"missing api-keys": {http.StatusOK, `{"keys":["a"]}`},
+		"empty object":     {http.StatusOK, `{}`},
+		"null body":        {http.StatusOK, `null`},
+		"empty body":       {http.StatusOK, ``},
+		"array body":       {http.StatusOK, `["a"]`},
+		"null api-keys":    {http.StatusOK, `{"api-keys":null}`},
+		"string api-keys":  {http.StatusOK, `{"api-keys":"a"}`},
+		"null element":     {http.StatusOK, `{"api-keys":["a",null]}`},
+		"number element":   {http.StatusOK, `{"api-keys":["a",1]}`},
+		"object element":   {http.StatusOK, `{"api-keys":[{"key":"a"}]}`},
+		"trailing json":    {http.StatusOK, `{"api-keys":["a"]}{"api-keys":["b"]}`},
+		"trailing garbage": {http.StatusOK, `{"api-keys":["a"]} x`},
+		"truncated":        {http.StatusOK, `{"api-keys":["a"`},
+		"non-2xx":          {http.StatusInternalServerError, `{"api-keys":["a"]}`},
+		"unauthorized":     {http.StatusUnauthorized, `{"error":"bad key"}`},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			server := clientKeysServer(t, tc.status, tc.body)
+			keys, err := FetchClientKeys(context.Background(), server.URL, "mgmt")
+			if err == nil {
+				t.Fatalf("FetchClientKeys(%s) = %v, want an error", tc.body, keys)
+			}
+			if keys != nil {
+				t.Fatalf("keys = %v, want nil on error", keys)
+			}
+		})
+	}
+}
+
+func TestFetchClientKeysErrorDoesNotEchoKeys(t *testing.T) {
+	server := clientKeysServer(t, http.StatusOK, `{"api-keys":["sk-secret-value",42]}`)
+	_, err := FetchClientKeys(context.Background(), server.URL, "mgmt")
+	if err == nil {
+		t.Fatal("expected an error for a number element")
+	}
+	if strings.Contains(err.Error(), "sk-secret-value") {
+		t.Fatalf("error echoes a key: %v", err)
+	}
+}
+
+func TestFetchClientKeysEmptyBaseURL(t *testing.T) {
+	if _, err := FetchClientKeys(context.Background(), "  ", "mgmt"); err == nil {
+		t.Fatal("expected an error for an empty base URL")
 	}
 }
