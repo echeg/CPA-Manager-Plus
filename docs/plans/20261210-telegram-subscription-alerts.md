@@ -198,26 +198,26 @@
 ## Implementation Steps
 
 ### Task 1: CPA snapshot client and quota-signal parsing
-- [ ] create `apps/manager-server/internal/service/alerting/cpa.go`:
+- [x] create `apps/manager-server/internal/service/alerting/cpa.go`:
   - types `CredentialState` (provider, auth_index, auth type, label/account, status, disabled, unavailable, quota_blocked, next_retry_after, observed_at, weekly window used percent + reset, Codex plan type) and `RoutingState`;
   - fetch `GET /v8/management/credentials` and `GET /v8/management/routing/profiles` for a given base URL + management key, with an injected `*http.Client` (10 s timeout) and the bounded-read pattern of `cpaauthfiles/client.go:187-201`;
   - errors carry only method, path and status code, never the response body.
-- [ ] parse the weekly window:
+- [x] parse the weekly window:
   - Claude: `Anthropic-Ratelimit-Unified-7d-Utilization` (fraction -> percent) and `-7d-Reset` (unix s), case-insensitive.
   - Codex: pass `quota.signals` to `usage.ParseResponseHeaderMetadata(signals, observedAt)`, take `.Quota`, pick the window with the longest `WindowMinutes` from Primary/Secondary, and take `PlanType`.
   - Missing or garbage values yield "unknown", never a panic.
-- [ ] parse routing profiles into fallback targets:
+- [x] parse routing profiles into fallback targets:
   - per profile (shared + each key profile) and provider: `mode`, `api-credential`, `fallback.target`.
   - Each key profile is identified by `usage.NormalizeOpaqueHashForPersistence(rawKey)`. The raw key is dropped immediately and never kept in any struct that outlives the parse.
-- [ ] add the `assertNoSecrets` test helper (`alerting/secrets_test.go` or `internal/testutil`)
-- [ ] write tests with JSON fixtures shaped like the live sample (synthetic values, no real keys):
+- [x] add the `assertNoSecrets` test helper (`alerting/secrets_test.go` or `internal/testutil`)
+- [x] write tests with JSON fixtures shaped like the live sample (synthetic values, no real keys):
   - full parse; canonical and lower-case headers; missing quota; malformed numbers;
   - Codex weekly window selection;
   - the key hash equals `usage.NormalizeOpaqueHashForPersistence` of the same key.
-- [ ] write error tests:
+- [x] write error tests:
   - non-2xx, timeout, oversized body, invalid JSON;
   - a hostile body echoing the management key and a raw client key never reaches error text or logs (`assertNoSecrets`).
-- [ ] run `cd apps/manager-server && go test ./internal/service/alerting/...` - must pass before task 2
+- [x] run `cd apps/manager-server && go test ./internal/service/alerting/...` - must pass before task 2
 
 ### Task 2: Codex plan weights
 - [ ] create `alerting/planweight.go`:

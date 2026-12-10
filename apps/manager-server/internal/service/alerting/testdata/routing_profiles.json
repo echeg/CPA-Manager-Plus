@@ -1,0 +1,32 @@
+{
+  "supported": true,
+  "shared": {
+    "session-affinity": false,
+    "selection": {},
+    "claude-fallback": {"enabled": true, "mappings": []},
+    "providers": {
+      "claude": {"disabled": false, "mode": "subscription", "api-credential": "claude-api", "fallback": {"target": "api", "mode": "", "mappings": []}},
+      "codex": {"disabled": false, "mode": "subscription", "api-credential": "codex-api", "fallback": {"target": "api", "mode": "", "mappings": []}}
+    }
+  },
+  "keys": [
+    {
+      "key": "client-key-synthetic-0001-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJ",
+      "profile": {
+        "providers": {
+          "claude": {"disabled": false, "mode": "api", "api-credential": "claude-api", "fallback": {"target": "", "mappings": []}},
+          "codex": {"disabled": true, "mode": "Subscription", "api-credential": "", "fallback": {"target": "Codex", "mappings": []}}
+        }
+      }
+    },
+    {
+      "key": "",
+      "profile": {"providers": {}}
+    }
+  ],
+  "api_credentials": {
+    "claude": [{"auth_index": "claude-api", "label": "Claude API", "base_url": "https://api.example.test", "disabled": false}],
+    "codex": [{"auth_index": "codex-api", "label": "Codex API", "base_url": "", "disabled": true}]
+  },
+  "selection_options": {"narrowing": [], "pickers": []}
+}
