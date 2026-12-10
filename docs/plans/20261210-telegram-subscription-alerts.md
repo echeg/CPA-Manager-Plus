@@ -482,11 +482,11 @@
   - the System card uses `IconTriangleAlert` and the same `updates.available` guard as Usage export.
 
 ### Task 16: Verify acceptance criteria
-- [ ] confirm the Task 10 acceptance tests and the Task 13 endpoint tests pass unchanged
-- [ ] run `npm run manager-server:test` and `cd apps/manager-server && go test -race ./internal/service/alerting/...`
-- [ ] run `npm run type-check`, `npm run lint`, `npm run test`
-- [ ] run `npm run build` and `npm run check:demo-isolation`
-- [ ] run `gofmt -l apps/manager-server/internal/service/alerting apps/manager-server/internal/http/controller/alerts apps/manager-server/internal/repository/setting` - must print nothing
+- [x] confirm the Task 10 acceptance tests and the Task 13 endpoint tests pass unchanged
+- [x] run `npm run manager-server:test` and `cd apps/manager-server && go test -race ./internal/service/alerting/...`
+- [x] run `npm run type-check`, `npm run lint`, `npm run test`
+- [x] run `npm run build` and `npm run check:demo-isolation`
+- [x] run `gofmt -l apps/manager-server/internal/service/alerting apps/manager-server/internal/http/controller/alerts apps/manager-server/internal/repository/setting` - must print nothing
 
 ### Task 17: [Final] Update documentation
 - [ ] add an "Alerts" section to `docs/personal-quota.md`:
