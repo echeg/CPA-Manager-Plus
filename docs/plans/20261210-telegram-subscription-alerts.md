@@ -301,17 +301,18 @@
 - [x] run `cd apps/manager-server && go test ./internal/service/alerting/...` - must pass before task 7
 
 ### Task 7: Capacity and CPA-unreachable detectors
-- [ ] create `alerting/detect_capacity.go`:
+- [x] create `alerting/detect_capacity.go`:
   - per provider (claude, codex) over subscription credentials that are not disabled: M = count, available = not `quota_blocked` and not `unavailable`;
   - `capacity:<provider>` warning when available <= threshold, critical when available == 0; no condition when M == 0;
   - data: N, M, the soonest future `next_retry_after` among blocked credentials.
   - ➕ above the threshold, emit `capacity:<provider>` with `SeverityNone` and the current N/M so the engine resolve message reads "2 of 7 available" (Task 3 engine: a `SeverityNone` condition resolves a firing key and lends it its data)
-- [ ] create `alerting/detect_cpa.go`: from the last successful poll time, `cpa_unreachable` is present after 5 min of failed polls. While polls fail, the service does not apply the poll-based kinds (capacity, forecast) and down's removal-based resolution.
-- [ ] write table tests:
+- [x] create `alerting/detect_cpa.go`: from the last successful poll time, `cpa_unreachable` is present after 5 min of failed polls. While polls fail, the service does not apply the poll-based kinds (capacity, forecast) and down's removal-based resolution.
+- ➕ `detect_cpa.go` is a `CPAReachability` tracker (`RecordPoll(now, err)`, `Failing()`, `LastSuccess()`, `LastError()`, `Conditions(now)`); it times the outage from the first failed poll when none succeeded since the start, and keeps only `CPAError` text (anything else becomes "CPA poll failed"). Skipping the poll-based kinds while `Failing()` is wired in the service (Task 10).
+- [x] write table tests:
   - 7 credentials with 4 blocked and threshold 1 give nothing; 6 blocked give a warning; 7 blocked give severity critical;
   - disabled credentials are excluded from M; the soonest reset is selected;
   - unreachable timing at 4:59 and 5:01.
-- [ ] run `cd apps/manager-server && go test ./internal/service/alerting/...` - must pass before task 8
+- [x] run `cd apps/manager-server && go test ./internal/service/alerting/...` - must pass before task 8
 
 ### Task 8: Forecast
 - [ ] create `alerting/forecast.go` with an in-memory sample buffer per credential:
