@@ -35,6 +35,10 @@ type Repository interface {
 	LoadUsageExportSettings(ctx context.Context) (model.UsageExportSettings, bool, error)
 	SaveUsageExportState(ctx context.Context, data []byte) error
 	LoadUsageExportState(ctx context.Context) ([]byte, error)
+	SaveAlertSettings(ctx context.Context, settings model.AlertSettings) error
+	LoadAlertSettings(ctx context.Context) (model.AlertSettings, bool, error)
+	SaveAlertState(ctx context.Context, data []byte) error
+	LoadAlertState(ctx context.Context) ([]byte, error)
 	HasHistoricalData(ctx context.Context) (bool, error)
 }
 
@@ -47,6 +51,12 @@ type repository struct {
 	unreadableKeyMu     sync.Mutex
 	unreadableKeyLogged bool
 	unreadableKey       string
+
+	// unreadableBotTokenMu guards the stored alert bot token whose decrypt
+	// failure was last logged, so it is logged once, not per read.
+	unreadableBotTokenMu     sync.Mutex
+	unreadableBotTokenLogged bool
+	unreadableBotToken       string
 }
 
 func New(db *sql.DB, protector ...*security.Protector) Repository {

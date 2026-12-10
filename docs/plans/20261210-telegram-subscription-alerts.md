@@ -255,19 +255,19 @@
 - [x] run `cd apps/manager-server && go test ./internal/service/alerting/...` - must pass before task 4
 
 ### Task 4: Settings and state persistence with an encrypted bot token
-- [ ] add `internal/repository/setting/alerts.go`:
+- [x] add `internal/repository/setting/alerts.go`:
   - keys `alerts_settings_v1` and `alerts_state_v1`;
   - `LoadAlertSettings`/`SaveAlertSettings`/`LoadAlertState`/`SaveAlertState`, added to the `setting.Repository` interface (`repository.go:21-39`);
   - the bot token is protected like the usage export service key. An undecryptable token is kept in `UnreadableBotToken`, written back on save, flagged `BotTokenUnreadable`, and logged once without its value (own once-only log fields, as `usage_export.go:94-103`).
-- [ ] add `model.AlertSettings` and `alerting/settings.go`:
+- [x] add `model.AlertSettings` and `alerting/settings.go`:
   - fields: enabled; chat id; language (`ru`|`en`, default ru); revision.
   - Token: empty keeps; `clear_bot_token` removes; both -> error.
   - Bounds: capacity threshold 0..50 (default 1); forecast horizon hours 1..72 (default 12); down after minutes 1..60 (default 5); fallback quiet minutes 1..240 (default 15).
   - Per-kind toggles: down, capacity, forecast, fallback, cpa_unreachable; all on by default.
   - Validation uses stable error codes like `usageexport.SettingsError`. The revision check refuses stale saves. Enabling requires a readable token and a chat id.
-- [ ] write tests for settings validation: every bound, token keep/clear/conflict, enabling without token/chat, enabling with an unreadable token, revision conflict
-- [ ] write repository tests: round trip, token encrypted at rest when a protector exists, unreadable token written back unchanged, plaintext passthrough in `testutil.NewStore`, state round trip
-- [ ] run `npm run manager-server:test` - must pass before task 5
+- [x] write tests for settings validation: every bound, token keep/clear/conflict, enabling without token/chat, enabling with an unreadable token, revision conflict
+- [x] write repository tests: round trip, token encrypted at rest when a protector exists, unreadable token written back unchanged, plaintext passthrough in `testutil.NewStore`, state round trip
+- [x] run `npm run manager-server:test` - must pass before task 5
 
 ### Task 5: Telegram notifier
 - [ ] create `alerting/notifier.go` with `type Notifier interface { Send(ctx, Message) error }`
