@@ -168,12 +168,12 @@
 - ➕ `npm run lint` failed on a react-hooks/set-state-in-effect error that was already in `useUsageAnalytics.ts`; fixed by storing the routing keys together with the request they answer
 
 ### Task 8: Verify acceptance criteria
-- [ ] verify all requirements from Overview are implemented: snapshot of all aliases after usage uploads, credential filter, isolated status, receiver identity guard
-- [ ] search the changed files for `https?://` hosts other than `receiver.example` and loopback, and confirm no receiver product or organization name appears in code, tests, docs or commit messages
-- [ ] confirm the edge cases are covered by the named tests of Tasks 1-6: empty alias table sends `aliases: []`, 1001 aliases send nothing, CPA unreachable sends nothing, receiver 404 leaves usage unaffected
-- [ ] run `go test -race ./...` in `apps/manager-server` and `npm run test` at the repo root
-- [ ] run `npm run lint`, `npm run type-check` and `gofmt -l internal/service/usageexport internal/service/cpa internal/app` (no output)
-- [ ] run `go test -coverprofile=c.out ./internal/service/usageexport/ && go tool cover -func=c.out` and confirm `buildAliasSnapshot`, `putAliases`, `syncAliases` and `ClientKeysFromSetup` are at least 80% covered
+- [x] verify all requirements from Overview are implemented: snapshot of all aliases after usage uploads, credential filter, isolated status, receiver identity guard
+- [x] search the changed files for `https?://` hosts other than `receiver.example` and loopback, and confirm no receiver product or organization name appears in code, tests, docs or commit messages
+- [x] confirm the edge cases are covered by the named tests of Tasks 1-6: empty alias table sends `aliases: []`, 1001 aliases send nothing, CPA unreachable sends nothing, receiver 404 leaves usage unaffected
+- [x] run `go test -race ./...` in `apps/manager-server` and `npm run test` at the repo root
+- [x] run `npm run lint`, `npm run type-check` and `gofmt -l internal/service/usageexport internal/service/cpa internal/app` (no output)
+- [x] run `go test -coverprofile=c.out ./internal/service/usageexport/ && go tool cover -func=c.out` and confirm `buildAliasSnapshot`, `putAliases`, `syncAliases` and `ClientKeysFromSetup` are at least 80% covered
 
 ### Task 9: [Final] Update documentation
 - [ ] update `apps/docs/en/operations/usage-export.md` and `apps/docs/operations/usage-export.md`: "What Is Sent And To Whom" now includes key aliases (alias text, key hash, update time) and the hashes of keys without a sent alias; describe the credential filter, that the client key list is read from CPA and its absence sends nothing, the `alias_sync` status, its outcomes and every code from Technical Details, and that an older receiver (404) only produces a warning; keep both language versions in step
