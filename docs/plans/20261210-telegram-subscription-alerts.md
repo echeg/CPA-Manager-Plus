@@ -345,21 +345,25 @@
 - [x] run `cd apps/manager-server && go test ./internal/service/alerting/...` - must pass before task 9
 
 ### Task 9: Fallback detector
-- [ ] create `alerting/detect_fallback.go`:
+- [x] create `alerting/detect_fallback.go`:
   - From the latest `RoutingState`, resolve the profile of each event: the key profile whose hash equals `event.APIKeyHash` (`strings.EqualFold`), else shared.
   - An event is an API-key fallback when `AuthType` is apikey, the profile's provider has `fallback.target == "api"`, `mode != "api"`, and `api-credential == event.AuthIndex`.
   - An event is a Claude->Codex fallback when the provider is `codex` and `RequestedModel` starts with `claude-`.
   - Episodes are per provider (`fallback:<provider>`); the Codex leg counts under claude. Each holds the target label, the request count, the start time and the newest event time (`event.TimestampMS`), and serialises into the engine `State`.
   - An episode opens at the first matching event whose time is within the quiet window of now. It is present until `fallback quiet minutes` pass without events. The resolve message carries the count and duration.
   - Before the first successful routing poll, apikey events are ignored with one log line.
-- [ ] write table tests:
+- ➕ Implemented as `FallbackDetector` with `SetRouting(RoutingState)` (called after each successful routing poll; routing is never persisted), `Observe(now, settings, events) (opened bool)` for the Task 11 wake, `Conditions(now, settings)` and `Reset()`; state lives under `State.Detectors["fallback"]`. Details:
+  - the latest episode per provider is kept after it closes and yields a `SeverityNone` condition carrying the count and span, so `Conditions` stays pure and the engine resolves with the final data; a later matching event replaces it with a new episode;
+  - a matching event joins an open episode even when it is older than the window (backlog of an ongoing fallback); event times in the future are clamped to now;
+  - a provider marked `disabled` in the profile is never a fallback; the target label is the routing `api_credentials` label, else the event label snapshot (empty renders as "API key"); the Claude->Codex leg is labelled "Codex" and needs no routing data.
+- [x] write table tests:
   - a shared-profile fallback;
   - a key profile with fallback off and the same credential in `mode: api` (not counted);
   - an uppercase `APIKeyHash`; the Claude->Codex model;
   - the episode count and its close after the quiet time;
   - a stale backlog event does not open an episode; no routing data;
   - a state round trip keeps an open episode.
-- [ ] run `cd apps/manager-server && go test ./internal/service/alerting/...` - must pass before task 10
+- [x] run `cd apps/manager-server && go test ./internal/service/alerting/...` - must pass before task 10
 
 ### Task 10: Alerting service core (one tick)
 - [ ] create `alerting/service.go`:
