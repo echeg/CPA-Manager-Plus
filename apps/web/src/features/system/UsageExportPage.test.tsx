@@ -80,6 +80,7 @@ const state = (
     backfill_from: null,
     backfill_until: null,
     backfill_expired: false,
+    alias_sync: null,
     ...patch.status,
   },
 });
@@ -310,6 +311,78 @@ describe('UsageExportPage', () => {
     const capped = text(byTestId('usage-export-warning-capped'));
     expect(capped).toContain('usage_export.warning_capped_expired');
     expect(capped).toContain('2025-11-01 01:00');
+  });
+
+  describe('alias sync row', () => {
+    const aliasSync = (
+      patch: Partial<NonNullable<UsageExportState['status']['alias_sync']>> = {}
+    ): NonNullable<UsageExportState['status']['alias_sync']> => ({
+      outcome: 'ok',
+      code: '',
+      at: '2026-12-10T10:00:00Z',
+      sent: 3,
+      filtered: 1,
+      stored: 2,
+      removed: 4,
+      rejected: 0,
+      receiver_base_url: 'https://receiver.example',
+      source: 'cpa-main',
+      ...patch,
+    });
+    const renderAliasSync = async (
+      alias: UsageExportState['status']['alias_sync']
+    ): Promise<string | null> => {
+      mocks.get.mockResolvedValue(state({ status: { alias_sync: alias } }));
+      await renderPage();
+      const rows = queryTestId('usage-export-alias-sync');
+      return rows.length ? text(rows[0]) : null;
+    };
+
+    it('is hidden while no alias sync ran for this receiver', async () => {
+      expect(await renderAliasSync(null)).toBeNull();
+      expect(text(root()).includes('usage_export.alias_sync.label')).toBe(false);
+    });
+
+    it.each(['ok', 'stale'] as const)('shows the time and counts for %s', async (outcome) => {
+      const row = await renderAliasSync(aliasSync({ outcome }));
+      expect(row).toContain('usage_export.alias_sync.outcome_' + outcome);
+      expect(row).toContain('usage_export.alias_sync.counts');
+      expect(row).toContain('"sent":3,"filtered":1,"stored":2,"removed":4');
+      expect(row).not.toContain('usage_export.never');
+      expect(text(root())).toContain('usage_export.alias_sync.label');
+    });
+
+    it.each([
+      ['warning', 'not_supported'],
+      ['warning', 'unavailable'],
+      ['warning', 'aliases_rejected'],
+      ['skipped', 'client_keys_unavailable'],
+      ['skipped', 'too_many_aliases'],
+    ] as const)('explains %s code %s with its own text', async (outcome, code) => {
+      const row = await renderAliasSync(aliasSync({ outcome, code, rejected: 5 }));
+      expect(row).toContain('usage_export.alias_sync.outcome_' + outcome);
+      expect(row).toContain('usage_export.alias_sync.code_' + code);
+      expect(row).not.toContain('usage_export.alias_sync.code_other');
+      expect(row).not.toContain('usage_export.alias_sync.counts');
+    });
+
+    it('passes the rejected count to its explanation', async () => {
+      const row = await renderAliasSync(
+        aliasSync({ outcome: 'warning', code: 'aliases_rejected', rejected: 5 })
+      );
+      expect(row).toContain('"rejected":5');
+    });
+
+    it('names the HTTP status of any other receiver answer', async () => {
+      const row = await renderAliasSync(aliasSync({ outcome: 'warning', code: 'http_502' }));
+      expect(row).toContain('usage_export.alias_sync.code_http_status:{"status":"502"}');
+      expect(row).not.toContain('usage_export.alias_sync.code_other');
+    });
+
+    it('falls back to a text naming an unexplained code', async () => {
+      const row = await renderAliasSync(aliasSync({ outcome: 'warning', code: 'timeout' }));
+      expect(row).toContain('usage_export.alias_sync.code_other:{"code":"timeout"}');
+    });
   });
 
   it('refreshes an unedited form with settings changed elsewhere', async () => {

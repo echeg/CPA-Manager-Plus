@@ -387,7 +387,7 @@ If `Disable Panel Auto Updates` is enabled, CPA only downloads the panel again w
 
 No telemetry is uploaded. CPAMP does not include analytics SDKs and does not require a cloud account. By default it connects only to the CPA Gateway you configure; optional features such as model price sync, OAuth, and provider checks call external services only when you explicitly configure or trigger them.
 
-[Usage export](../operations/usage-export.md) is off by default. When it is enabled or run manually, it sends hourly usage totals per API key hash (calls, tokens, and estimated cost per model) to the billing receiver you configured. Raw API keys and request content are never sent.
+[Usage export](../operations/usage-export.md) is off by default. When it is enabled or run manually, it sends hourly usage totals per API key hash (calls, tokens, and estimated cost per model) and the client key aliases with their key hashes to the billing receiver you configured. Aliases that could be a credential are filtered out before sending. Raw API keys and request content are never sent.
 
 ## Does The Demo Site Connect To A Real Backend?
 

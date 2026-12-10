@@ -204,6 +204,8 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 	if err != nil {
 		return Status{}, fmt.Errorf("loading the usage export status: %w", err)
 	}
+	// The admin key fingerprints are never shown.
+	state.AdminKeyFingerprints = nil
 	// The pending backfill as of now, so the page never offers a start hour
 	// the receiver has meanwhile aged out.
 	// A gap that is lost entirely is not offered at all.
@@ -212,6 +214,14 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 	state.setBackfill(gap)
 	// Nor a warning's hour that aged out since the run.
 	state.LastRun.dropAgedStarts(now)
+	// An alias result of a receiver or source no longer configured says
+	// nothing about the current one.
+	if state.AliasSync != nil {
+		current, _, err := s.store.LoadUsageExportSettings(ctx)
+		if err != nil || !sameReceiver(current, state.AliasSync.receiverSettings()) {
+			state.AliasSync = nil
+		}
+	}
 	return Status{Running: running, storedState: state}, nil
 }
 

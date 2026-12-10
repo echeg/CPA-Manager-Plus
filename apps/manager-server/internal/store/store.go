@@ -143,6 +143,7 @@ type UsagePricingAccountSnapshot struct {
 
 type Store struct {
 	db            *sql.DB
+	protector     *security.Protector
 	modelPricesMu sync.RWMutex
 
 	Settings         setting.Repository
@@ -171,8 +172,13 @@ func Open(path string, protector ...*security.Protector) (*Store, error) {
 }
 
 func New(db *sql.DB, protector ...*security.Protector) *Store {
+	var p *security.Protector
+	if len(protector) > 0 {
+		p = protector[0]
+	}
 	return &Store{
 		db:               db,
+		protector:        p,
 		Settings:         setting.New(db, protector...),
 		UsageEvents:      usageevent.New(db),
 		DeadLetters:      deadletter.New(db),
@@ -189,6 +195,12 @@ func New(db *sql.DB, protector ...*security.Protector) *Store {
 		UsageMonitoring:  usagemonitoring.New(db),
 		UsageRollups:     usagerollup.New(db),
 	}
+}
+
+// Protector returns the data key protector the stored secrets are encrypted
+// with, or nil when the store was opened without one.
+func (s *Store) Protector() *security.Protector {
+	return s.protector
 }
 
 func (s *Store) Close() error {

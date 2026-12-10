@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"log"
 	"time"
+
+	appmodel "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 )
 
 // Run triggers recorded in the status.
@@ -52,6 +54,40 @@ func (r *RunSummary) dropAgedStarts(now time.Time) {
 	}
 }
 
+// Alias sync outcomes recorded in AliasSyncStatus.Outcome.
+const (
+	AliasOutcomeOK      = "ok"
+	AliasOutcomeStale   = "stale"
+	AliasOutcomeWarning = "warning"
+	AliasOutcomeSkipped = "skipped"
+)
+
+// AliasSyncStatus is the outcome of the last alias sync. It carries counts and
+// a fixed code only, never an alias, a key hash or the receiver's error text.
+// ReceiverBaseURL and Source name where the snapshot went, so a result of a
+// receiver that is no longer configured is never shown for the current one.
+type AliasSyncStatus struct {
+	// Outcome is ok, stale, warning or skipped.
+	Outcome string `json:"outcome"`
+	// Code explains a warning or a skipped sync; empty otherwise.
+	Code     string    `json:"code"`
+	At       time.Time `json:"at"`
+	Sent     int       `json:"sent"`
+	Filtered int       `json:"filtered"`
+	Stored   int64     `json:"stored"`
+	Removed  int64     `json:"removed"`
+	Rejected int64     `json:"rejected"`
+	// ReceiverBaseURL is the normalized base URL the snapshot was sent to.
+	ReceiverBaseURL string `json:"receiver_base_url"`
+	Source          string `json:"source"`
+}
+
+// receiverSettings returns the receiver identity the alias result belongs to,
+// in the form sameReceiver compares.
+func (a *AliasSyncStatus) receiverSettings() appmodel.UsageExportSettings {
+	return appmodel.UsageExportSettings{ReceiverBaseURL: a.ReceiverBaseURL, Source: a.Source}
+}
+
 // storedState is the persisted part of the status, written once per run.
 type storedState struct {
 	LastFinishedAt *time.Time  `json:"last_finished_at"`
@@ -76,6 +112,17 @@ type storedState struct {
 	// can no longer be sent; BackfillFrom names the oldest one that still
 	// can. Cleared together with BackfillFrom.
 	BackfillExpired bool `json:"backfill_expired"`
+	// AliasSync is the last alias sync's outcome; nil until one ran. It is
+	// independent of the usage fields above: an alias result never changes
+	// them, and the usage outcome never changes it.
+	AliasSync *AliasSyncStatus `json:"alias_sync"`
+	// AdminKeyFingerprints remember the key hashes the alias sync found to
+	// be the admin key's (aliasSnapshot.AdminKeyHashes), so they stay unsent
+	// after the key leaves CPA's client list. Each is a salted fingerprint
+	// (newAdminKeyFingerprint), never the hash itself; a reset of the admin
+	// key keeps them. The one of the Management Key or the service key is
+	// sealed with the data key (newFingerprints). Status never returns them.
+	AdminKeyFingerprints []string `json:"admin_key_fingerprints,omitempty"`
 }
 
 // backfillGap is a range of hours a capped catch-up left unsent.
@@ -205,7 +252,13 @@ type Status struct {
 
 // loadState reads the stored status. A value that cannot be parsed is logged
 // and treated as "no status yet" so a damaged row never breaks the page or the
-// next run, which overwrites it. Only a failed read is returned as an error.
+// next run, which overwrites it. The alias sync's fields are read on their
+// own: damage confined to one of them costs only that field, never the usage
+// fields, whose backfill_from is the only record of hours still owed. The
+// admin key fingerprints that can still be read are kept, each one alone:
+// damage elsewhere, or in another entry, must not let the alias sync send a
+// hash it remembered, nor the next write erase it. Only a failed read is
+// returned as an error.
 func loadState(ctx context.Context, store settingsStore) (storedState, error) {
 	data, err := store.LoadUsageExportState(ctx)
 	if err != nil {
@@ -214,10 +267,55 @@ func loadState(ctx context.Context, store settingsStore) (storedState, error) {
 	if len(data) == 0 {
 		return storedState{}, nil
 	}
-	var state storedState
-	if err := json.Unmarshal(data, &state); err != nil {
-		log.Printf("[usage-export] ignoring an unreadable stored status: %v", err)
-		return storedState{}, nil
+	// The usage fields: the outer fields hide the embedded alias sync ones,
+	// so damage there does not fail this decode.
+	var usage struct {
+		storedState
+		AliasSync            json.RawMessage `json:"alias_sync"`
+		AdminKeyFingerprints json.RawMessage `json:"admin_key_fingerprints"`
 	}
+	state := storedState{}
+	if err := json.Unmarshal(data, &usage); err != nil {
+		log.Printf("[usage-export] ignoring an unreadable stored status, except the alias sync fields that still read: %v", err)
+	} else {
+		state = usage.storedState
+	}
+	// The alias sync's fields, in a pass of their own: a usage field that
+	// fails to decode can stop the first pass before them.
+	var aliasFields struct {
+		AliasSync            json.RawMessage `json:"alias_sync"`
+		AdminKeyFingerprints json.RawMessage `json:"admin_key_fingerprints"`
+	}
+	if json.Unmarshal(data, &aliasFields) != nil {
+		return state, nil
+	}
+	if len(aliasFields.AliasSync) > 0 && json.Unmarshal(aliasFields.AliasSync, &state.AliasSync) != nil {
+		log.Printf("[usage-export] ignoring the unreadable alias sync result of the stored status")
+		state.AliasSync = nil
+	}
+	state.AdminKeyFingerprints = decodeFingerprints(aliasFields.AdminKeyFingerprints)
 	return state, nil
+}
+
+// decodeFingerprints reads the stored admin key fingerprints, keeping every
+// entry that is a non-empty string. The entries' text is never logged.
+func decodeFingerprints(raw json.RawMessage) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var entries []json.RawMessage
+	if json.Unmarshal(raw, &entries) != nil {
+		log.Printf("[usage-export] ignoring the unreadable admin key fingerprints of the stored status")
+		return nil
+	}
+	var fingerprints []string
+	for _, entry := range entries {
+		var fingerprint string
+		if json.Unmarshal(entry, &fingerprint) != nil || fingerprint == "" {
+			log.Printf("[usage-export] ignoring an unreadable admin key fingerprint of the stored status")
+			continue
+		}
+		fingerprints = append(fingerprints, fingerprint)
+	}
+	return fingerprints
 }

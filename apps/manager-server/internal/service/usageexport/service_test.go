@@ -12,6 +12,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -108,18 +109,52 @@ func (r *recordingAnalytics) readTime(t *testing.T, bucket string) time.Time {
 	return at
 }
 
-// fakeReceiver serves the gateway-usage contract: the cursor on GET, a strict
-// upload on POST. Uploads are decoded into the test-only contract structs.
+// fakeReceiver serves the gateway-usage contract (the cursor on GET, a strict
+// upload on POST) and the alias contract (a strict snapshot on PUT to
+// aliasPath). Uploads and alias snapshots are decoded into the test-only
+// contract structs; every request is recorded in arrival order.
 type fakeReceiver struct {
 	t   *testing.T
 	srv *httptest.Server
 
 	mu         sync.Mutex
 	latest     *string
+	failState  func(w http.ResponseWriter) bool
 	failUpload func(w http.ResponseWriter) bool
 	stateReqs  []*http.Request
 	uploads    []contractRequest
 	auths      []string
+	requests   []receivedRequest
+	aliasPuts  []contractAliasRequest
+	// aliasStatus and aliasAnswer replace the default alias answer (200 with
+	// every alias stored) when set.
+	aliasStatus int
+	aliasAnswer string
+	// onAlias runs after an alias snapshot is recorded and before it is
+	// answered, outside the lock, so it may block on the request's context.
+	onAlias func(req *http.Request)
+}
+
+// receivedRequest is one request the fake receiver saw.
+type receivedRequest struct {
+	method string
+	path   string
+	body   []byte
+}
+
+// contractAlias and contractAliasRequest are the receiver's alias contract,
+// kept apart from the production types so a renamed member fails the test.
+type contractAlias struct {
+	KeyHash     string `json:"keyHash"`
+	Alias       string `json:"alias"`
+	UpdatedAtMs int64  `json:"updatedAtMs"`
+}
+
+type contractAliasRequest struct {
+	Source         string          `json:"source"`
+	GeneratedAt    string          `json:"generatedAt"`
+	Aliases        []contractAlias `json:"aliases"`
+	OtherKeyHashes []string        `json:"otherKeyHashes"`
 }
 
 func newFakeReceiver(t *testing.T) *fakeReceiver {
@@ -131,28 +166,41 @@ func newFakeReceiver(t *testing.T) *fakeReceiver {
 }
 
 func (r *fakeReceiver) serve(w http.ResponseWriter, req *http.Request) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.auths = append(r.auths, req.Header.Get("Authorization"))
-	if req.URL.Path != receiverPath {
-		r.t.Errorf("unexpected path %q", req.URL.Path)
-		w.WriteHeader(http.StatusNotFound)
+	raw, err := io.ReadAll(req.Body)
+	if err != nil {
+		r.t.Errorf("read request: %v", err)
 		return
 	}
+	r.mu.Lock()
+	r.auths = append(r.auths, req.Header.Get("Authorization"))
+	r.requests = append(r.requests, receivedRequest{method: req.Method, path: req.URL.Path, body: raw})
+	r.mu.Unlock()
+	switch req.URL.Path {
+	case receiverPath:
+		r.serveUsage(w, req, raw)
+	case aliasPath:
+		r.serveAliases(w, req, raw)
+	default:
+		r.t.Errorf("unexpected path %q", req.URL.Path)
+		w.WriteHeader(http.StatusNotFound)
+	}
+}
+
+func (r *fakeReceiver) serveUsage(w http.ResponseWriter, req *http.Request, raw []byte) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	switch req.Method {
 	case http.MethodGet:
 		r.stateReqs = append(r.stateReqs, req.Clone(context.Background()))
+		if r.failState != nil && r.failState(w) {
+			return
+		}
 		latest := "null"
 		if r.latest != nil {
 			latest = `"` + *r.latest + `"`
 		}
 		writeJSON(w, http.StatusOK, `{"source":"cpa-main","latestBucket":`+latest+`,"lastUploadAt":null}`)
 	case http.MethodPost:
-		raw, err := io.ReadAll(req.Body)
-		if err != nil {
-			r.t.Errorf("read upload: %v", err)
-			return
-		}
 		dec := json.NewDecoder(bytes.NewReader(raw))
 		dec.DisallowUnknownFields()
 		var body contractRequest
@@ -179,6 +227,58 @@ func (r *fakeReceiver) serve(w http.ResponseWriter, req *http.Request) {
 	}
 }
 
+// serveAliases records a strict alias snapshot and answers it with the
+// configured status and answer.
+func (r *fakeReceiver) serveAliases(w http.ResponseWriter, req *http.Request, raw []byte) {
+	if req.Method != http.MethodPut {
+		r.t.Errorf("alias request with method %s", req.Method)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var body contractAliasRequest
+	if err := dec.Decode(&body); err != nil {
+		r.t.Errorf("alias snapshot breaks the contract: %v\n%s", err, raw)
+	}
+	if body.Aliases == nil {
+		r.t.Errorf("alias snapshot without an aliases array: %s", raw)
+	}
+	r.mu.Lock()
+	r.aliasPuts = append(r.aliasPuts, body)
+	status, answer, hook := r.aliasStatus, r.aliasAnswer, r.onAlias
+	r.mu.Unlock()
+	if hook != nil {
+		hook(req)
+	}
+	if status == 0 {
+		status = http.StatusOK
+	}
+	if answer == "" {
+		answer = fmt.Sprintf(`{"stored":%d,"removed":0,"rejected":0,"stale":false}`, len(body.Aliases))
+	}
+	writeJSON(w, status, answer)
+}
+
+// setAliasAnswer makes every later alias snapshot answer status and answer.
+func (r *fakeReceiver) setAliasAnswer(status int, answer string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.aliasStatus, r.aliasAnswer = status, answer
+}
+
+func (r *fakeReceiver) gotAliasPuts() []contractAliasRequest {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]contractAliasRequest(nil), r.aliasPuts...)
+}
+
+func (r *fakeReceiver) gotRequests() []receivedRequest {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]receivedRequest(nil), r.requests...)
+}
+
 func (r *fakeReceiver) setLatest(bucket string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -189,6 +289,87 @@ func (r *fakeReceiver) gotUploads() []contractRequest {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]contractRequest(nil), r.uploads...)
+}
+
+func TestFakeReceiverRecordsTheAliasSnapshot(t *testing.T) {
+	ctx := context.Background()
+	rcv := newFakeReceiver(t)
+	var hooked int
+	rcv.mu.Lock()
+	rcv.onAlias = func(req *http.Request) { hooked++ }
+	rcv.mu.Unlock()
+	c, err := newReceiverClient(rcv.srv.URL, testServiceKey, "cpa-main", rcv.srv.Client())
+	if err != nil {
+		t.Fatalf("newReceiverClient: %v", err)
+	}
+	c.sleep = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+
+	if _, err := c.fetchState(ctx); err != nil {
+		t.Fatalf("fetch state: %v", err)
+	}
+	result, code, err := c.putAliases(ctx, aliasRequest{
+		GeneratedAt:    testAliasAt,
+		Aliases:        []aliasEntry{{KeyHash: testAliasHashA, Alias: "Team A", UpdatedAtMs: 1700000000000}},
+		OtherKeyHashes: []string{testAliasHashB},
+	})
+	if err != nil || code != "" || result != (aliasResult{Stored: 1}) {
+		t.Fatalf("default answer: result = %+v, code = %q, err = %v", result, code, err)
+	}
+
+	puts := rcv.gotAliasPuts()
+	if len(puts) != 1 {
+		t.Fatalf("alias snapshots = %d, want 1", len(puts))
+	}
+	put := puts[0]
+	if put.Source != "cpa-main" || put.GeneratedAt != testAliasAt ||
+		len(put.Aliases) != 1 || put.Aliases[0] != (contractAlias{KeyHash: testAliasHashA, Alias: "Team A", UpdatedAtMs: 1700000000000}) ||
+		len(put.OtherKeyHashes) != 1 || put.OtherKeyHashes[0] != testAliasHashB {
+		t.Fatalf("alias snapshot = %+v", put)
+	}
+	if hooked != 1 {
+		t.Fatalf("onAlias ran %d times, want 1", hooked)
+	}
+
+	rcv.setAliasAnswer(http.StatusNotFound, `{"error":"not found"}`)
+	if _, code, err := c.putAliases(ctx, aliasRequest{GeneratedAt: testAliasAt}); err != nil || code != aliasCodeNotSupported {
+		t.Fatalf("configured 404: code = %q, err = %v", code, err)
+	}
+	rcv.setAliasAnswer(http.StatusOK, `{"stored":0,"removed":3,"rejected":1,"stale":true}`)
+	result, code, err = c.putAliases(ctx, aliasRequest{GeneratedAt: testAliasAt})
+	if err != nil || code != "" || result != (aliasResult{Removed: 3, Rejected: 1, Stale: true}) {
+		t.Fatalf("configured answer: result = %+v, code = %q, err = %v", result, code, err)
+	}
+
+	puts = rcv.gotAliasPuts()
+	if len(puts) != 3 || puts[1].Aliases == nil || len(puts[1].Aliases) != 0 || puts[1].OtherKeyHashes != nil {
+		t.Fatalf("empty snapshots recorded as %+v", puts[1:])
+	}
+	requests := rcv.gotRequests()
+	want := []receivedRequest{
+		{method: http.MethodGet, path: receiverPath},
+		{method: http.MethodPut, path: aliasPath},
+		{method: http.MethodPut, path: aliasPath},
+		{method: http.MethodPut, path: aliasPath},
+	}
+	if len(requests) != len(want) {
+		t.Fatalf("requests = %d, want %d", len(requests), len(want))
+	}
+	for i, req := range requests {
+		if req.method != want[i].method || req.path != want[i].path {
+			t.Fatalf("request %d = %s %s, want %s %s", i, req.method, req.path, want[i].method, want[i].path)
+		}
+	}
+	if !strings.Contains(string(requests[1].body), `"alias":"Team A"`) {
+		t.Fatalf("recorded body = %s", requests[1].body)
+	}
+	rcv.mu.Lock()
+	auths := append([]string(nil), rcv.auths...)
+	rcv.mu.Unlock()
+	for _, auth := range auths {
+		if auth != "Bearer "+testServiceKey {
+			t.Fatalf("authorization = %q", auth)
+		}
+	}
 }
 
 func (r *fakeReceiver) settings() appmodel.UsageExportSettings {
@@ -1688,15 +1869,27 @@ func TestRunOnceStatusSaveFailure(t *testing.T) {
 
 func TestRunOnceUnconfiguredReceiverRecordsError(t *testing.T) {
 	clock := newFakeClock(runNow)
-	st := &stateStore{}
-	svc := New(st, hourlyStub(windowStart, idleHours))
+	// The previous alias sync belongs to the receiver the stored settings
+	// name, so only a sync that ran could replace it.
+	previousAlias := aliasStatusFixture(AliasOutcomeOK, "", runNow.Add(-time.Hour))
+	st := &stateStore{data: seededAliasState(t, previousAlias), settings: aliasTestSettings()}
+	source := &fakeAliasSource{rows: aliasSyncRows()}
+	keys, keyCalls := fakeClientKeys([]string{syncRawKey}, nil)
+	svc := New(st, hourlyStub(windowStart, idleHours)).WithAliasSync(source, keys)
 	svc.now = clock.now
 
 	err := svc.runOnce(context.Background(), appmodel.UsageExportSettings{Source: "cpa-main"}, TriggerManual, nil)
 	if !errors.Is(err, ErrReceiverURLRequired) {
 		t.Fatalf("err = %v", err)
 	}
-	if state := loadStatus(t, st); !strings.Contains(state.LastError, "not configured") {
+	state := loadStatus(t, st)
+	if !strings.Contains(state.LastError, "not configured") {
 		t.Fatalf("status = %+v", state)
+	}
+	if source.reads() != 0 || *keyCalls != 0 {
+		t.Fatalf("an unconfigured receiver still ran the alias sync: %d alias reads, %d key reads", source.reads(), *keyCalls)
+	}
+	if !reflect.DeepEqual(state.AliasSync, previousAlias) {
+		t.Fatalf("alias_sync = %+v, want the previous %+v", state.AliasSync, previousAlias)
 	}
 }

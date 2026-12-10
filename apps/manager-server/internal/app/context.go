@@ -186,7 +186,7 @@ func fromExisting(
 			codexinspectionsvc.ServiceOptions{AuthFileMutationCoordinator: authFileMutationCoordinator},
 		),
 		MonitoringService:    monitoringService,
-		UsageExportService:   usageexportsvc.New(st.Settings, monitoringService),
+		UsageExportService:   usageexportsvc.New(st.Settings, monitoringService).WithAliasSync(st, usageexportsvc.ClientKeysFromSetup(managerConfigService)).WithAdminKey(cfg.AdminKey).WithProtector(st.Protector()),
 		QuotaSnapshotService: quotasnapshotsvc.New(st),
 		ModelPriceService:    modelpricesvc.NewMultiSourceWithModelsDev(st, modelsDevModelPriceSyncURL, modelPriceSyncURL, openRouterModelPriceSyncURL, managerConfigService),
 		APIKeyAliasService:   apikeyaliassvc.New(st),

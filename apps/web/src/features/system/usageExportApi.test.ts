@@ -47,6 +47,7 @@ const state = (): UsageExportState => ({
     backfill_from: null,
     backfill_until: null,
     backfill_expired: false,
+    alias_sync: null,
   },
 });
 

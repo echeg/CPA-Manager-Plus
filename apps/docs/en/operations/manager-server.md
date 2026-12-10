@@ -39,7 +39,7 @@ Manager Server:
 - Consumes CPA usage events.
 - Persists usage events in SQLite.
 - Provides Dashboard, Request Monitoring, Usage Analytics, Model Pricing, API Key Alias, Usage Import/Export, and Server Codex Inspection APIs.
-- Optionally sends hourly per-key usage to an external billing receiver; see [Usage Export](./usage-export.md).
+- Optionally sends hourly per-key usage and client key aliases to an external billing receiver; see [Usage Export](./usage-export.md).
 
 ::: details Advanced: architecture and data flow
 

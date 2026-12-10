@@ -35,6 +35,25 @@ export interface UsageExportRunSummary {
   expired_hours: number;
 }
 
+// The last alias sync: the client key alias snapshot sent after the usage
+// uploads. It carries counts and a fixed code only, never an alias or a key
+// hash. code explains a warning or a skipped sync and is empty otherwise; it
+// is one of not_supported, unavailable, http_<status>, invalid_response,
+// redirect, timeout, network, aliases_rejected (warning) or too_many_aliases,
+// body_too_large, client_keys_unavailable, aliases_unavailable (skipped).
+export interface UsageExportAliasSync {
+  outcome: 'ok' | 'stale' | 'warning' | 'skipped';
+  code: string;
+  at: string;
+  sent: number;
+  filtered: number;
+  stored: number;
+  removed: number;
+  rejected: number;
+  receiver_base_url: string;
+  source: string;
+}
+
 export interface UsageExportStatus {
   running: boolean;
   last_finished_at: string | null;
@@ -50,6 +69,8 @@ export interface UsageExportStatus {
   // Hours of that gap before backfill_from are 400 days old or older; the
   // receiver refuses them, so they can no longer be sent.
   backfill_expired: boolean;
+  // Null until an alias sync ran for the current receiver and source.
+  alias_sync: UsageExportAliasSync | null;
 }
 
 export interface UsageExportState {

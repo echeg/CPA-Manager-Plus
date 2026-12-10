@@ -154,18 +154,34 @@ export function useUsageAnalytics() {
   const browserTimeZone = useMemo(() => getBrowserTimeZone(), []);
   const apiBase = useAuthStore((state) => state.apiBase);
   const managementKey = useAuthStore((state) => state.managementKey);
-  const [routingKeys, setRoutingKeys] = useState<ApiCredentials | null>(null);
+  // The routing keys are kept with the request they answer, so a change of
+  // server, key or refresh shows none until its own answer arrives, without
+  // a synchronous reset inside the effect. The request is an object compared
+  // by identity: every change makes a new one, so returning to an earlier
+  // server and key does not reuse the answer of its earlier visit.
+  const routingRequest = useMemo(
+    () => ({ apiBase, managementKey, refreshGeneration }),
+    [apiBase, managementKey, refreshGeneration]
+  );
+  const [routingAnswer, setRoutingAnswer] = useState<{
+    request: typeof routingRequest;
+    keys: ApiCredentials;
+  } | null>(null);
+  const routingKeys = routingAnswer?.request === routingRequest ? routingAnswer.keys : null;
   useEffect(() => {
-    setRoutingKeys(null);
     if (!apiBase || !managementKey || (__DEMO_SITE__ && isDemoMode())) return;
     let active = true;
-    void routingProfilesApi.get().catch(() => null).then((profiles) => {
-      if (active && profiles) setRoutingKeys(profiles.apiCredentials);
-    });
+    void routingProfilesApi
+      .get()
+      .catch(() => null)
+      .then((profiles) => {
+        if (active && profiles)
+          setRoutingAnswer({ request: routingRequest, keys: profiles.apiCredentials });
+      });
     return () => {
       active = false;
     };
-  }, [apiBase, managementKey, refreshGeneration]);
+  }, [apiBase, managementKey, routingRequest]);
 
   const apiKeyDisplayMap = useMemo(
     () => buildApiKeyDisplayMap(config?.apiKeys || [], apiKeyAliases || []),
@@ -621,7 +637,8 @@ export function useUsageAnalytics() {
     const labels = new Map<string, string>();
     for (const row of filterOptions?.account_stats ?? []) {
       for (const index of row.auth_indices ?? []) {
-        const name = authFileMap.get(index)?.name || row.auth_label_snapshot || row.account_snapshot;
+        const name =
+          authFileMap.get(index)?.name || row.auth_label_snapshot || row.account_snapshot;
         labels.set(index, maskEmailLike(name || row.auth_provider_snapshot || index));
       }
     }

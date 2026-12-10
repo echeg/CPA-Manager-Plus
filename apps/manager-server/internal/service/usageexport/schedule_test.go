@@ -3,6 +3,7 @@ package usageexport
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -578,7 +579,7 @@ func TestServiceSettingsSaveAndStatus(t *testing.T) {
 		t.Fatalf("defaults = %+v", view)
 	}
 	status, err := svc.Status(ctx)
-	if err != nil || status != (Status{}) {
+	if err != nil || !reflect.DeepEqual(status, Status{}) {
 		t.Fatalf("status = %+v, %v", status, err)
 	}
 
