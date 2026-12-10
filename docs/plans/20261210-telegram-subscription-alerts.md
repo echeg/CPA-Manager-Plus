@@ -434,19 +434,24 @@
 - [x] run `npm run manager-server:test` - must pass before task 13
 
 ### Task 13: HTTP endpoints
-- [ ] create `internal/http/controller/alerts/handler.go` with `middleware.AuthorizePanel`:
+- [x] create `internal/http/controller/alerts/handler.go` with `middleware.AuthorizePanel`:
   - `GET /usage-service/alerts/settings`: the settings without the token, plus `bot_token_set` and `bot_token_unreadable`.
   - `PUT /usage-service/alerts/settings`: 400 with a code on validation errors, 409 on a revision conflict.
   - `POST /usage-service/alerts/test`: sends synchronously within the notifier deadline and returns ok or a redacted error.
   - `GET /usage-service/alerts/status`.
   - 405 on other methods.
-- [ ] register the routes in `internal/http/router/router.go` next to usage export (`:53-54`)
-- [ ] write endpoint tests in `internal/httpapi/alerts_test.go` with `newTestHandlerWithConfig` and `AlertsTelegramBaseURL` pointing at an `httptest` stub:
+- [x] register the routes in `internal/http/router/router.go` next to usage export (`:53-54`)
+- [x] write endpoint tests in `internal/httpapi/alerts_test.go` with `newTestHandlerWithConfig` and `AlertsTelegramBaseURL` pointing at an `httptest` stub:
   - auth required; 405s; settings round trip; the token is never returned;
   - validation and conflict codes;
   - the test send reaches the stub with the chat id, and the response holds no token (`assertNoSecrets`);
   - status decoded into a struct with exactly these fields: `firing[]{key,kind,severity,fired_at_ms,data}`, `history[]{at_ms,key,kind,severity,transition,sent,send_error}`, `forecast{claude,codex}{state,eta_ms,remaining_weighted_percent,burn_per_hour}`, `pending_count`, `last_poll_at_ms`, `last_poll_error`, `last_send{at_ms,ok,error}`.
-- [ ] run `npm run manager-server:test` - must pass before task 14
+- ➕ Implemented. Details:
+  - the settings view field is renamed `bot_token_configured` -> `bot_token_set` (Go `BotTokenSet`) to match this task;
+  - `GET`/`PUT settings` answer the settings view itself, `GET status` the `Status`, `POST test` `{"ok":true}`; errors are `{"error","code"}`: settings validation 400 with the service code, stale revision 409 `settings_changed`, malformed body 400 `invalid_request`, a failed delivery 502 `send_failed` (new `alerting.SendError` carries the redacted text), storage failures 503;
+  - the test body is optional; when present it must be one JSON object;
+  - status field tests seed `alerts_state_v1` before the app is built so `firing[]` and `history[]` have entries, then check the exact key sets and decode with `DisallowUnknownFields`.
+- [x] run `npm run manager-server:test` - must pass before task 14
 
 ### Task 14: Panel API client and locale strings
 - [ ] create `apps/web/src/features/system/alertsApi.ts` (pattern `usageExportApi.ts`): typed settings, status and test calls using the field names pinned in Task 13

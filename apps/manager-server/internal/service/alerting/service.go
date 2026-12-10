@@ -557,10 +557,17 @@ func (s *Service) observeEvents(events []usage.Event) bool {
 	return s.fallback.Observe(now, s.detectorSettings, events)
 }
 
+// SendError is a failed delivery of the test message. Message is the
+// redacted notifier error: it never carries the token or a response body.
+type SendError struct{ Message string }
+
+func (e *SendError) Error() string { return e.Message }
+
 // SendTest sends the test message with the stored token and chat id, also
 // while alerts are disabled, and records the outcome as the last send. The
 // error never carries the token: a *SettingsError when the token or chat id
-// is missing, otherwise the redacted notifier error.
+// is missing, a *SendError when the delivery failed, otherwise a settings
+// storage failure.
 func (s *Service) SendTest(ctx context.Context) error {
 	settings, err := loadSettings(ctx, s.store)
 	if err != nil {
@@ -588,7 +595,7 @@ func (s *Service) SendTest(ctx context.Context) error {
 	text := sendErrorText(sendErr, settings.BotToken)
 	s.lastSend = LastSend{AtMS: at.UnixMilli(), Error: text}
 	log.Printf("[alerts] the test message failed: %s", text)
-	return errors.New(text)
+	return &SendError{Message: text}
 }
 
 // Status returns the firing conditions, the recent history, the latest

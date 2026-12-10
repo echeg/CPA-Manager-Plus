@@ -771,6 +771,10 @@ func TestServiceSendTest(t *testing.T) {
 	if err == nil {
 		t.Fatal("SendTest succeeded with a failing notifier")
 	}
+	var sendErr *SendError
+	if !errors.As(err, &sendErr) || sendErr.Message == "" {
+		t.Fatalf("SendTest with a failing notifier = %T %v, want *SendError", err, err)
+	}
 	if last := h.svc.Status().LastSend; last.OK || last.Error == "" {
 		t.Fatalf("last send after failure = %+v", last)
 	}
@@ -814,11 +818,11 @@ func TestServiceStatusJSONFields(t *testing.T) {
 func TestServiceSettingsRoundTrip(t *testing.T) {
 	h := newHarness(t)
 	view, err := h.svc.Settings(context.Background())
-	if err != nil || !view.Enabled || !view.BotTokenConfigured {
+	if err != nil || !view.Enabled || !view.BotTokenSet {
 		t.Fatalf("Settings = %+v, %v", view, err)
 	}
 	saved, err := h.svc.SaveSettings(context.Background(), SettingsInput{Enabled: true, ChatID: testChatID, Revision: int64Ptr(view.Revision)})
-	if err != nil || saved.Revision != view.Revision+1 || !saved.BotTokenConfigured {
+	if err != nil || saved.Revision != view.Revision+1 || !saved.BotTokenSet {
 		t.Fatalf("SaveSettings = %+v, %v", saved, err)
 	}
 	if _, err := h.svc.SaveSettings(context.Background(), SettingsInput{Revision: int64Ptr(view.Revision)}); !errors.Is(err, ErrSettingsChanged) {

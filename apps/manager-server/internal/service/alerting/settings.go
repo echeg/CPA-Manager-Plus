@@ -140,7 +140,7 @@ type SettingsInput struct {
 // token. Revision changes with every save; a save passes it back.
 type SettingsView struct {
 	Enabled              bool                      `json:"enabled"`
-	BotTokenConfigured   bool                      `json:"bot_token_configured"`
+	BotTokenSet          bool                      `json:"bot_token_set"`
 	BotTokenUnreadable   bool                      `json:"bot_token_unreadable"`
 	ChatID               string                    `json:"chat_id"`
 	Language             string                    `json:"language"`
@@ -229,7 +229,7 @@ func saveSettings(ctx context.Context, store settingsStore, in SettingsInput) (a
 func viewSettings(s appmodel.AlertSettings) SettingsView {
 	return SettingsView{
 		Enabled:              s.Enabled,
-		BotTokenConfigured:   strings.TrimSpace(s.BotToken) != "",
+		BotTokenSet:          strings.TrimSpace(s.BotToken) != "",
 		BotTokenUnreadable:   s.BotTokenUnreadable,
 		ChatID:               s.ChatID,
 		Language:             s.Language,

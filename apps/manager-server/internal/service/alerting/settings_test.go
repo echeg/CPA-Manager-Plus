@@ -303,7 +303,7 @@ func TestViewSettingsNeverCarriesTheToken(t *testing.T) {
 	s := storedAlertSettings()
 	s.Revision = 3
 	view := viewSettings(s)
-	if !view.BotTokenConfigured || view.BotTokenUnreadable || view.Revision != 3 || view.ChatID != "-1001234567890" {
+	if !view.BotTokenSet || view.BotTokenUnreadable || view.Revision != 3 || view.ChatID != "-1001234567890" {
 		t.Fatalf("view: %+v", view)
 	}
 	data, err := json.Marshal(view)
@@ -317,7 +317,7 @@ func TestViewSettingsNeverCarriesTheToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if unreadable.BotTokenConfigured || !unreadable.BotTokenUnreadable {
+	if unreadable.BotTokenSet || !unreadable.BotTokenUnreadable {
 		t.Fatalf("unreadable view: %+v", unreadable)
 	}
 	assertNoSecrets(t, []string{string(data)}, "enc:v1:nonce:ciphertext")

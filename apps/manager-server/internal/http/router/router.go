@@ -6,6 +6,7 @@ import (
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/app"
 	accountactioncontroller "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/accountaction"
+	alertscontroller "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/alerts"
 	apikeyaliascontroller "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/apikeyalias"
 	automationcontroller "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/automation"
 	codexinspectioncontroller "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/codexinspection"
@@ -52,6 +53,9 @@ func New(appCtx *app.Context) http.Handler {
 	usageExport := &usageexportcontroller.Handler{App: appCtx}
 	mux.HandleFunc("/usage-service/usage-export", middleware.WithCORS(appCtx.Config, usageExport.Handle))
 	mux.HandleFunc("/usage-service/usage-export/", middleware.WithCORS(appCtx.Config, usageExport.Handle))
+	alerts := &alertscontroller.Handler{App: appCtx}
+	mux.HandleFunc("/usage-service/alerts", middleware.WithCORS(appCtx.Config, alerts.Handle))
+	mux.HandleFunc("/usage-service/alerts/", middleware.WithCORS(appCtx.Config, alerts.Handle))
 	mux.HandleFunc("/health", middleware.WithCORS(appCtx.Config, healthHandler.Health))
 	mux.HandleFunc("/status", middleware.WithCORS(appCtx.Config, systemHandler.Status))
 	mux.HandleFunc("/usage-service/info", middleware.WithCORS(appCtx.Config, systemHandler.Info))
