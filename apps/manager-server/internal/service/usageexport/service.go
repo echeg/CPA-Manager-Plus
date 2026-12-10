@@ -3,6 +3,7 @@ package usageexport
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -130,9 +131,15 @@ func (s *Service) runOnce(ctx context.Context, settings appmodel.UsageExportSett
 		}
 	}
 
-	// The alias sync runs whatever the usage outcome: alias freshness does
-	// not depend on usage hours.
-	alias := s.syncAliases(ctx, settings)
+	// The alias sync runs whatever the outcome of the usage uploads: alias
+	// freshness does not depend on usage hours. A URL that did not answer the
+	// state request as the receiver is sent nothing, aliases included.
+	var alias *AliasSyncStatus
+	if ctx.Err() == nil && errors.As(runErr, new(receiverUnverifiedError)) {
+		log.Printf("[usage-export] alias sync: not run, the receiver did not answer the state request; the previous alias sync status stays")
+	} else {
+		alias = s.syncAliases(ctx, settings)
+	}
 
 	saveErr := s.recordRun(ctx, settings, summary, gap, runErr != nil, errText, from, alias)
 	if saveErr != nil {
@@ -143,6 +150,14 @@ func (s *Service) runOnce(ctx context.Context, settings appmodel.UsageExportSett
 	}
 	return saveErr
 }
+
+// receiverUnverifiedError wraps the error of a run whose state request
+// failed. That request is the only check that the configured URL is the
+// receiver: it must answer for the run's source with a latestBucket. Its text
+// and error chain are the wrapped error's.
+type receiverUnverifiedError struct{ error }
+
+func (e receiverUnverifiedError) Unwrap() error { return e.error }
 
 // export reads the receiver's cursor, reads every hour of the window, then
 // uploads the hours oldest first. Nothing is uploaded unless every hour was
@@ -160,7 +175,7 @@ func (s *Service) export(ctx context.Context, settings appmodel.UsageExportSetti
 
 	state, err := client.fetchState(ctx)
 	if err != nil {
-		return summary, nil, err
+		return summary, nil, receiverUnverifiedError{err}
 	}
 	now := s.now()
 	if from != nil {

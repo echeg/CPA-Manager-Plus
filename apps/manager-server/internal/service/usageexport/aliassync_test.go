@@ -318,6 +318,56 @@ func TestRunOnceFailedUsageRunStillSyncsAliases(t *testing.T) {
 	}
 }
 
+// TestRunOnceUnverifiedReceiverGetsNoAliases fails the state request, the
+// only check that the URL is the receiver: the run sends no alias snapshot
+// there and keeps the previous alias_sync.
+func TestRunOnceUnverifiedReceiverGetsNoAliases(t *testing.T) {
+	cases := map[string]func(w http.ResponseWriter){
+		"another source":    func(w http.ResponseWriter) { writeJSON(w, http.StatusOK, `{"source":"cpa-other","latestBucket":null}`) },
+		"not a state":       func(w http.ResponseWriter) { writeJSON(w, http.StatusOK, `["not","a","state"]`) },
+		"no latest bucket":  func(w http.ResponseWriter) { writeJSON(w, http.StatusOK, `{"source":"cpa-main"}`) },
+		"server error":      func(w http.ResponseWriter) { writeJSON(w, http.StatusInternalServerError, `{"error":"boom"}`) },
+		"wrong service key": func(w http.ResponseWriter) { writeJSON(w, http.StatusUnauthorized, `{"error":"unauthorized"}`) },
+	}
+	for name, answer := range cases {
+		t.Run(name, func(t *testing.T) {
+			logs := captureLogs(t)
+			rcv := newFakeReceiver(t)
+			rcv.failState = func(w http.ResponseWriter) bool {
+				answer(w)
+				return true
+			}
+			previousAlias := aliasStatusFixture(AliasOutcomeOK, "", runNow.Add(-time.Hour))
+			previousAlias.ReceiverBaseURL = rcv.srv.URL
+			svc, st, source, _ := newAliasSyncService(t, rcv, seededAliasState(t, previousAlias))
+
+			err := svc.runOnce(context.Background(), rcv.settings(), TriggerSchedule, nil)
+			var recvErr *ReceiverError
+			if !errors.As(err, &recvErr) {
+				t.Fatalf("err = %v, want the state request's receiver error", err)
+			}
+			for _, req := range rcv.gotRequests() {
+				if req.path == aliasPath {
+					t.Fatalf("an alias snapshot was sent to an unverified receiver: %s", req.body)
+				}
+			}
+			if source.reads() != 0 {
+				t.Fatalf("the alias table was read %d times", source.reads())
+			}
+			state := loadStatus(t, st)
+			if state.LastError == "" || state.LastSuccessAt != nil {
+				t.Fatalf("usage status = %+v, want the state request's error", state)
+			}
+			if !reflect.DeepEqual(state.AliasSync, previousAlias) {
+				t.Fatalf("alias_sync = %+v, want the previous %+v", state.AliasSync, previousAlias)
+			}
+			if !strings.Contains(logs.String(), "alias sync: not run, the receiver did not answer the state request") {
+				t.Fatalf("missing not-run log line: %q", logs.String())
+			}
+		})
+	}
+}
+
 func TestRunOnceCancelDuringAliasPutKeepsThePreviousStatus(t *testing.T) {
 	captureLogs(t)
 	ctx, cancel := context.WithCancel(context.Background())

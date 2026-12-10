@@ -119,6 +119,7 @@ type fakeReceiver struct {
 
 	mu         sync.Mutex
 	latest     *string
+	failState  func(w http.ResponseWriter) bool
 	failUpload func(w http.ResponseWriter) bool
 	stateReqs  []*http.Request
 	uploads    []contractRequest
@@ -191,6 +192,9 @@ func (r *fakeReceiver) serveUsage(w http.ResponseWriter, req *http.Request, raw 
 	switch req.Method {
 	case http.MethodGet:
 		r.stateReqs = append(r.stateReqs, req.Clone(context.Background()))
+		if r.failState != nil && r.failState(w) {
+			return
+		}
 		latest := "null"
 		if r.latest != nil {
 			latest = `"` + *r.latest + `"`

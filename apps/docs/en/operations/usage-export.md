@@ -80,7 +80,7 @@ Skipped keys, dropped rows, incomplete hours and expired hours describe the last
 1. Manager Server asks the receiver for the last hour it has for this source name.
 2. It reads every hour from 6 hours before that point (or 6 hours before now if the receiver has nothing yet) up to the current hour, one hour at a time and oldest first. At most 14 days are read.
 3. It uploads the totals in requests of up to 200 rows. Each request tells the receiver which hours are complete, so the receiver's position only moves after a whole hour was delivered.
-4. It sends the key aliases, whatever the result of the uploads; see [Key Aliases](#key-aliases). This step never changes the result of the run.
+4. It sends the key aliases, whatever the result of the uploads, once the receiver has answered step 1; see [Key Aliases](#key-aliases). This step never changes the result of the run.
 
 Values are absolute totals of the hour, so sending the same hour again is always safe. A failed run changes nothing locally; the next run starts again from the receiver's position. On shutdown a running export is stopped and resumes on the next start.
 
@@ -109,7 +109,7 @@ Nothing is sent either when more than 1000 aliases pass the filter or the reques
 
 ### Alias Sync Status
 
-The alias step is best effort and kept apart from the usage export. Its failure does not fail the run, does not set **Last error**, and does not move **Last success**, the receiver's position or a capped catch-up. It uses the same service key, timeout, redirect refusal and `429`/`503` retries as the usage uploads, so retries can lengthen a run by a few minutes; **Last finished run** includes the alias step. When the run is stopped, or the receiver URL, service key or source name is missing, no alias sync runs and the previous result stays.
+The alias step is best effort and kept apart from the usage export. Its failure does not fail the run, does not set **Last error**, and does not move **Last success**, the receiver's position or a capped catch-up. It uses the same service key, timeout, redirect refusal and `429`/`503` retries as the usage uploads, so retries can lengthen a run by a few minutes; **Last finished run** includes the alias step. When the run is stopped, the receiver URL, service key or source name is missing, or the position request fails (the URL may not be the receiver at all, so it is sent no aliases), no alias sync runs and the previous result stays.
 
 The status API reports the last alias sync as `alias_sync`, for example:
 
