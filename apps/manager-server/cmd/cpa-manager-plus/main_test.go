@@ -617,3 +617,11 @@ func TestStopUsageExportServiceIsBounded(t *testing.T) {
 		t.Fatalf("stop calls = %d hasDeadline=%v, want one bounded stop", stopper.calls, stopper.hasDeadline)
 	}
 }
+
+func TestStopAlertingServiceIsBounded(t *testing.T) {
+	stopper := &recordingInspectionStopper{firstErr: context.DeadlineExceeded}
+	stopAlertingService(stopper, time.Millisecond)
+	if stopper.calls != 1 || !stopper.hasDeadline {
+		t.Fatalf("stop calls = %d hasDeadline=%v, want one bounded stop", stopper.calls, stopper.hasDeadline)
+	}
+}

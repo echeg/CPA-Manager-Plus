@@ -420,14 +420,18 @@
 - [x] run `cd apps/manager-server && go test -race ./internal/service/alerting/...` - must pass before task 12
 
 ### Task 12: Wiring
-- [ ] add `AlertsTelegramBaseURL` to `config.Config` (`internal/config/config.go`), default `https://api.telegram.org`; empty means the default
-- [ ] add an `AlertingService` field to `app.Context` (`internal/app/context.go`), built from `st.Settings`, the `managerConfigService` resolver and `cfg.AlertsTelegramBaseURL`
-- [ ] in `cmd/cpa-manager-plus/main.go`:
+- [x] add `AlertsTelegramBaseURL` to `config.Config` (`internal/config/config.go`), default `https://api.telegram.org`; empty means the default
+- [x] add an `AlertingService` field to `app.Context` (`internal/app/context.go`), built from `st.Settings`, the `managerConfigService` resolver and `cfg.AlertsTelegramBaseURL`
+- [x] in `cmd/cpa-manager-plus/main.go`:
   - add the service to `worker.NewUsageEventFanout(...)` (`:235`);
   - start `go …AlertingService.Run(ctx)` in the background-workers block;
   - call `stopAlertingService(…, 10*time.Second)` next to `stopUsageExportService` (`:334`).
-- [ ] write tests: the fanout passes `UpdateRuntimeConfig` and events through to the service; `app.Context` builds the service with the default Telegram base URL
-- [ ] run `npm run manager-server:test` - must pass before task 13
+- [x] write tests: the fanout passes `UpdateRuntimeConfig` and events through to the service; `app.Context` builds the service with the default Telegram base URL
+- ➕ Implemented. Details:
+  - `AlertsTelegramBaseURL` is read from `CPA_MANAGER_ALERTS_TELEGRAM_BASE_URL` or `alertsTelegramBaseUrl` in `config.json`; `config.DefaultAlertsTelegramBaseURL` mirrors `alerting.DefaultTelegramBaseURL` (config cannot import alerting: alerting -> collector -> config), and a test pins them equal;
+  - `alerting.New` trims the base URL and exposes it as `TelegramBaseURL()` for the context test;
+  - tests: `alerting/wiring_test.go` (fanout pass-through, base URL default), `app/context_alerting_test.go`, `config_test.go` (`TestLoadAlertsTelegramBaseURL`), `main_test.go` (`TestStopAlertingServiceIsBounded`).
+- [x] run `npm run manager-server:test` - must pass before task 13
 
 ### Task 13: HTTP endpoints
 - [ ] create `internal/http/controller/alerts/handler.go` with `middleware.AuthorizePanel`:

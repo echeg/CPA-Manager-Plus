@@ -13,6 +13,7 @@ import (
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	accountactionsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/accountaction"
 	adminauthsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/adminauth"
+	alertingsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/alerting"
 	apikeyaliassvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/apikeyalias"
 	automationsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/automation"
 	bootstrapsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/bootstrap"
@@ -64,6 +65,7 @@ type Context struct {
 	CodexInspectionService         *codexinspectionsvc.Service
 	MonitoringService              *monitoringsvc.Service
 	UsageExportService             *usageexportsvc.Service
+	AlertingService                *alertingsvc.Service
 	QuotaSnapshotService           *quotasnapshotsvc.Service
 	ModelPriceService              *modelpricesvc.Service
 	APIKeyAliasService             *apikeyaliassvc.Service
@@ -187,6 +189,7 @@ func fromExisting(
 		),
 		MonitoringService:    monitoringService,
 		UsageExportService:   usageexportsvc.New(st.Settings, monitoringService),
+		AlertingService:      newAlertingService(cfg, st, managerConfigService),
 		QuotaSnapshotService: quotasnapshotsvc.New(st),
 		ModelPriceService:    modelpricesvc.NewMultiSourceWithModelsDev(st, modelsDevModelPriceSyncURL, modelPriceSyncURL, openRouterModelPriceSyncURL, managerConfigService),
 		APIKeyAliasService:   apikeyaliassvc.New(st),
@@ -205,4 +208,16 @@ func fromExisting(
 		PanelService:             panelsvc.New(cfg.PanelPath, embeddedPanel),
 		AutomationRuntimeService: runtimeService,
 	}
+}
+
+// newAlertingService builds the alerting service on the settings repository.
+// The CPA connection is resolved on every tick through the manager config, so
+// a connection saved in the DB works without environment values. An empty
+// AlertsTelegramBaseURL means the public Bot API.
+func newAlertingService(cfg config.Config, st *store.Store, resolver alertingsvc.SetupResolver) *alertingsvc.Service {
+	baseURL := strings.TrimSpace(cfg.AlertsTelegramBaseURL)
+	if baseURL == "" {
+		baseURL = config.DefaultAlertsTelegramBaseURL
+	}
+	return alertingsvc.New(st.Settings, resolver, baseURL)
 }

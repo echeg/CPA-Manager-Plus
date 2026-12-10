@@ -118,7 +118,9 @@ type Service struct {
 	resolver    SetupResolver
 	cpa         *CPAClient
 	newNotifier NotifierFactory
-	now         func() time.Time
+	// telegramBaseURL is the Bot API origin New built the notifier with.
+	telegramBaseURL string
+	now             func() time.Time
 	// loc is the zone of the times in messages; nil means the server zone.
 	loc *time.Location
 
@@ -171,11 +173,22 @@ type Service struct {
 // of "" means DefaultTelegramBaseURL. Alerts stay off until settings enable
 // them.
 func New(store Store, resolver SetupResolver, telegramBaseURL string) *Service {
+	telegramBaseURL = strings.TrimRight(strings.TrimSpace(telegramBaseURL), "/")
+	if telegramBaseURL == "" {
+		telegramBaseURL = DefaultTelegramBaseURL
+	}
 	s := newService(store, resolver, func(settings appmodel.AlertSettings) Notifier {
 		return NewTelegramNotifier(telegramBaseURL, settings.BotToken, settings.ChatID, nil)
 	}, time.Now)
+	s.telegramBaseURL = telegramBaseURL
 	s.restore()
 	return s
+}
+
+// TelegramBaseURL is the Bot API origin the service's notifier sends to; it
+// is empty for a service built with an injected notifier factory.
+func (s *Service) TelegramBaseURL() string {
+	return s.telegramBaseURL
 }
 
 // newService builds an unrestored service; tests use it to inject the

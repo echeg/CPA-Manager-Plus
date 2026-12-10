@@ -28,6 +28,9 @@ func TestLoadCreatesDefaultConfig(t *testing.T) {
 	if !cfg.DashboardHourlyRollupEnabled {
 		t.Fatal("DashboardHourlyRollupEnabled = false by default")
 	}
+	if cfg.AlertsTelegramBaseURL != DefaultAlertsTelegramBaseURL {
+		t.Fatalf("AlertsTelegramBaseURL = %q, want the default", cfg.AlertsTelegramBaseURL)
+	}
 	if want := filepath.Join(dir, "data", "usage-archives"); cfg.UsageArchiveDir != want {
 		t.Fatalf("UsageArchiveDir = %q, want %q", cfg.UsageArchiveDir, want)
 	}
@@ -373,6 +376,7 @@ func clearConfigEnv(t *testing.T) {
 		"USAGE_POLL_INTERVAL_MS",
 		"USAGE_QUERY_LIMIT",
 		"CPA_MANAGER_PPROF_ADDR",
+		"CPA_MANAGER_ALERTS_TELEGRAM_BASE_URL",
 		"USAGE_CORS_ORIGINS",
 		"USAGE_RESP_TLS_SKIP_VERIFY",
 		"USAGE_QUOTA_COOLDOWN_ENABLED",
@@ -388,5 +392,32 @@ func clearConfigEnv(t *testing.T) {
 		"PANEL_PATH",
 	} {
 		t.Setenv(key, "")
+	}
+}
+
+func TestLoadAlertsTelegramBaseURL(t *testing.T) {
+	clearConfigEnv(t)
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(configPath, []byte(`{"alertsTelegramBaseUrl": "http://file.local:8081"}`), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	t.Setenv(configEnvKey, configPath)
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.AlertsTelegramBaseURL != "http://file.local:8081" {
+		t.Fatalf("AlertsTelegramBaseURL from file = %q", cfg.AlertsTelegramBaseURL)
+	}
+
+	t.Setenv("CPA_MANAGER_ALERTS_TELEGRAM_BASE_URL", "http://env.local:8082")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.AlertsTelegramBaseURL != "http://env.local:8082" {
+		t.Fatalf("AlertsTelegramBaseURL from env = %q", cfg.AlertsTelegramBaseURL)
 	}
 }

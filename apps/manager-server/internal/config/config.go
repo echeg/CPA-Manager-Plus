@@ -27,6 +27,9 @@ const (
 	DefaultUsageArchiveRetentionEnabled       = false
 	DefaultUsageArchiveRetentionDays          = 30
 	maxUsageArchiveRetentionDays        int64 = math.MaxInt64 / int64(24*time.Hour)
+	// DefaultAlertsTelegramBaseURL is the Telegram Bot API origin the alerts
+	// notifier uses when none is configured.
+	DefaultAlertsTelegramBaseURL = "https://api.telegram.org"
 )
 
 type Config struct {
@@ -59,9 +62,12 @@ type Config struct {
 	UsageArchiveDir              string
 	UsageArchiveRetentionEnabled bool
 	UsageArchiveRetentionDays    int
-	QuotaCooldownEnvSet          bool
-	AccountActionsEnvSet         bool
-	AccountActionsAutoEnvSet     bool
+	// AlertsTelegramBaseURL is the Telegram Bot API origin of the alerts
+	// notifier; empty means DefaultAlertsTelegramBaseURL.
+	AlertsTelegramBaseURL    string
+	QuotaCooldownEnvSet      bool
+	AccountActionsEnvSet     bool
+	AccountActionsAutoEnvSet bool
 }
 
 type LoadOptions struct {
@@ -96,6 +102,7 @@ type fileConfig struct {
 	UsageImportTTLMinutes        int      `json:"usageImportSessionTTLMinutes,omitempty"`
 	UsageArchiveRetentionEnabled bool     `json:"usageArchiveRetentionEnabled,omitempty"`
 	UsageArchiveRetentionDays    *int64   `json:"usageArchiveRetentionDays,omitempty"`
+	AlertsTelegramBaseURL        string   `json:"alertsTelegramBaseUrl,omitempty"`
 }
 
 func Load() (Config, error) {
@@ -199,9 +206,13 @@ func LoadWithOptions(options LoadOptions) (Config, error) {
 			cfgFile.UsageArchiveRetentionEnabled,
 		),
 		UsageArchiveRetentionDays: usageArchiveRetentionDays,
-		QuotaCooldownEnvSet:       hasEnv("USAGE_QUOTA_COOLDOWN_ENABLED"),
-		AccountActionsEnvSet:      hasEnv("USAGE_ACCOUNT_ACTIONS_ENABLED"),
-		AccountActionsAutoEnvSet:  hasEnv("USAGE_ACCOUNT_ACTIONS_AUTO_DISABLE"),
+		AlertsTelegramBaseURL: env(
+			"CPA_MANAGER_ALERTS_TELEGRAM_BASE_URL",
+			stringFallback(cfgFile.AlertsTelegramBaseURL, DefaultAlertsTelegramBaseURL),
+		),
+		QuotaCooldownEnvSet:      hasEnv("USAGE_QUOTA_COOLDOWN_ENABLED"),
+		AccountActionsEnvSet:     hasEnv("USAGE_ACCOUNT_ACTIONS_ENABLED"),
+		AccountActionsAutoEnvSet: hasEnv("USAGE_ACCOUNT_ACTIONS_AUTO_DISABLE"),
 	}, nil
 }
 

@@ -237,6 +237,7 @@ func runServer() {
 		accountHistoryRollupWorker,
 		usageDerivedRollupWorker,
 		usageHourlyAggregateWorker,
+		serverApp.AppContext().AlertingService,
 	))
 
 	server := &http.Server{
@@ -289,6 +290,7 @@ func runServer() {
 		collectorWorker.Start(ctx)
 		worker.NewLegacyQuotaSnapshotMigrationWorker(db).Start(ctx)
 		go serverApp.AppContext().UsageExportService.Run(ctx)
+		go serverApp.AppContext().AlertingService.Run(ctx)
 	}
 
 	usageCacheAccountingMigrationWorker := worker.NewUsageCacheAccountingMigrationWorker(db, func() {
@@ -332,6 +334,7 @@ func runServer() {
 	}
 	stopCodexInspectionWorker(codexInspectionWorker, 20*time.Second)
 	stopUsageExportService(serverApp.AppContext().UsageExportService, 10*time.Second)
+	stopAlertingService(serverApp.AppContext().AlertingService, 10*time.Second)
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelShutdown()
 	collectorWorker.Stop(context.Background())
@@ -392,6 +395,18 @@ func stopUsageExportService(stopper boundedStopper, timeout time.Duration) {
 	cancelShutdown()
 	if err != nil {
 		log.Printf("shutdown usage export: %v; continuing bounded process shutdown", err)
+	}
+}
+
+// stopAlertingService stops the alerting loop and persists its final state,
+// bounded by timeout. Transitions not delivered by then stay pending in the
+// saved state and are retried after the restart.
+func stopAlertingService(stopper boundedStopper, timeout time.Duration) {
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), timeout)
+	err := stopper.StopAndWait(shutdownCtx)
+	cancelShutdown()
+	if err != nil {
+		log.Printf("shutdown alerting: %v; continuing bounded process shutdown", err)
 	}
 }
 
