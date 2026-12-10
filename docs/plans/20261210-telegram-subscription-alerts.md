@@ -15,10 +15,14 @@
 ## Decisions
 - **Context**: the user asked for a separate, general alert mechanism that notifies in Telegram when a subscription falls off (401/429, "stops answering"), when subscriptions are forecast to run out (for example in 12 h), and when the fallback to API keys switches on. Providers: Claude and Codex.
 - **Direction (user's answer)**: NO alerts for an individual subscription hitting its limit (429). Limits are reported only at pool level: capacity threshold, forecast and fallback. The user saw this data first: 487 Claude 429s over 7 days on 7 accounts, and at the time of the question 4/7 Claude and 3/6 Codex credentials were `quota_blocked` by the weekly limit.
+- **Grill answers (user)**:
+  - No server-side Claude plan probe: every Claude credential weighs 1 in the forecast. Codex keeps its plan weight from `X-Codex-Plan-Type`.
+  - Keep all settings: thresholds and timings, per-kind toggles, ru/en language.
+  - A capacity de-escalation (critical -> warning) sends a message.
 - **Chosen approach**: a new Go package `apps/manager-server/internal/service/alerting` with small, independently testable units:
   - `cpa` client and parser: credentials, quota signals, routing profiles.
-  - `planweight` and the Claude plan probe.
-  - `engine`: dedup and transitions, persisted state, history.
+  - `planweight` for Codex plans.
+  - `engine`: dedup and transitions, persisted state including pending deliveries and detector state, history.
   - `telegram` notifier.
   - Four detectors (`down`, `capacity`, `forecast`, `fallback`) plus `cpa_unreachable`.
   - A `Service` that owns settings, status and the run loop.
@@ -29,64 +33,72 @@
   - Data sources: usage events only (idle credentials and blocking state invisible); polling only (fallback and failures detected late).
   - Down rule: alert on the first 401/403.
   - Capacity: counting 429 events instead of reading CPA blocking state.
-  - Forecast: unweighted pool; linear extrapolation ignoring resets inside the horizon.
-  - Plan weights: every Claude credential weighted 1.
+  - Forecast: unweighted pool; linear extrapolation ignoring resets inside the horizon; per-credential simulation where an exhausted credential's demand disappears. The chosen model keeps pool demand constant, because CPA moves an exhausted credential's traffic to the others.
   - Forecast history: a new SQLite table; reusing `account_quota_snapshots`.
   - Fallback detection: treating every `apikey` event as fallback.
-  - Engine: sending directly from detectors; periodic reminders for long-firing alerts.
-  - Telegram: several recipients or chats.
+  - Engine: sending directly from detectors; periodic reminders for long-firing alerts; a "frozen keys" flag (replaced by per-kind reconciliation).
+  - Telegram: several recipients or chats; an asynchronous queue with a sender goroutine.
   - Settings: environment variables or `config.json`; a section on the Config page.
   - Message language: English only.
 - **Verified facts**:
   - No telegram/webhook/alert code exists in either repo. The only "notification" is the panel's update-check banner (`internal/service/updatecheck/service.go:315`).
-  - Usage events reach workers through `collector.UsageEventHandler` (`internal/collector/collector.go:47-53`). The fanout is built at `cmd/cpa-manager-plus/main.go:235-240`. A handler that also implements `UsageRuntimeConfigHandler` receives the CPA URL and management key on every runtime config change (`collector.go:99-101`, `internal/worker/usage_event_fanout.go:37-50`). `RuntimeConfig` (`collector.go:36`) carries `CPAUpstreamURL`, `ManagementKey` and `TLSSkipVerify`. `RateLimitAutoDisableWorker` is the precedent: it is constructed with `cfg.CPAUpstreamURL`/`cfg.ManagementKey` (`main.go:193-200`) and updated through `UpdateRuntimeConfig` (`internal/worker/rate_limit_auto_disable.go:112-125`).
-  - `usage.Event` (`internal/usage/event.go:19-99`) has `Provider`, `AuthType` (`oauth`/`apikey`), `AuthIndex`, `AccountSnapshot`, `AuthLabelSnapshot`, `RequestedModel`, `APIKeyHash`, `Failed`, `FailStatusCode`, `FailSummary`, `TimestampMS`. `FailBody` is sensitive and must never leave the DB (`event.go:86-88`). `APIKeyHash` is lowercase hex `sha256(strings.TrimSpace(clientKey))` (`hashString`, `event.go:1317`).
+  - Usage events reach workers through `collector.UsageEventHandler` (`internal/collector/collector.go:47-53`). The fanout is built at `cmd/cpa-manager-plus/main.go:235-240` and calls handlers synchronously, in order, on the collector goroutine (`internal/worker/usage_event_fanout.go:24-34`).
+    - Only newly inserted events are forwarded (`collector.go:435-444`, `:490-491`), in consumed order, not sorted by event time. A dropped event is never replayed.
+    - `UpdateRuntimeConfig` reaches handlers only when the collector runtime starts (`collector.go:99-101`). It never runs when the collector is disabled (`internal/worker/collector_worker.go:42-47`).
+  - The CPA connection must be resolved through `managerconfig.Service.ResolveSetup(ctx)` (`internal/service/managerconfig/service.go:181-200`): environment first, then the manager config stored in the DB, then the legacy setup. `cfg.CPAUpstreamURL`/`cfg.ManagementKey` are only the environment source. `TLSSkipVerify` is used only by the RESP event stream (`collector.go:178`); no management HTTP client honours it.
+  - Existing server-side CPA HTTP clients use a plain `http.Client` with a timeout (`internal/worker/rate_limit_auto_disable.go:99`; `internal/service/cpaauthfiles/client.go:106-121`, which targets `/v0/management/auth-files`). `cpaauthfiles` puts up to 4 KB of the response body into errors (`client.go:238-243`). That pattern must NOT be copied, because `routing/profiles` returns raw client keys.
+  - `usage.Event` (`internal/usage/event.go:19-99`) has `Provider`, `AuthType` (`oauth`/`apikey`), `AuthIndex`, `AccountSnapshot`, `AuthLabelSnapshot`, `RequestedModel`, `APIKeyHash`, `Failed`, `FailStatusCode`, `FailSummary`, `TimestampMS`. `FailBody` is sensitive and must never leave the DB (`event.go:86-88`).
+    - `hashString` is unexported (`event.go:1341`). `usage.NormalizeOpaqueHashForPersistence` (`internal/usage/persistence_security.go:142-150`) keeps a 64-char SHA-256 hex as is, in either case, and hashes anything else to lowercase hex. So hashes must be compared with `strings.EqualFold`.
+  - Codex quota headers already have a parser: `usage.ParseResponseHeaderMetadata(raw any, base time.Time)` (`internal/usage/response_headers.go:132-139`). It normalises header case and fills `HeaderQuotaMetadata{PlanType, Primary, Secondary}` with `UsedPercent`, `ResetAtMS`, `WindowMinutes` (`:25-48`, `parseQuotaHeaders` `:660-697`). It is used by `worker/rate_limit_auto_disable.go:1201-1282`. Only Claude `Anthropic-Ratelimit-Unified-7d-*` parsing is new.
   - Local DB, last 7 days: every 401 on a subscription recovered within about 1 s (token refresh, next request 200), at times after two 401s in a row. Codex 502 appeared 1637 times on 6 accounts. A first-failure alert would be a steady stream of false positives.
   - CPA `GET /v8/management/credentials` exposes, per credential:
     - `status` (`active`/`error`), `disabled`, `unavailable`, `quota_blocked`, `next_retry_after`;
     - `quota.observed_at` and `quota.signals`: a map of the last upstream quota headers, canonical-cased.
     - CPA fork refs: `internal/api/handlers/management/auth_files.go:695-706`, `:760`, `:849`, `:937-948`.
     - Live sample (2026-12-10):
-      - Claude signals: `Anthropic-Ratelimit-Unified-7d-Utilization` (`0.51`, a 0..1 fraction) and `Anthropic-Ratelimit-Unified-7d-Reset` (unix seconds), plus 5h variants when present.
-      - Codex signals: `X-Codex-Primary-Used-Percent`, `X-Codex-Primary-Reset-At`, `X-Codex-Primary-Window-Minutes`, `X-Codex-Secondary-*`, `X-Codex-Plan-Type`, `X-Codex-Limit-Reached`.
+      - Claude signals: `Anthropic-Ratelimit-Unified-7d-Utilization` (`0.51`, a 0..1 fraction) and `Anthropic-Ratelimit-Unified-7d-Reset` (unix seconds).
+      - Codex signals: `X-Codex-Primary-*`, `X-Codex-Secondary-*`, `X-Codex-Plan-Type`.
       - Blocked credentials show `status: error`, `unavailable: true`, `quota_blocked: true` and a future `next_retry_after`.
+    - `quota.observed_at` changes only when traffic passes through the credential. An idle credential keeps its last value.
   - CPA `GET /v8/management/routing/profiles` returns:
     - `api_credentials.{claude,codex}[]`: `auth_index`, `label`, `base_url`, `disabled`.
     - `shared.providers.<p>`: `mode`, `api-credential`, `fallback.target`.
-    - `keys[]`: `{key, profile}`, where `key` is the RAW client API key (67 chars live). It must be hashed with sha256(trim) on read to match `usage.Event.APIKeyHash`, and never stored, logged or returned.
+    - `keys[]`: `{key, profile}`, where `key` is the RAW client API key (67 chars live). It must be hashed on read with `usage.NormalizeOpaqueHashForPersistence` to match `usage.Event.APIKeyHash`, and never stored, logged or returned.
     - A key profile replaces the shared profile completely (CPA fork `docs/management-api-v8.md:284-300`).
   - The fallback leg is not marked in usage records. CPA only logs `Routing %s request to API key fallback` (CPA fork `sdk/cliproxy/auth/provider_fallback.go:240-249`). The Claude->Codex fallback rewrites the model and keeps the requested model (`provider_fallback.go:252-262`).
   - Live usage since 2026-12-09: 43 Claude and 1 Codex events with `auth_type=apikey` on auth indexes `0094aaba…` / `32b95b15…`. These are the fallback `api-credential`s of the shared profile.
   - `account_quota_snapshots` holds only `codex` rows with source `response_header`. Claude quota is never written server-side, because the browser fetches it. So a server-side forecast needs its own sample history.
-  - Plan weights live in the panel only: `apps/web/src/features/quota/planWeight.ts:8-11`.
-    - claude: pro 0.05, max_5x 0.25, max_20x 1.
-    - codex: plus 0.05, pro_5x 0.25, business_premium_5x 0.25, pro_20x 1.
-    - The Codex plan canonicalisation is in `apps/web/src/utils/plans/`.
-    - The Claude tier comes from the OAuth profile `organization.rate_limit_tier` (`default_claude_max_20x` / `default_claude_max_5x`, commit `b996cd485`, `apps/web/src/utils/plans/providers/claude.ts`). The browser fetches the profile through CPA `POST /v8/management/requests/api-call` with `authIndex` (`apps/web/src/features/quota/providers/claude/data.ts:180-200`, constants `CLAUDE_PROFILE_URL`/`CLAUDE_REQUEST_HEADERS`).
+  - Plan weights live in the panel only (`apps/web/src/features/quota/planWeight.ts:8-17`, codex: plus 0.05, pro_5x 0.25, business_premium_5x 0.25, pro_20x 1).
+    - Raw Codex plan aliases: `apps/web/src/utils/plans/providers/codex.ts:18-50`, for example `prolite`/`pro-lite`/`pro_lite` -> `pro_5x`, `pro` -> `pro_20x`, `self_serve_business_prolite` -> `business_premium_5x`.
+    - Reference test cases: `planWeight.test.ts:6-22`.
+    - An unknown plan (`null`) weighs 1 in totals (`apps/web/src/features/quota/quotaTotalsModel.ts:64`).
   - Precedents for settings, secrets, loop, routes and page come from the usage export feature (`docs/plans/completed/20261130-usage-export-to-external-billing.md`):
-    - Settings are JSON under versioned keys in the `settings` table (`internal/repository/setting/usage_export.go:14-15`, `upsertSetting` in `repository.go`).
-    - Secrets go through `security.Protector`. `testutil.NewStore` has no protector, so values pass through as plaintext in tests.
+    - Settings are JSON under versioned keys in the `settings` table (`internal/repository/setting/usage_export.go:14-15`, `upsertSetting` in `repository.go`). The methods are on the `setting.Repository` interface (`repository.go:21-39`), used through `store.Settings` (`internal/store/store.go:148`).
+    - The secret goes through `security.Protector`. A stored key that cannot be decrypted is kept as `UnreadableServiceKey` and written back on save, and a `ServiceKeyUnreadable` flag is set (`usage_export.go:18-30`, `:55-65`). It is logged once (`:94-103`). `testutil.NewStore` has no protector, so values pass through as plaintext in tests.
     - Revision-checked saves come from `internal/service/usageexport/settings.go`.
-    - The service is an `app.Context` field (`internal/app/context.go:66`, `:189`) started with `go …Run(ctx)` in the background-workers block (`main.go:276-291`).
-    - Routes are registered directly on the mux (`internal/http/router/router.go:53-54`), and the controller is `internal/http/controller/usageexport`. Endpoint tests live in `internal/httpapi/usage_export_test.go`.
-    - Panel: `apps/web/src/features/system/UsageExportPage.tsx`, `usageExportApi.ts`, `apps/web/src/pages/UsageExportPage`, route `apps/web/src/router/MainRoutes.tsx:276`, link `apps/web/src/features/system/SystemPage.tsx:368`, locales `apps/web/src/i18n/locales/{en,ru,zh-CN,zh-TW}.json`.
+    - The service is an `app.Context` field (`internal/app/context.go:66`, `:189`), started with `go …Run(ctx)` in the background-workers block (`main.go:276-292`) and stopped with `stopUsageExportService(…, 10*time.Second)` (`main.go:334`, `:386-389`).
+    - Routes are registered directly on the mux (`internal/http/router/router.go:53-54`), and the controller is `internal/http/controller/usageexport`.
+    - Endpoint tests: `internal/httpapi/usage_export_test.go`, including the explicit snake_case decode at `:45-71` and the 405 checks at `:79-88`. They use `newTestHandlerWithConfig(t, cfg)` (`server_test.go:61`), which builds the whole app from a `config.Config` (`internal/config/config.go:32`).
+    - Panel: `apps/web/src/features/system/UsageExportPage.tsx` (demo guard `:385-387`), `usageExportApi.ts`, `usageExportLocales.test.ts` (parity test for `usage_export` only), `apps/web/src/pages/UsageExportPage`, route `apps/web/src/router/MainRoutes.tsx:276`, link `apps/web/src/features/system/SystemPage.tsx:368`, locales `apps/web/src/i18n/locales/{en,ru,zh-CN,zh-TW}.json`.
+    - Docs: `apps/docs/en/operations/usage-export.md` and the zh mirror `apps/docs/operations/usage-export.md`; endpoint table in `apps/docs/{,en/}operations/manager-server.md`; `data.key` notes in `backup.md` / `manager-server.md`; System card in `apps/docs/{,en/}manual/system.md`.
 
 ## Context (from discovery)
 - Server files:
-  - `apps/manager-server/cmd/cpa-manager-plus/main.go`: fanout (`:235`), background workers block (`:276-291`), shutdown (`:332+`)
+  - `apps/manager-server/cmd/cpa-manager-plus/main.go`: fanout (`:235`), background workers block (`:276-292`), shutdown (`:332-340`, `stopUsageExportService` `:386`)
   - `apps/manager-server/internal/collector/collector.go`: `RuntimeConfig`, handler interfaces
-  - `apps/manager-server/internal/worker/usage_event_fanout.go`, `rate_limit_auto_disable.go`: handler and runtime-config precedent
-  - `apps/manager-server/internal/service/cpaauthfiles/client.go`: an existing server-side CPA credential-list client (`Fetch`, `:205`) whose HTTP and TLS handling can be reused or mirrored
+  - `apps/manager-server/internal/service/managerconfig/service.go`: `ResolveSetup` (`:181`)
+  - `apps/manager-server/internal/worker/usage_event_fanout.go`, `rate_limit_auto_disable.go`: handler precedent
+  - `apps/manager-server/internal/usage/response_headers.go`, `persistence_security.go`: Codex header parser, hash normalisation
   - `apps/manager-server/internal/service/usageexport/`: settings, status, loop and HTTP client precedent
-  - `apps/manager-server/internal/repository/setting/usage_export.go`, `repository.go`: settings keys and encryption
-  - `apps/manager-server/internal/app/context.go`, `internal/http/router/router.go`, `internal/http/controller/usageexport/`
+  - `apps/manager-server/internal/repository/setting/usage_export.go`, `repository.go`: settings keys, encryption, interface
+  - `apps/manager-server/internal/config/config.go`, `internal/app/context.go`, `internal/http/router/router.go`, `internal/http/controller/usageexport/`
   - `apps/manager-server/internal/httpapi/usage_export_test.go`, `server_test.go`, `internal/testutil/`
 - Web files:
-  - `apps/web/src/features/system/UsageExportPage.tsx`, `usageExportApi.ts`, `SystemPage.tsx`
+  - `apps/web/src/features/system/UsageExportPage.tsx`, `usageExportApi.ts`, `usageExportLocales.test.ts`, `SystemPage.tsx`
   - `apps/web/src/pages/UsageExportPage*`, `apps/web/src/router/MainRoutes.tsx`
-  - `apps/web/src/features/quota/planWeight.ts` (weights to port)
+  - `apps/web/src/features/quota/planWeight.ts`, `apps/web/src/utils/plans/providers/codex.ts` (weights and aliases to port)
   - `apps/web/src/i18n/locales/*.json`
-- Docs: `docs/personal-quota.md`, `README.md`; `tests/docsContentIntegrity.test.mjs` runs under `npm run test:repo`.
+- Docs: `docs/personal-quota.md`, `README.md`, `apps/docs/` pages listed above; `tests/docsContentIntegrity.test.mjs` runs under `npm run test:repo`.
 - Validation commands:
   - `npm run manager-server:test`
   - `cd apps/manager-server && go test -race ./internal/service/alerting/...`
@@ -110,11 +122,14 @@
 - Run tests after each change
 - Maintain backward compatibility
 - Time is injected (`now func() time.Time`) in every unit that reasons about time. Tests never sleep on the wall clock.
-- Never log, persist or return: the bot token, the CPA management key, raw client keys from `routing/profiles`, or `FailBody`. Logs use `log.Printf` with an `[alerts]` prefix.
+- Never log, persist or return any of these: the bot token, the CPA management key, raw client keys from `routing/profiles`, `FailBody`, or upstream response bodies of CPA or Telegram.
+  - Errors carry only allowlisted fields: method, path, status code, and the Telegram `description` after redaction.
+  - Logs use `log.Printf` with an `[alerts]` prefix.
+  - Task 1 adds one test helper, `assertNoSecrets(t, haystacks []string, secrets ...string)`, which captures `log.SetOutput`. Tasks 1, 5, 10 and 13 use it.
 
 ## Testing Strategy
 - **Unit tests**: required for every task (see Development Approach above). Detectors and forecast are pure functions with table-driven scenarios.
-- **HTTP tests**: endpoint tests in `internal/httpapi` like `usage_export_test.go`. CPA and Telegram are stubbed with `httptest.Server`.
+- **HTTP tests**: endpoint tests in `internal/httpapi` like `usage_export_test.go`. CPA and Telegram are stubbed with `httptest.Server`; the Telegram base URL comes from `config.Config.AlertsTelegramBaseURL`.
 - **Web tests**: vitest + Testing Library like `UsageExportPage.test.tsx` and `usageExportApi.test.ts`. The project has no browser e2e suite.
 
 ## Progress Tracking
@@ -141,7 +156,7 @@
   - a credential's capacity returns at its reset;
   - fires when the pool is predicted empty within the horizon (default 12 h).
   - evidence: `apps/web/src/features/quota/planWeight.ts:8`, commit `a3a43cef3` (weighted totals).
-- 2026-12-10 brainstorm: **accepted** - Plan weights source: Codex from the `X-Codex-Plan-Type` signal; Claude from a server-side OAuth profile probe through CPA `requests/api-call` once per 24 h per credential (`organization.rate_limit_tier`); unknown plan -> weight 1 - evidence: commit `b996cd485`, `apps/web/src/features/quota/providers/claude/data.ts:188`.
+- 2026-12-10 brainstorm: **accepted** - Plan weights source: Codex from the `X-Codex-Plan-Type` signal; Claude from a server-side OAuth profile probe through CPA `requests/api-call` once per 24 h per credential (`organization.rate_limit_tier`); unknown plan -> weight 1 - evidence: commit `b996cd485`, `apps/web/src/features/quota/providers/claude/data.ts:188`. (Claude part reversed by the 2026-12-11 grill entry below.)
 - 2026-12-10 brainstorm: **accepted** - Forecast history in memory (ring buffer, <= 24 h); about 1 h warm-up after a restart, reported as "insufficient data" - evidence: Claude rows are absent from `account_quota_snapshots`; `repository/quotasnapshot/lifecycle.go` is 2640 lines of lifecycle logic not worth coupling to.
 - 2026-12-10 brainstorm: **accepted** - Fallback detection:
   - An episode per provider opens on the first event served by an API-key credential that a profile names as `api-credential` with `fallback.target: api`. The event's client key is matched to its key profile via `APIKeyHash`, with the shared profile as default.
@@ -153,180 +168,296 @@
   - state persisted in `settings` so restarts do not re-send; the last 50 alerts are kept as history;
   - a `Notifier` interface; no reminders.
   - evidence: the user asked for a general, separate mechanism.
-- 2026-12-10 brainstorm: **accepted** - Telegram: Bot API `sendMessage` with HTML parse mode and escaping; one bot token (encrypted with the data key) plus one chat id; bounded queue; retries honour `parameters.retry_after` and 5xx - evidence: `internal/repository/setting/usage_export.go` (encrypted secret precedent).
+- 2026-12-10 brainstorm: **accepted** - Telegram: Bot API `sendMessage` with HTML parse mode and escaping; one bot token (encrypted with the data key) plus one chat id; retries honour `parameters.retry_after` and 5xx - evidence: `internal/repository/setting/usage_export.go` (encrypted secret precedent).
 - 2026-12-10 brainstorm: **accepted** - Settings UI: a System -> Alerts page like Usage export; routes `/usage-service/alerts/{settings,test,status}` - evidence: `apps/web/src/features/system/UsageExportPage.tsx`, `internal/http/router/router.go:53`.
 - 2026-12-10 brainstorm: **accepted** - Message language: ru and en templates selected in settings, default ru - evidence: `apps/web/src/i18n/locales/ru.json`, the user writes in Russian.
+- 2026-12-11 grill: **accepted** - The server-side Claude plan probe is removed and every Claude credential weighs 1; Codex keeps alias-mapped plan weights (Task 2, Decisions).
+- 2026-12-11 grill: **accepted** - A capacity de-escalation (critical -> warning on a firing key) sends a message, the same as an escalation (Task 3 engine, Task 3 templates).
+- 2026-12-11 grill: **deferred** - "Cut the settings to enabled, token, chat id, capacity threshold and horizon; make the 5/15-min timings constants, drop the per-kind toggles and the ru/en language" - not selected this round.
+- 2026-12-11 grill: **accepted** - The CPA connection is resolved on every tick through `ManagerConfigService.ResolveSetup`, and `UpdateRuntimeConfig` is only a wake-up. A test covers a DB-configured connection with the collector disabled (Tasks 10, 12) - decided by grill: `managerconfig/service.go:181-200`; `worker/collector_worker.go:42-47`; `collector.go:99-101`.
+- 2026-12-11 grill: **accepted** - While disabled, the service polls nothing. The first tick after enabling, and the first tick with no saved state, evaluate everything and adopt firing conditions silently, without notifying (Task 10) - decided by grill: the original "adopt on enable" contradicted "polls nothing while disabled".
+- 2026-12-11 grill: **accepted** - An unreadable bot token is kept and written back on save, exposed as `bot_token_unreadable` and logged once. The four repository methods join the `setting.Repository` interface (Task 4) - decided by grill: `repository/setting/usage_export.go:18-30`, `:55-65`; `repository.go:21-39`.
+- 2026-12-11 grill: **accepted** - `StopAndWait(ctx)` persists state and returns within the deadline, wired next to `stopUsageExportService` (Tasks 11, 12) - decided by grill: `main.go:334`, `:386-389`.
+- 2026-12-11 grill: **accepted** - Concurrency: `HandleUsageEvents` updates detector state synchronously under the detector mutex, so no event is dropped, then does a non-blocking wake. The engine, the notifier and persistence run only on the `Run` goroutine. There is no event channel and no event buffering (Tasks 9, 11) - decided by grill: `usage_event_fanout.go:24-34` (synchronous fanout); `collector.go:435-444` (no replay of dropped events).
+- 2026-12-11 grill: **accepted** - The CPA client is its own small `http.Client` with a 10 s timeout and no `TLSSkipVerify`. Errors carry only method, path and status, never response bodies. A test checks that a hostile response echoing secrets never surfaces (Task 1) - decided by grill: `collector.go:178`; `cpaauthfiles/client.go:106-121`, `:238-243`.
+- 2026-12-11 grill: **accepted** - Key profiles are hashed with `usage.NormalizeOpaqueHashForPersistence` and compared with `strings.EqualFold`; an uppercase-hash case is tested (Tasks 1, 9) - decided by grill: `usage/event.go:1341` (unexported), `usage/persistence_security.go:142-150`.
+- 2026-12-11 grill: **accepted** - Codex weights use a Go alias table copied from `codex.ts`, and the test cases are copied from `planWeight.test.ts`; unknown -> 1 (Task 2) - decided by grill: `utils/plans/providers/codex.ts:18-50`, `planWeight.test.ts:6-22`, `quotaTotalsModel.ts:64`.
+- 2026-12-11 grill: **accepted** - Codex signals are parsed with `usage.ParseResponseHeaderMetadata`; only Claude 7d is parsed by hand. The 5h, "limit reached" and raw-signal fields are dropped (Task 1) - decided by grill: `usage/response_headers.go:132-139`, `:660-697`.
+- 2026-12-11 grill: **accepted** - The engine reconciles per kind (`Apply(now, kind, conditions)`), and a kind whose data is missing is simply not applied. This replaces the "frozen keys" flag (Tasks 3, 7, 10) - decided by grill: a simpler equivalent of the same behaviour.
+- 2026-12-11 grill: **accepted** - Telegram send is synchronous with a total deadline (no queue or sender goroutine). Each transition is persisted as pending before sending and retried on later ticks for up to 24 h, then marked failed. The crash window between a Telegram ack and the persistence is documented (Tasks 3, 5, 10) - decided by grill: the dedup would otherwise suppress a failed opening alert forever; `usage_export.go:70` stores only a state blob.
+- 2026-12-11 grill: **accepted** - Down counters and fallback episodes are persisted in the state blob and restored before evaluation, so a restart neither falsely recovers nor re-opens (Tasks 3, 6, 9, 10) - decided by grill: events are not replayed after restart (`collector.go:435-444`).
+- 2026-12-11 grill: **accepted** - The down and fallback detectors use `event.TimestampMS`. An event older than the credential's newest seen event neither counts nor resets, and a fallback episode does not open from events older than the quiet window (Tasks 6, 9) - decided by grill: `collector.go:413`, `:490` keep consumed order, not event time.
+- 2026-12-11 grill: **accepted** - Forecast sampling: one sample per credential per successful poll (poll time, used, reset). Coverage = poll span within the current cycle. The forecast is "insufficient data" unless every non-blocked credential has >= 1 h of coverage; an insufficient result leaves the forecast kind unapplied. A test covers a flat idle credential (burn 0) (Task 8) - decided by grill: `quota.observed_at` changes only with traffic, so change-only sampling could not measure idle burn or coverage.
+- 2026-12-11 grill: **accepted** - `config.Config.AlertsTelegramBaseURL` (default `https://api.telegram.org`) lets endpoint tests point at a stub (Tasks 5, 12, 13) - decided by grill: `newTestHandlerWithConfig` builds the whole app from config (`server_test.go:61`).
+- 2026-12-11 grill: **accepted** - The old Task 10 is split into service core (Task 10), run loop and shutdown (Task 11) and wiring (Task 12). The acceptance scenarios become named tests in Task 10, and the verification task keeps only command runs - decided by grill: the old task held the loop, wiring and five test groups.
+- 2026-12-11 grill: **accepted** - When the resolved CPA base URL changes, routing, samples and detector caches are cleared (Task 10) - decided by grill: `collector.go:88-100` replaces the connection at runtime.
+- 2026-12-11 grill: **accepted** - Endpoint tests decode the exact snake_case status and settings fields and check 405 on wrong methods; the web fixtures use the same names (Tasks 13, 14) - decided by grill: `usage_export_test.go:45-71`, `:79-88`.
+- 2026-12-11 grill: **accepted** - Locales get their own `alertsLocales.test.ts` mirroring `usageExportLocales.test.ts` (Task 14) - decided by grill: `usageExportLocales.test.ts:17-25` covers only `usage_export`.
+- 2026-12-11 grill: **accepted** - Docs follow the usage export precedent in `apps/docs` (en + zh mirrors: operations page, endpoint table, `data.key` notes, System card) as well as `docs/personal-quota.md` (Task 17) - decided by grill: `apps/docs/en/operations/usage-export.md` and siblings.
 
 ## Implementation Steps
 
 ### Task 1: CPA snapshot client and quota-signal parsing
 - [ ] create `apps/manager-server/internal/service/alerting/cpa.go`:
-  - types `CredentialState` (provider, auth_index, auth type, label/account, status, disabled, unavailable, quota_blocked, next_retry_after, observed_at, raw signals) and `RoutingState`;
-  - fetch `GET /v8/management/credentials` and `GET /v8/management/routing/profiles` with the management key from `RuntimeConfig`, honouring `TLSSkipVerify` (reuse/mirror `service/cpaauthfiles/client.go`);
-  - bounded response size and timeout.
-- [ ] parse quota signals case-insensitively into `QuotaWindows` per credential:
-  - Claude: 5h/7d utilization (fraction -> percent), reset (unix s).
-  - Codex: primary/secondary used percent, reset at, window minutes, plan type, limit reached.
-  - Expose a `WeeklyWindow()` helper: Claude 7d; the Codex window with the longest window minutes.
+  - types `CredentialState` (provider, auth_index, auth type, label/account, status, disabled, unavailable, quota_blocked, next_retry_after, observed_at, weekly window used percent + reset, Codex plan type) and `RoutingState`;
+  - fetch `GET /v8/management/credentials` and `GET /v8/management/routing/profiles` for a given base URL + management key, with an injected `*http.Client` (10 s timeout) and the bounded-read pattern of `cpaauthfiles/client.go:187-201`;
+  - errors carry only method, path and status code, never the response body.
+- [ ] parse the weekly window:
+  - Claude: `Anthropic-Ratelimit-Unified-7d-Utilization` (fraction -> percent) and `-7d-Reset` (unix s), case-insensitive.
+  - Codex: pass `quota.signals` to `usage.ParseResponseHeaderMetadata(signals, observedAt)`, take `.Quota`, pick the window with the longest `WindowMinutes` from Primary/Secondary, and take `PlanType`.
   - Missing or garbage values yield "unknown", never a panic.
 - [ ] parse routing profiles into fallback targets:
   - per profile (shared + each key profile) and provider: `mode`, `api-credential`, `fallback.target`.
-  - Key profiles are identified by sha256(trim(raw key)) hex computed on read. The raw key is dropped immediately and never stored in any struct that outlives the parse.
-- [ ] write tests with JSON fixtures shaped like the live sample (synthetic values, no real keys): full parse, canonical/lower-case headers, missing quota, malformed numbers, codex weekly window selection, key hashing equals `usage` hashing of the same key
-- [ ] write tests for HTTP errors: non-2xx, timeout, oversized body, invalid JSON. Assert the management key and raw client keys never appear in errors
+  - Each key profile is identified by `usage.NormalizeOpaqueHashForPersistence(rawKey)`. The raw key is dropped immediately and never kept in any struct that outlives the parse.
+- [ ] add the `assertNoSecrets` test helper (`alerting/secrets_test.go` or `internal/testutil`)
+- [ ] write tests with JSON fixtures shaped like the live sample (synthetic values, no real keys):
+  - full parse; canonical and lower-case headers; missing quota; malformed numbers;
+  - Codex weekly window selection;
+  - the key hash equals `usage.NormalizeOpaqueHashForPersistence` of the same key.
+- [ ] write error tests:
+  - non-2xx, timeout, oversized body, invalid JSON;
+  - a hostile body echoing the management key and a raw client key never reaches error text or logs (`assertNoSecrets`).
 - [ ] run `cd apps/manager-server && go test ./internal/service/alerting/...` - must pass before task 2
 
-### Task 2: Plan weights and the Claude plan probe
-- [ ] create `alerting/planweight.go`: port the weights from `apps/web/src/features/quota/planWeight.ts:8-11` and the plan canonicalisation they rely on (Codex plan strings from `X-Codex-Plan-Type`; Claude `default_claude_max_20x`/`_5x`/pro). Unknown -> weight 1
-- [ ] create `alerting/planprobe.go`:
-  - for each Claude subscription credential, POST CPA `/v8/management/requests/api-call` with `authIndex`, GET to the Claude OAuth profile URL, and the same headers as `CLAUDE_PROFILE_URL`/`CLAUDE_REQUEST_HEADERS` in `apps/web/src/features/quota/providers/claude/data.ts`;
-  - parse `organization.rate_limit_tier` / `has_claude_max` / `has_claude_pro`;
-  - cache per auth_index for 24 h; at most one probe in flight; failures keep the old value and retry after 1 h.
-- [ ] write tests for plan canonicalisation and weights (every listed plan, unknown, empty)
-- [ ] write tests for the probe with an `httptest` CPA stub: success tiers, non-2xx, upstream non-2xx in the api-call envelope, cache hit within 24 h, retry after failure (injected now)
+### Task 2: Codex plan weights
+- [ ] create `alerting/planweight.go`:
+  - port the Codex raw-alias table from `apps/web/src/utils/plans/providers/codex.ts:18-50` (trimmed, lower-cased) and the weights from `planWeight.ts:8-11` (plus 0.05, pro_5x 0.25, business_premium_5x 0.25, pro_20x 1);
+  - `Weight(provider, rawPlan)`: claude -> always 1; codex -> the alias-mapped weight; unknown or empty -> 1 (as `quotaTotalsModel.ts:64`).
+- [ ] write table tests copied from `planWeight.test.ts:6-22` plus every alias in `codex.ts` (`prolite`, `pro-lite`, `pro_lite` -> 0.25, `pro` -> 1, `self_serve_business_prolite` -> 0.25, `team`/`free`/unknown -> 1, case and whitespace), and claude -> 1; add a comment linking `planWeight.test.ts` as the reference
 - [ ] run `cd apps/manager-server && go test ./internal/service/alerting/...` - must pass before task 3
 
-### Task 3: Alert engine, history and message templates
+### Task 3: Alert engine, persisted state and message templates
 - [ ] create `alerting/engine.go`:
-  - `Condition{Key, Kind, Severity, Firing bool, Data}`; `Engine.Apply(now, []Condition) []Transition` compares with stored state and emits only firing->resolved and resolved/absent->firing transitions.
-  - Severity escalation (warning->critical) on a firing key is a transition too.
-  - A detector can declare its keys "frozen" (no data) so absent keys are not resolved.
-- [ ] keep state as a serialisable struct: firing conditions with first-fired time, history ring of the last 50 transitions with send outcome. Expose `Snapshot()` for status
+  - `Condition{Key, Kind, Severity, Data}`.
+  - `Engine.Apply(now, kind, []Condition) []Transition` reconciles only keys of that kind:
+    - a new key fires;
+    - a missing key resolves;
+    - a severity change on a firing key is an escalation or a de-escalation transition, and both are sent;
+    - an unchanged key yields nothing.
+  - A kind that is not applied on a tick keeps its keys untouched.
+  - `AdoptSilently(kind, conditions)` records firing conditions without transitions (used on enable and first start).
+- [ ] define the persisted `State`:
+  - firing conditions with first-fired time;
+  - pending transitions `{id, created_at_ms, transition, attempts, last_error}`; transitions are queued here before sending, removed on success, and marked failed in history after 24 h;
+  - a history ring of the last 50 transitions with send outcome;
+  - opaque detector state (down counters, fallback episodes) serialised by the detectors.
+  - Expose `Snapshot()` for status.
 - [ ] create `alerting/messages.go`:
-  - ru and en templates for every kind and transition: down, capacity warning/critical, forecast, fallback opened/closed, cpa_unreachable, test.
+  - ru and en templates for every kind and transition: down, capacity warning/critical/escalation/de-escalation/resolved, forecast, fallback opened/closed, cpa_unreachable, test;
   - HTML-escape every interpolated value; format times in the server's local zone with relative "in 6 h".
-- [ ] write tests for engine transitions: first fire, repeated fire (no message), escalation, resolve, frozen keys survive, restore from serialised state then no duplicate
-- [ ] write tests for templates: both languages for each kind, escaping of `<>&` in labels
+- [ ] write engine tests:
+  - first fire; a repeated fire gives no transition; resolve;
+  - warning -> critical and critical -> warning transitions for `capacity:claude`;
+  - a kind not applied keeps its keys; `AdoptSilently` gives no transitions;
+  - pending retry bookkeeping and expiry after 24 h; history capped at 50;
+  - a JSON round trip of `State` followed by the same conditions gives no transitions.
+- [ ] write template tests: both languages for each kind and transition, escaping of `<>&` in labels
 - [ ] run `cd apps/manager-server && go test ./internal/service/alerting/...` - must pass before task 4
 
 ### Task 4: Settings and state persistence with an encrypted bot token
 - [ ] add `internal/repository/setting/alerts.go`:
-  - `alerts_settings_v1` and `alerts_state_v1` keys;
-  - `LoadAlertSettings`/`SaveAlertSettings`/`LoadAlertState`/`SaveAlertState`;
-  - the bot token protected with the existing protector like the usage export service key; an unreadable token is logged without its value and treated as missing.
+  - keys `alerts_settings_v1` and `alerts_state_v1`;
+  - `LoadAlertSettings`/`SaveAlertSettings`/`LoadAlertState`/`SaveAlertState`, added to the `setting.Repository` interface (`repository.go:21-39`);
+  - the bot token is protected like the usage export service key. An undecryptable token is kept in `UnreadableBotToken`, written back on save, flagged `BotTokenUnreadable`, and logged once without its value (own once-only log fields, as `usage_export.go:94-103`).
 - [ ] add `model.AlertSettings` and `alerting/settings.go`:
-  - fields: enabled, chat id, token set/clear semantics (empty keeps, `clear_bot_token` removes, both -> error), language (`ru`|`en`), capacity threshold (0..50, default 1), forecast horizon hours (1..72, default 12), down after minutes (1..60, default 5), fallback quiet minutes (1..240, default 15), per-kind toggles (down, capacity, forecast, fallback, cpa_unreachable; all on), revision.
-  - validation with stable error codes like `usageexport.SettingsError`;
-  - a revision check that refuses stale saves;
-  - enabling requires a token and chat id.
-- [ ] write tests for settings validation (every bound, token keep/clear/conflict, enabling without token/chat), revision conflict
-- [ ] write repository tests: round trip, token encrypted at rest when a protector exists, plaintext passthrough in `testutil.NewStore`, state round trip
+  - fields: enabled; chat id; language (`ru`|`en`, default ru); revision.
+  - Token: empty keeps; `clear_bot_token` removes; both -> error.
+  - Bounds: capacity threshold 0..50 (default 1); forecast horizon hours 1..72 (default 12); down after minutes 1..60 (default 5); fallback quiet minutes 1..240 (default 15).
+  - Per-kind toggles: down, capacity, forecast, fallback, cpa_unreachable; all on by default.
+  - Validation uses stable error codes like `usageexport.SettingsError`. The revision check refuses stale saves. Enabling requires a readable token and a chat id.
+- [ ] write tests for settings validation: every bound, token keep/clear/conflict, enabling without token/chat, enabling with an unreadable token, revision conflict
+- [ ] write repository tests: round trip, token encrypted at rest when a protector exists, unreadable token written back unchanged, plaintext passthrough in `testutil.NewStore`, state round trip
 - [ ] run `npm run manager-server:test` - must pass before task 5
 
 ### Task 5: Telegram notifier
 - [ ] create `alerting/notifier.go` with `type Notifier interface { Send(ctx, Message) error }`
 - [ ] create `alerting/telegram.go`:
-  - POST `https://api.telegram.org/bot<token>/sendMessage` with `chat_id`, `text`, `parse_mode: HTML`, `disable_web_page_preview`; base URL injectable for tests.
-  - Bounded queue (e.g. 64, drop oldest with a log line); a single sender goroutine.
-  - Retries: on 429 wait `parameters.retry_after`; on 5xx/transport errors exponential backoff, max 5 attempts; 4xx other than 429 is not retried.
-  - Record the last result (time, ok, error description) for status.
-  - The token never appears in logs or errors: redact the URL.
-  - Text is capped at Telegram's 4096 limit.
-- [ ] write tests with `httptest`: success, 429 with retry_after honoured (injected sleeper), 5xx retry then success, 400 no retry, queue overflow, redaction of the token in every error path
+  - a synchronous `Send` that POSTs `<baseURL>/bot<token>/sendMessage` with `chat_id`, `text`, `parse_mode: HTML` and `disable_web_page_preview`;
+  - the base URL is a constructor argument (default `https://api.telegram.org`);
+  - retries within a total deadline (60 s): wait `parameters.retry_after` on 429; exponential backoff on 5xx and transport errors, at most 5 attempts; no retry on other 4xx;
+  - the returned error carries only the status and the redacted Telegram `description`, never the URL or token;
+  - text capped at 4096 characters; an injected sleeper for tests.
+- [ ] write tests with `httptest`: success with the exact request body; 429 with `retry_after` honoured; 5xx retry then success; 400 no retry; deadline exceeded; `assertNoSecrets` on every error path including a description that echoes the token
 - [ ] run `cd apps/manager-server && go test -race ./internal/service/alerting/...` - must pass before task 6
 
 ### Task 6: Down detector
 - [ ] create `alerting/detect_down.go`:
-  - per auth_index state: consecutive counted failures, first failure time, last status code, last fail summary, last success time, label/account snapshot.
-  - `ObserveEvents([]usage.Event)` updates from events of subscription credentials (`AuthType` oauth, provider claude/codex). Counted failures: 401, 403, 408, 5xx, status 0. 429 and other 4xx neither count nor reset. A non-failed event resets the state.
-  - `Evaluate(now, credentials)` yields a firing condition `down:<provider>:<auth_index>` when failures >= 3 and the first failure is older than `down after` with no success since.
-  - The condition resolves on success, or when the poll shows the credential removed or disabled (resolved with that reason).
-  - Never include `FailBody`; `FailSummary` is truncated.
-- [ ] write table tests: token-expiry pattern (401 then 200 within 1 s) never fires; 3 failures over 5 min fires; 429 ignored; 400 ignored; success resolves; disabled credential resolves; apikey events ignored
+  - per auth_index state: consecutive counted failures, first failure time, last status code, last fail summary (truncated), last success time, newest event time, label/account snapshot. The state serialises into the engine `State`.
+  - `Observe([]usage.Event)` takes events of subscription credentials only (`AuthType` oauth, provider claude/codex).
+    - Counted failures: 401, 403, 408, 5xx, status 0.
+    - 429 and other 4xx neither count nor reset.
+    - A non-failed event resets the state.
+    - All times use `event.TimestampMS`. An event older than the credential's newest seen event neither counts nor resets.
+  - `Conditions(now, settings, credentials)` returns `down:<provider>:<auth_index>` when failures >= 3 and the first failure is older than `down after`, with no success since. A credential removed or disabled in the latest poll drops its state, so the engine resolves it.
+  - Never use `FailBody`.
+- [ ] write table tests:
+  - the token-expiry pattern (401 then 200 within 1 s) never fires;
+  - 3 failures over 5 min fire; 3 failures replayed in one batch with 6-min-old timestamps fire;
+  - 429 and 400 are ignored; `5xx, 429, 5xx, 5xx` counts 3;
+  - a success resolves; a stale success older than the failures does not;
+  - a disabled credential resolves; apikey events are ignored;
+  - a state round trip keeps a firing condition.
 - [ ] run `cd apps/manager-server && go test ./internal/service/alerting/...` - must pass before task 7
 
 ### Task 7: Capacity and CPA-unreachable detectors
 - [ ] create `alerting/detect_capacity.go`:
-  - per provider (claude, codex) over subscription credentials that are not disabled: M = count, available = not `quota_blocked` and not `unavailable`.
-  - `capacity:<provider>` warning when available <= threshold, critical when available == 0. No condition when M == 0.
-  - Data: N, M, soonest future `next_retry_after` among blocked credentials.
-- [ ] create `alerting/detect_cpa.go`:
-  - track the last successful poll; `cpa_unreachable` fires after 5 min of failed polls and resolves on the next success.
-  - While polls fail, poll-based detector keys (capacity, forecast, down's poll-driven resolution) are frozen, not resolved.
-- [ ] write table tests: 7 credentials with 4 blocked and threshold 1 (no alert), 6 blocked (warning), 7 blocked (critical, escalation), disabled credentials excluded from M, soonest reset selection; unreachable timing and freeze
+  - per provider (claude, codex) over subscription credentials that are not disabled: M = count, available = not `quota_blocked` and not `unavailable`;
+  - `capacity:<provider>` warning when available <= threshold, critical when available == 0; no condition when M == 0;
+  - data: N, M, the soonest future `next_retry_after` among blocked credentials.
+- [ ] create `alerting/detect_cpa.go`: from the last successful poll time, `cpa_unreachable` is present after 5 min of failed polls. While polls fail, the service does not apply the poll-based kinds (capacity, forecast) and down's removal-based resolution.
+- [ ] write table tests:
+  - 7 credentials with 4 blocked and threshold 1 give nothing; 6 blocked give a warning; 7 blocked give severity critical;
+  - disabled credentials are excluded from M; the soonest reset is selected;
+  - unreachable timing at 4:59 and 5:01.
 - [ ] run `cd apps/manager-server && go test ./internal/service/alerting/...` - must pass before task 8
 
 ### Task 8: Forecast
-- [ ] create `alerting/forecast.go`:
-  - an in-memory sample buffer per credential: weekly-window used percent, reset time, observed time. Append only when the value or the reset changes. Drop samples older than 24 h and samples from before the latest reset (a drop in utilization or a new reset time starts a new cycle).
+- [ ] create `alerting/forecast.go` with an in-memory sample buffer per credential:
+  - one sample per successful poll: poll time, weekly used percent, reset time;
+  - samples older than 24 h are dropped;
+  - a new cycle (used drops or the reset time moves forward) discards earlier samples;
+  - coverage = newest - oldest sample time in the current cycle.
 - [ ] implement `Forecast(now, credentials, samples, weights, horizon)` per provider:
-  - per-credential burn = (last - first) / Δt over the samples of the last 6 h within the current cycle;
-  - a blocked credential counts as 100% used until its reset / `next_retry_after`;
+  - per-credential burn = (last - first) / Δt over the samples of the last 6 h in the current cycle (a flat value gives 0);
+  - a blocked credential counts as 100% used until its reset / `next_retry_after` and needs no coverage;
+  - "insufficient data" unless every non-blocked credential has >= 1 h of coverage;
   - pool remaining `R = Σ w·(100 - used)`, pool burn `B = Σ w·burn`;
+  - pool demand stays constant: an exhausted credential's traffic moves to the others;
   - step 15 min to the horizon: `R -= B·step`; at each credential reset inside the horizon add back `w·min(100, used + burn·(t_reset - now))`;
-  - empty when `R <= 0`.
-  - Result: `ok` with ETA or "not within horizon", or "insufficient data" when the pool has under 1 h of samples in total.
-- [ ] produce the `forecast:<provider>` condition when ETA <= horizon. Data: ETA, remaining weighted percent, burn per hour. The latest result per provider is kept for status even when not firing
-- [ ] write table tests: steady burn empties at the expected step; a reset inside the horizon postpones exhaustion; weights change the ETA (one max_20x vs four pro); zero burn never fires; insufficient data; cycle reset clears the slope; blocked credentials
+  - empty when `R <= 0`;
+  - result: `ok` with ETA, `not_within_horizon`, or `insufficient_data`, plus remaining weighted percent and burn per hour.
+- [ ] produce the `forecast:<provider>` condition when ETA <= horizon. On `insufficient_data` for any provider, the service skips applying the forecast kind for that tick. The latest result per provider is kept for status
+- [ ] write table tests:
+  - a steady burn empties at the expected step; a reset inside the horizon postpones exhaustion;
+  - weights change the ETA (one Codex pro_20x vs four plus);
+  - a flat idle credential over 7 h gives burn 0 and `not_within_horizon`;
+  - coverage of 59 min gives insufficient data, 61 min gives a result;
+  - a cycle reset clears the slope; blocked credentials need no coverage.
 - [ ] run `cd apps/manager-server && go test ./internal/service/alerting/...` - must pass before task 9
 
 ### Task 9: Fallback detector
 - [ ] create `alerting/detect_fallback.go`:
-  - from the latest `RoutingState`, resolve the profile of each event: the key profile whose hash equals `event.APIKeyHash`, else shared.
+  - From the latest `RoutingState`, resolve the profile of each event: the key profile whose hash equals `event.APIKeyHash` (`strings.EqualFold`), else shared.
   - An event is an API-key fallback when `AuthType` is apikey, the profile's provider has `fallback.target == "api"`, `mode != "api"`, and `api-credential == event.AuthIndex`.
   - An event is a Claude->Codex fallback when the provider is `codex` and `RequestedModel` starts with `claude-`.
-  - Per provider episode (`fallback:<provider>`, the Codex leg counts under claude): opened at the first event; data holds the target label, request count and start time. It resolves after `fallback quiet minutes` without events, and the resolve message carries the count and duration.
-  - Without routing data yet, events are buffered for one poll cycle at most, then dropped with a log line.
-- [ ] write table tests: shared-profile fallback; key profile with fallback off and the same credential in `mode: api` (not counted); Claude->Codex model; episode count and close after quiet time; no routing data
+  - Episodes are per provider (`fallback:<provider>`); the Codex leg counts under claude. Each holds the target label, the request count, the start time and the newest event time (`event.TimestampMS`), and serialises into the engine `State`.
+  - An episode opens at the first matching event whose time is within the quiet window of now. It is present until `fallback quiet minutes` pass without events. The resolve message carries the count and duration.
+  - Before the first successful routing poll, apikey events are ignored with one log line.
+- [ ] write table tests:
+  - a shared-profile fallback;
+  - a key profile with fallback off and the same credential in `mode: api` (not counted);
+  - an uppercase `APIKeyHash`; the Claude->Codex model;
+  - the episode count and its close after the quiet time;
+  - a stale backlog event does not open an episode; no routing data;
+  - a state round trip keeps an open episode.
 - [ ] run `cd apps/manager-server && go test ./internal/service/alerting/...` - must pass before task 10
 
-### Task 10: Alerting service loop and wiring
+### Task 10: Alerting service core (one tick)
 - [ ] create `alerting/service.go`:
-  - `Service` holding settings, the engine, the detectors, the notifier, runtime config (mutex) and an injected clock;
-  - `HandleUsageEvents` (feeds down + fallback; non-blocking, events copied into a bounded channel) and `UpdateRuntimeConfig`;
-  - `Run(ctx)`: every 60 s poll CPA, feed forecast samples, run the plan probe when due, evaluate all detectors, apply the engine, send transitions for kinds enabled in settings, persist state.
-  - Disabled or unconfigured: the loop still polls nothing and sends nothing. State is kept so enabling later does not burst old alerts: on enable, current firing conditions are adopted silently.
-- [ ] add `SendTest(ctx)` and `Status()`:
-  - firing conditions; last 50 history entries;
-  - latest forecast per provider; last poll time/error; last send result.
-- [ ] wire: an `AlertingService` field on `app.Context` (`internal/app/context.go`), built from `st.Settings`. In `cmd/cpa-manager-plus/main.go`, construct it with `cfg.CPAUpstreamURL`/`cfg.ManagementKey`, add it to `worker.NewUsageEventFanout(...)`, and start `go …AlertingService.Run(ctx)` in the background-workers block.
-- [ ] write service tests with stub CPA + stub notifier + injected clock: an end-to-end tick produces one message per transition; restart from persisted state sends nothing; disabled sends nothing; enabling adopts current conditions silently; a per-kind toggle off suppresses that kind
+  - `Service` holding the settings store, the engine and its state, the detectors (under a mutex), the notifier factory, a `SetupResolver` interface (`ResolveSetup(ctx)`, satisfied by `managerconfig.Service`) and an injected clock.
+  - Exported `Tick(ctx)`:
+    1. load the settings; return if disabled or unconfigured;
+    2. resolve the CPA connection; when the base URL changed since the last tick, clear routing, samples and detector caches;
+    3. poll the credentials and routing profiles;
+    4. update the forecast samples;
+    5. build the conditions per kind;
+    6. `Apply` only the kinds whose data is valid and whose toggle is on;
+    7. on the first tick after enabling or with no saved state, `AdoptSilently` instead of `Apply`;
+    8. send the pending transitions oldest first through the notifier;
+    9. persist the state (including detector state) when it changed.
+  - Restore the state and detector state from `LoadAlertState` at construction.
+- [ ] add `SendTest(ctx)` and `Status()`: firing conditions, the last 50 history entries, the latest forecast per provider, the last poll time/error, the last send result, and pending count
+- [ ] write named acceptance tests driving `Tick` with stub CPA (`httptest`), a recording notifier and an injected clock:
+  - `TestAcceptance_DownOneAlertOneRecovery`
+  - `TestAcceptance_CapacityAlertEscalateDeescalateRecover`
+  - `TestAcceptance_ForecastFiresUnderHorizon`
+  - `TestAcceptance_FallbackOpenAndCloseAfterQuiet`
+  - `TestAcceptance_RestartNoDuplicate` (rebuild the service from the persisted state mid-firing)
+  - `TestAcceptance_EnableAdoptsSilently`
+  - `TestAcceptance_KindToggleOffSuppresses`
+  - `TestAcceptance_SendFailureRetriedNextTick`
+  - `TestAcceptance_DBConfiguredConnection`: no environment values, the connection comes from the resolver
+  - `TestAcceptance_BaseURLChangeClearsCaches`
+  - all of them run `assertNoSecrets` on logs and status
 - [ ] run `npm run manager-server:test` and `cd apps/manager-server && go test -race ./internal/service/alerting/...` - must pass before task 11
 
-### Task 11: HTTP endpoints
+### Task 11: Event intake, run loop and shutdown
+- [ ] implement `HandleUsageEvents(ctx, cfg, events)`: feeds the down and fallback detectors synchronously under the detector mutex (never blocks on I/O), then a non-blocking send on a wake channel (capacity 1) when a fallback episode opened. Implement `UpdateRuntimeConfig` as a wake only
+- [ ] implement `Run(ctx)`: a 60 s ticker plus the wake channel. Each wake runs `Tick`; a wake from events evaluates without a new poll when the last poll is under 60 s old. The engine, the notifier and persistence run only on this goroutine
+- [ ] implement `StopAndWait(ctx)`: stop `Run`, let an in-flight send finish or cancel at the deadline, persist the final state, and return within the deadline
+- [ ] write tests:
+  - events arriving during a tick under `-race` give exactly one fallback-opened message;
+  - `HandleUsageEvents` never blocks when the wake channel is full;
+  - a wake triggers an evaluation;
+  - `StopAndWait` persists the state and returns within the deadline while the notifier stub hangs.
+- [ ] run `cd apps/manager-server && go test -race ./internal/service/alerting/...` - must pass before task 12
+
+### Task 12: Wiring
+- [ ] add `AlertsTelegramBaseURL` to `config.Config` (`internal/config/config.go`), default `https://api.telegram.org`; empty means the default
+- [ ] add an `AlertingService` field to `app.Context` (`internal/app/context.go`), built from `st.Settings`, the `managerConfigService` resolver and `cfg.AlertsTelegramBaseURL`
+- [ ] in `cmd/cpa-manager-plus/main.go`:
+  - add the service to `worker.NewUsageEventFanout(...)` (`:235`);
+  - start `go …AlertingService.Run(ctx)` in the background-workers block;
+  - call `stopAlertingService(…, 10*time.Second)` next to `stopUsageExportService` (`:334`).
+- [ ] write tests: the fanout passes `UpdateRuntimeConfig` and events through to the service; `app.Context` builds the service with the default Telegram base URL
+- [ ] run `npm run manager-server:test` - must pass before task 13
+
+### Task 13: HTTP endpoints
 - [ ] create `internal/http/controller/alerts/handler.go` with `middleware.AuthorizePanel`:
-  - `GET /usage-service/alerts/settings`: settings without the token, `bot_token_set` bool.
-  - `PUT /usage-service/alerts/settings`: 400 with code on validation errors, 409 on a revision conflict.
-  - `POST /usage-service/alerts/test`: sends the test message synchronously with a timeout; returns ok/error description.
+  - `GET /usage-service/alerts/settings`: the settings without the token, plus `bot_token_set` and `bot_token_unreadable`.
+  - `PUT /usage-service/alerts/settings`: 400 with a code on validation errors, 409 on a revision conflict.
+  - `POST /usage-service/alerts/test`: sends synchronously within the notifier deadline and returns ok or a redacted error.
   - `GET /usage-service/alerts/status`.
+  - 405 on other methods.
 - [ ] register the routes in `internal/http/router/router.go` next to usage export (`:53-54`)
-- [ ] write endpoint tests in `internal/httpapi/alerts_test.go` (pattern `usage_export_test.go`): auth required, settings round trip, token never returned, validation and conflict codes, test send against a Telegram stub, status shape
-- [ ] run `npm run manager-server:test` - must pass before task 12
+- [ ] write endpoint tests in `internal/httpapi/alerts_test.go` with `newTestHandlerWithConfig` and `AlertsTelegramBaseURL` pointing at an `httptest` stub:
+  - auth required; 405s; settings round trip; the token is never returned;
+  - validation and conflict codes;
+  - the test send reaches the stub with the chat id, and the response holds no token (`assertNoSecrets`);
+  - status decoded into a struct with exactly these fields: `firing[]{key,kind,severity,fired_at_ms,data}`, `history[]{at_ms,key,kind,severity,transition,sent,send_error}`, `forecast{claude,codex}{state,eta_ms,remaining_weighted_percent,burn_per_hour}`, `pending_count`, `last_poll_at_ms`, `last_poll_error`, `last_send{at_ms,ok,error}`.
+- [ ] run `npm run manager-server:test` - must pass before task 14
 
-### Task 12: Panel API client and locale strings
-- [ ] create `apps/web/src/features/system/alertsApi.ts` (pattern `usageExportApi.ts`): typed settings, status, test calls
-- [ ] add an `alerts` object to `apps/web/src/i18n/locales/{en,ru,zh-CN,zh-TW}.json`: page title, field labels and hints, kinds, severities, status labels, forecast line ("Claude: pool runs out in ~{{eta}}" / "not within {{hours}} h" / "insufficient data"), error codes
-- [ ] write `alertsApi.test.ts` (request shapes, error mapping) and extend the locale key-parity test if one covers features (pattern `usageExportLocales.test.ts`)
-- [ ] run `npm run type-check`, `npm run lint`, `npm run test:web` - must pass before task 13
+### Task 14: Panel API client and locale strings
+- [ ] create `apps/web/src/features/system/alertsApi.ts` (pattern `usageExportApi.ts`): typed settings, status and test calls using the field names pinned in Task 13
+- [ ] add an `alerts` object to `apps/web/src/i18n/locales/{en,ru,zh-CN,zh-TW}.json`: page title, field labels and hints, kinds, severities, status labels, the forecast line ("Claude: pool runs out in ~{{eta}}" / "not within {{hours}} h" / "insufficient data"), error codes
+- [ ] write `alertsApi.test.ts` (request shapes, error mapping; fixtures use the Task 13 field names)
+- [ ] write `apps/web/src/features/system/alertsLocales.test.ts` mirroring `usageExportLocales.test.ts`: the same `alerts.*` key paths in all 4 locales, no empty strings
+- [ ] run `npm run type-check`, `npm run lint`, `npm run test:web` - must pass before task 15
 
-### Task 13: Panel page, route and System link
+### Task 15: Panel page, route and System link
 - [ ] create `apps/web/src/features/system/AlertsPage.tsx` + `.module.scss` (pattern `UsageExportPage.tsx`):
-  - settings form with the write-only token field (set / replace / clear), chat id, language, thresholds, per-kind toggles;
-  - Save with revision; a "Send test" button;
-  - status: CPA data freshness, last send result, forecast line per provider, firing alerts table, recent history table.
-  - Demo mode guard like the usage export page.
+  - a settings form: the write-only token field (set / replace / clear, unreadable warning), chat id, language, thresholds and timings, per-kind toggles;
+  - Save with the revision; a "Send test" button;
+  - status: CPA data freshness, the last send result, pending count, a forecast line per provider, the firing alerts table, the recent history table;
+  - the demo mode guard like `UsageExportPage.tsx:385-387`.
 - [ ] add `apps/web/src/pages/AlertsPage`, route `/system/alerts` in `apps/web/src/router/MainRoutes.tsx`, and a link card in `apps/web/src/features/system/SystemPage.tsx` next to Usage export
-- [ ] write `AlertsPage.test.tsx`: renders settings and status, saves, conflict message, test button success/error, token never prefilled
-- [ ] run `npm run type-check`, `npm run lint`, `npm run test:web`, `npm run check:demo-isolation` - must pass before task 14
+- [ ] write `AlertsPage.test.tsx`: renders settings and status, saves, conflict message, test button success/error, token never prefilled, unreadable token warning
+- [ ] run `npm run type-check`, `npm run lint`, `npm run test:web`, `npm run check:demo-isolation` - must pass before task 16
 
-### Task 14: Verify acceptance criteria
-- [ ] verify with service-level tests: the test message is sent; a credential failing >=3 times with no success for 5 min yields exactly one alert and one recovery; capacity <= threshold yields one alert and one recovery; a forecast under the horizon yields one alert; the first fallback request yields one alert and a closing message after the quiet time; a restart does not duplicate; per-kind toggles respected
-- [ ] verify no secret leaks: grep logs/errors in tests for the token, the management key and raw client keys
+### Task 16: Verify acceptance criteria
+- [ ] confirm the Task 10 acceptance tests and the Task 13 endpoint tests pass unchanged
 - [ ] run `npm run manager-server:test` and `cd apps/manager-server && go test -race ./internal/service/alerting/...`
 - [ ] run `npm run type-check`, `npm run lint`, `npm run test`
 - [ ] run `npm run build` and `npm run check:demo-isolation`
-- [ ] run `gofmt -l apps/manager-server/internal/service/alerting apps/manager-server/internal/http/controller/alerts` - must print nothing
+- [ ] run `gofmt -l apps/manager-server/internal/service/alerting apps/manager-server/internal/http/controller/alerts apps/manager-server/internal/repository/setting` - must print nothing
 
-### Task 15: [Final] Update documentation
+### Task 17: [Final] Update documentation
 - [ ] add an "Alerts" section to `docs/personal-quota.md`:
-  - what each kind means and its default thresholds;
+  - what each kind means and its defaults;
   - creating a bot with @BotFather and finding the chat id;
-  - known limits: forecast warm-up after restart; idle credentials not observed; fallback detection depends on routing profiles; no alerts for individual 429s.
+  - known limits:
+    - forecast warm-up of about 1 h after a restart;
+    - Claude credentials all weigh 1;
+    - quota is observed only from traffic through CPA;
+    - fallback detection depends on routing profiles;
+    - no alerts for individual 429s;
+    - a crash between a Telegram ack and the state save can repeat one message.
+- [ ] add `apps/docs/en/operations/alerts.md` and the zh mirror `apps/docs/operations/alerts.md`, following `usage-export.md`. Add the alerts endpoints to the endpoint tables in `apps/docs/{,en/}operations/manager-server.md`, the encrypted bot token to the `data.key` notes (`backup.md`, `manager-server.md`), the System card to `apps/docs/{,en/}manual/system.md`, and the sidebar entries
 - [ ] add the feature to the README feature list (and `README_CN.md` if it lists the usage export)
 - [ ] run `npm run test:repo` and `npm run docs:build` - must pass
 
 ## Technical Details
-- Condition keys: `down:<provider>:<auth_index>`, `capacity:<provider>`, `forecast:<provider>`, `fallback:<provider>`, `cpa_unreachable`. Severities: `warning`, `critical`, `info` (fallback closed / test).
+- Condition keys: `down:<provider>:<auth_index>`, `capacity:<provider>`, `forecast:<provider>`, `fallback:<provider>`, `cpa_unreachable`. Severities: `warning`, `critical`, `info` (fallback closed / test). Transitions: `fired`, `escalated`, `deescalated`, `resolved`.
 - Persisted settings `alerts_settings_v1`:
   ```json
   {"enabled": false, "chat_id": "", "bot_token": "enc:v1:…", "language": "ru",
@@ -335,18 +466,17 @@
    "kinds": {"down": true, "capacity": true, "forecast": true, "fallback": true, "cpa_unreachable": true},
    "revision": 3, "updated_at_ms": 0}
   ```
-- Persisted state `alerts_state_v1`: firing conditions `{key, kind, severity, fired_at_ms, data}` and history `[{at_ms, key, kind, severity, transition, sent, send_error}]` capped at 50. No secrets and no raw client keys in either.
-- Loop: tick 60 s. Each tick:
-  1. poll the credentials and routing profiles;
-  2. update forecast samples;
-  3. run the plan probe if due;
-  4. evaluate the detectors;
-  5. apply the engine;
-  6. enqueue transitions to the notifier;
-  7. persist the state when it changed.
-  - Usage events arrive between ticks. Down and fallback state update immediately, and an opening fallback transition is evaluated right away, so the alert is not delayed by up to 60 s.
-- Message example (ru): `🔴 <b>Claude</b>: доступно 0 из 7 подписок. Ближайший сброс 23:00 (через 6 ч).` Recovery: `✅ <b>Claude</b>: доступно 2 из 7 подписок.`
-- Forecast step: 15 min; slope window: 6 h; sample retention: 24 h; minimum data: 1 h.
+- Persisted state `alerts_state_v1`:
+  - firing conditions `{key, kind, severity, fired_at_ms, data}`;
+  - pending `{id, created_at_ms, transition, attempts, last_error}`;
+  - history `[{at_ms, key, kind, severity, transition, sent, send_error}]`, capped at 50;
+  - detector state `{down: {<auth_index>: …}, fallback: {<provider>: …}}`;
+  - the CPA base URL the state belongs to.
+  - No secrets and no raw client keys anywhere in it.
+- Loop: `Run` ticks every 60 s and on wake. Only the `Run` goroutine touches the engine, the notifier and persistence. `HandleUsageEvents` updates detector state under a mutex and wakes `Run` when a fallback episode opens, so the fallback alert is not delayed by up to 60 s.
+- Delivery: at-least-once per transition within 24 h. A transition is persisted as pending before sending and removed after the Telegram ack. A crash between the ack and the persistence repeats that one message.
+- Message example (ru): `🔴 <b>Claude</b>: доступно 0 из 7 подписок. Ближайший сброс 23:00 (через 6 ч).` De-escalation: `🟡 <b>Claude</b>: снова доступна 1 из 7.` Recovery: `✅ <b>Claude</b>: доступно 2 из 7 подписок.`
+- Forecast: step 15 min; slope window 6 h; sample retention 24 h; minimum coverage 1 h per non-blocked credential; constant pool demand.
 
 ## Post-Completion
 *Items requiring manual intervention or external systems - no checkboxes, informational only*
@@ -356,7 +486,7 @@
 - Watch one real day:
   - the capacity alert as weekly limits hit;
   - the fallback alert when the Claude API-key fallback (Mac mini) serves requests;
-  - the forecast line vs the Quota page totals.
+  - the forecast line vs the Quota page totals (Claude is unweighted here, so expect a difference for mixed Max 5x/20x pools).
 - Adjust the thresholds if they are noisy.
 
 **Deployment**:
