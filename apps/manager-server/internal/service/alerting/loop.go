@@ -21,12 +21,13 @@ const (
 // ErrStopped is returned by StopAndWait when it is called twice.
 var ErrStopped = errors.New("alerting service already stopped")
 
-// HandleUsageEvents feeds newly stored usage events to the down and fallback
-// detectors. It runs on the collector goroutine, so it only updates detector
-// state under the detector mutex and never waits on I/O. When a fallback
-// episode opened, it wakes Run so the alert does not wait for the next tick.
-func (s *Service) HandleUsageEvents(_ context.Context, _ collector.RuntimeConfig, events []usage.Event) {
-	if s.observeEvents(events) {
+// HandleUsageEvents feeds newly stored usage events, consumed from the CPA of
+// cfg, to the down and fallback detectors. It runs on the collector goroutine,
+// so it only updates detector state under the detector mutex and never waits
+// on I/O. When a fallback episode opened, it wakes Run so the alert does not
+// wait for the next tick.
+func (s *Service) HandleUsageEvents(_ context.Context, cfg collector.RuntimeConfig, events []usage.Event) {
+	if s.observeEventsFrom(cfg.CPAUpstreamURL, events) {
 		s.signal(false)
 	}
 }
@@ -126,10 +127,13 @@ func (s *Service) pollDue() bool {
 
 // StopAndWait stops Run, lets an in-flight round finish until shortly before
 // the ctx deadline and then cancels its CPA and Telegram I/O, and persists
-// the final engine and detector state. It returns within the deadline: a
-// round still stuck after the cancel is abandoned, and its transitions stay
-// pending in the persisted state to be retried after the restart. The error
-// is ctx's when the round had to be cut, or a persistence failure.
+// the final engine and detector state; a state read that failed so far is
+// tried once more first (loadStateBeforeStop). It returns within the
+// deadline: a round still stuck after the cancel is abandoned, and its
+// transitions stay pending in the persisted state to be retried after the
+// restart. The error is ctx's when the round had to be cut, that of a state
+// read that still failed while events were kept since the start (the final
+// write is skipped and they are lost), or a persistence failure.
 func (s *Service) StopAndWait(ctx context.Context) error {
 	s.runMu.Lock()
 	if s.stopped {
@@ -157,6 +161,7 @@ func (s *Service) StopAndWait(ctx context.Context) error {
 		cancelWait()
 	}
 
+	loadErr := s.loadStateBeforeStop(ctx)
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	s.syncDetectorStateLocked()
@@ -166,6 +171,9 @@ func (s *Service) StopAndWait(ctx context.Context) error {
 	s.closed = true
 	if waitErr != nil {
 		return waitErr
+	}
+	if loadErr != nil {
+		return loadErr
 	}
 	return persistErr
 }

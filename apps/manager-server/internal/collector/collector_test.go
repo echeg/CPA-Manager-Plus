@@ -2,12 +2,14 @@ package collector
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1139,4 +1141,119 @@ func waitFor(t *testing.T, condition func() bool) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("condition was not met before deadline")
+}
+
+// blockingUsageHandler signals entered when a batch reaches it and returns
+// only once release is closed.
+type blockingUsageHandler struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (h *blockingUsageHandler) HandleUsageEvents(context.Context, RuntimeConfig, []usage.Event) {
+	h.once.Do(func() { close(h.entered) })
+	<-h.release
+}
+
+// usageQueueUpstream serves one usage event, then an empty queue.
+func usageQueueUpstream(t *testing.T) *httptest.Server {
+	t.Helper()
+	var calls int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v0/management/usage-queue" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if atomic.AddInt32(&calls, 1) == 1 {
+			_, _ = w.Write([]byte(`[{"timestamp":"2026-05-06T00:00:00Z","model":"gpt-test","endpoint":"POST /v1/chat/completions","input_tokens":1,"output_tokens":1}]`))
+			return
+		}
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	t.Cleanup(upstream.Close)
+	return upstream
+}
+
+func TestManagerStopAndWaitWaitsForTheBatchInHandling(t *testing.T) {
+	upstream := usageQueueUpstream(t)
+	manager := NewManager(testConfig(t, "http"), newTestStore(t))
+	handler := &blockingUsageHandler{entered: make(chan struct{}), release: make(chan struct{})}
+	manager.SetUsageEventHandler(handler)
+	manager.Start(context.Background(), RuntimeConfig{CPAUpstreamURL: upstream.URL, ManagementKey: "management-key"})
+	<-handler.entered
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- manager.StopAndWait(context.Background()) }()
+	select {
+	case err := <-stopped:
+		t.Fatalf("StopAndWait returned %v while a stored batch was still being handled", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(handler.release)
+	select {
+	case err := <-stopped:
+		if err != nil {
+			t.Fatalf("StopAndWait: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("StopAndWait did not return once the batch was handled")
+	}
+	if status := manager.Status(); status.Collector != "stopped" {
+		t.Fatalf("collector status = %q, want stopped", status.Collector)
+	}
+	// Stopped with nothing running, it returns at once.
+	if err := manager.StopAndWait(context.Background()); err != nil {
+		t.Fatalf("second StopAndWait: %v", err)
+	}
+}
+
+func TestManagerStopAndWaitIsBounded(t *testing.T) {
+	upstream := usageQueueUpstream(t)
+	manager := NewManager(testConfig(t, "http"), newTestStore(t))
+	handler := &blockingUsageHandler{entered: make(chan struct{}), release: make(chan struct{})}
+	defer close(handler.release)
+	manager.SetUsageEventHandler(handler)
+	manager.Start(context.Background(), RuntimeConfig{CPAUpstreamURL: upstream.URL, ManagementKey: "management-key"})
+	<-handler.entered
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := manager.StopAndWait(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("StopAndWait with a stuck handler = %v, want the deadline", err)
+	}
+}
+
+func TestManagerStopAndWaitWithoutStartReturns(t *testing.T) {
+	manager := NewManager(testConfig(t, "http"), newTestStore(t))
+	if err := manager.StopAndWait(context.Background()); err != nil {
+		t.Fatalf("StopAndWait: %v", err)
+	}
+}
+
+func TestManagerStartAfterStopAndWaitStartsNothing(t *testing.T) {
+	upstream := usageQueueUpstream(t)
+	manager := NewManager(testConfig(t, "http"), newTestStore(t))
+	handler := &blockingUsageHandler{entered: make(chan struct{}), release: make(chan struct{})}
+	defer close(handler.release)
+	manager.SetUsageEventHandler(handler)
+	if err := manager.StopAndWait(context.Background()); err != nil {
+		t.Fatalf("StopAndWait: %v", err)
+	}
+
+	// A configuration save after the shutdown drain must not start a run
+	// that stores batches after the handlers' final write.
+	manager.Start(context.Background(), RuntimeConfig{CPAUpstreamURL: upstream.URL, ManagementKey: "management-key"})
+	select {
+	case <-handler.entered:
+		t.Fatal("a collector started after StopAndWait handed a batch on")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if status := manager.Status(); status.Collector != "stopped" {
+		t.Fatalf("collector status = %q, want stopped", status.Collector)
+	}
+	if err := manager.StopAndWait(context.Background()); err != nil {
+		t.Fatalf("second StopAndWait: %v", err)
+	}
 }

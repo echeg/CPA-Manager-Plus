@@ -626,6 +626,32 @@ func TestStopAlertingServiceIsBounded(t *testing.T) {
 	}
 }
 
+func TestStopCollectorWorkerIsBounded(t *testing.T) {
+	stopper := &recordingInspectionStopper{firstErr: context.DeadlineExceeded}
+	stopCollectorWorker(stopper, time.Millisecond)
+	if stopper.calls != 1 || !stopper.hasDeadline {
+		t.Fatalf("stop calls = %d hasDeadline=%v, want one bounded stop", stopper.calls, stopper.hasDeadline)
+	}
+}
+
+// Alerting saves its final state only after the collector stopped handing
+// on events: a batch stored after that write would never reach the alerts.
+func TestShutdownStopsTheCollectorBeforeAlerting(t *testing.T) {
+	content, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatalf("read main.go: %v", err)
+	}
+	source := string(content)
+	collectorAt := strings.Index(source, "stopCollectorWorker(collectorWorker,")
+	alertingAt := strings.Index(source, "stopAlertingService(serverApp.AppContext().AlertingService,")
+	if collectorAt < 0 || alertingAt < 0 || collectorAt > alertingAt {
+		t.Fatalf("collector stop at %d, alerting stop at %d: want the collector stopped first", collectorAt, alertingAt)
+	}
+	if strings.Contains(source, "collectorWorker.Stop(") {
+		t.Fatal("main.go still stops the collector without waiting for it")
+	}
+}
+
 // The collector keeps a single usage event handler. main.go installs the
 // fanout that feeds automation, the rollup workers and alerting; any other
 // production call would replace it and silently cut those consumers off.

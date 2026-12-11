@@ -666,20 +666,26 @@ message when it starts and one when it ends; a long alert is not repeated.
 | Pool capacity (`capacity`) | the enabled subscriptions of a provider that are neither `quota_blocked` nor `unavailable` drop to the **threshold 1** (0..50) or fewer; critical at 0. The text has "N of M" and the soonest `next_retry_after` | warning / critical | more subscriptions than the threshold are available | on |
 | Pool forecast (`forecast`) | the weekly limits of a provider's pool are forecast to run out within **12 h** (1..72) | warning | the forecast moves past the horizon plus a margin (a tenth of it, at least 1 h) | on |
 | API-key fallback (`fallback`) | a request is served by the API-key fallback of a routing profile, or a Claude request is moved to Codex | warning | **15 min** (1..240) pass without such requests; the message has the request count and duration | on |
-| CPA unreachable (`cpa_unreachable`) | the CPA poll has failed for 5 min | critical | the next successful poll | on |
+| CPA unreachable (`cpa_unreachable`) | the CPA poll has failed for 5 min (time without polling, while alerts are off or no connection is set, does not count) | critical | the next successful poll | on |
 
 - A capacity change between warning and critical sends a message both ways.
 - 429 and other 4xx answers never count as "down". Single subscriptions hitting a
   limit are reported only through the pool kinds (capacity, forecast, fallback).
-- Turning a kind off drops its open alerts silently. Turning it back on, enabling
-  alerts, the first start without saved state and a changed CPA address take the
-  current conditions over silently, so no burst of old alerts is sent.
+- Turning a kind off drops its open alerts and its undelivered messages silently.
+  Turning it back on, enabling alerts (also when they were off only between two
+  polls), the first start without saved state and a changed CPA address take the
+  current conditions over silently, so no burst of old alerts is sent; enabling
+  and a changed CPA address also drop the undelivered messages. A settings change
+  whose alert state could not be saved drops them at the next start.
 - Messages are in Russian (default) or English. Times are in the server's local
   time zone.
-- A message that Telegram does not accept is retried on the next polls for up to
-  24 h, then marked as failed in the history.
+- A message that Telegram does not accept (only a Bot API answer with `ok: true`
+  counts) is retried on the next polls for up to 24 h, then marked as failed in the
+  history. A `retry_after` longer than one send holds deliveries back until it
+  passes. Saving the settings stops a delivery round before its next message.
 
-The forecast uses the weekly window only (Claude 7d; the longest Codex window). It
+The forecast uses the weekly window only (Claude 7d; the longest Codex window of at
+least a day, never the 5 h one). It
 takes each credential's burn rate over the last 6 hours, weights Codex credentials by
 plan (plus 0.05, pro 5x and business premium 5x 0.25, pro 20x 1, unknown 1),
 assumes the pool demand stays constant (CPA moves an exhausted credential's traffic
@@ -731,12 +737,15 @@ again.
   in usage records. An API-key request counts as fallback only when the routing
   profile of its client key (or the shared profile) names that credential as the
   `api-credential` with `fallback.target: api` and the provider is not in `api` mode.
-  Until the first successful routing poll, API-key events are ignored.
+  Until the first successful routing poll, API-key events are ignored, and while CPA
+  reports the profiles as unsupported (Home or a scheduler plugin routes), nothing
+  counts as fallback.
 - **No alerts for individual 429s.** A subscription hitting its own limit is not
   reported; only the pool kinds are.
 - **A crash can repeat one message.** Each message is saved as pending before it is
-  sent and removed after Telegram accepts it. A crash between Telegram's answer and
-  that save sends the same message again after the restart.
+  sent (nothing is sent while that save fails) and removed after Telegram accepts
+  it, before the next message is sent. A crash between Telegram's answer and that
+  save sends the same message again after the restart.
 
 ## CPA logs storage
 

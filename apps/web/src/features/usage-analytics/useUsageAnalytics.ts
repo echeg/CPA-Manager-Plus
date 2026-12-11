@@ -154,22 +154,20 @@ export function useUsageAnalytics() {
   const browserTimeZone = useMemo(() => getBrowserTimeZone(), []);
   const apiBase = useAuthStore((state) => state.apiBase);
   const managementKey = useAuthStore((state) => state.managementKey);
-  // The routing keys are kept with the connection and refresh they were
-  // loaded for, so a changed connection or a refresh shows none until the new
-  // answer arrives, without resetting state inside the effect.
-  const [loadedRoutingKeys, setLoadedRoutingKeys] = useState<{
-    apiBase: string;
-    managementKey: string;
-    refreshGeneration: number;
+  // The routing keys are kept with the request they answer, so a change of
+  // server, key or refresh shows none until its own answer arrives, without
+  // a synchronous reset inside the effect. The request is an object compared
+  // by identity: every change makes a new one, so returning to an earlier
+  // server and key does not reuse the answer of its earlier visit.
+  const routingRequest = useMemo(
+    () => ({ apiBase, managementKey, refreshGeneration }),
+    [apiBase, managementKey, refreshGeneration]
+  );
+  const [routingAnswer, setRoutingAnswer] = useState<{
+    request: typeof routingRequest;
     keys: ApiCredentials;
   } | null>(null);
-  const routingKeys =
-    loadedRoutingKeys &&
-    loadedRoutingKeys.apiBase === apiBase &&
-    loadedRoutingKeys.managementKey === managementKey &&
-    loadedRoutingKeys.refreshGeneration === refreshGeneration
-      ? loadedRoutingKeys.keys
-      : null;
+  const routingKeys = routingAnswer?.request === routingRequest ? routingAnswer.keys : null;
   useEffect(() => {
     if (!apiBase || !managementKey || (__DEMO_SITE__ && isDemoMode())) return;
     let active = true;
@@ -177,19 +175,13 @@ export function useUsageAnalytics() {
       .get()
       .catch(() => null)
       .then((profiles) => {
-        if (active && profiles) {
-          setLoadedRoutingKeys({
-            apiBase,
-            managementKey,
-            refreshGeneration,
-            keys: profiles.apiCredentials,
-          });
-        }
+        if (active && profiles)
+          setRoutingAnswer({ request: routingRequest, keys: profiles.apiCredentials });
       });
     return () => {
       active = false;
     };
-  }, [apiBase, managementKey, refreshGeneration]);
+  }, [apiBase, managementKey, routingRequest]);
 
   const apiKeyDisplayMap = useMemo(
     () => buildApiKeyDisplayMap(config?.apiKeys || [], apiKeyAliases || []),

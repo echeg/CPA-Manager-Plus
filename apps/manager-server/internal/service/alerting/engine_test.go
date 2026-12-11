@@ -212,7 +212,7 @@ func TestEngineSupersedePending(t *testing.T) {
 	e.MarkSent(e.Pending()[1].ID)
 	e.ClearDirty()
 
-	if n := e.SupersedePending(); n != 1 {
+	if n := e.SupersedePending("", PendingSupersededError); n != 1 {
 		t.Fatalf("superseded = %d, want 1", n)
 	}
 	if e.PendingCount() != 0 || !e.Dirty() {
@@ -225,8 +225,70 @@ func TestEngineSupersedePending(t *testing.T) {
 	if h := history[1]; !h.Sent || h.Failed {
 		t.Fatalf("a delivered entry must stay delivered: %+v", h)
 	}
-	if n := e.SupersedePending(); n != 0 {
+	if n := e.SupersedePending("", PendingSupersededError); n != 0 {
 		t.Fatalf("second supersede = %d", n)
+	}
+
+	// An entry dropped while it was being sent, and then acknowledged, was
+	// delivered after all.
+	e.ClearDirty()
+	e.MarkSent(history[0].ID)
+	if h := e.History()[0]; !h.Sent || h.Failed || h.SendError != "" || !e.Dirty() {
+		t.Fatalf("history of a dropped entry acknowledged later = %+v, dirty = %v", h, e.Dirty())
+	}
+}
+
+func TestEngineSupersedePendingOfOneKind(t *testing.T) {
+	e := NewEngine(State{})
+	e.Apply(engineT0, KindDown, []Condition{downCondition("a1")})
+	e.Apply(engineT0.Add(time.Minute), KindCapacity, []Condition{capacityCondition(SeverityWarning, 1, 7)})
+
+	if n := e.SupersedePending(KindCapacity, PendingKindDisabledError); n != 1 {
+		t.Fatalf("dropped = %d, want 1", n)
+	}
+	pending := e.Pending()
+	if len(pending) != 1 || pending[0].Transition.Kind != KindDown {
+		t.Fatalf("pending after dropping capacity = %+v", pending)
+	}
+	if h := e.History()[1]; !h.Failed || h.SendError != PendingKindDisabledError {
+		t.Fatalf("dropped history = %+v", h)
+	}
+}
+
+func TestEngineNewEpisodeResolvesThenFires(t *testing.T) {
+	episode := func(id int64, count int) Condition {
+		return Condition{Key: "fallback:claude", Kind: KindFallback, Severity: SeverityWarning, Episode: id,
+			Data: AlertData{Provider: ProviderClaude, RequestCount: count}}
+	}
+	e := NewEngine(State{})
+	requireTransitions(t, e.Apply(engineT0, KindFallback, []Condition{episode(1, 2)}), "fallback:claude/fired")
+	e.Apply(engineT0.Add(time.Minute), KindFallback, []Condition{episode(1, 5)})
+
+	// The first episode closed and a second opened between two evaluations.
+	got := e.Apply(engineT0.Add(2*time.Minute), KindFallback, []Condition{episode(2, 1)})
+	requireTransitions(t, got, "fallback:claude/resolved", "fallback:claude/fired")
+	if got[0].Data.RequestCount != 5 || got[0].FiredAtMS != engineT0.UnixMilli() {
+		t.Fatalf("resolve of the first episode = %+v", got[0])
+	}
+	if got[1].Data.RequestCount != 1 || got[1].FiredAtMS != engineT0.Add(2*time.Minute).UnixMilli() {
+		t.Fatalf("fire of the second episode = %+v", got[1])
+	}
+	pending := e.Pending()
+	if len(pending) != 3 || pending[1].Transition.Type != TransitionResolved || pending[2].Transition.Type != TransitionFired {
+		t.Fatalf("pending order = %+v", pending)
+	}
+
+	// The episode survives a state round trip.
+	raw, err := json.Marshal(e.Snapshot())
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var state State
+	if err := json.Unmarshal(raw, &state); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got := NewEngine(state).Apply(engineT0.Add(3*time.Minute), KindFallback, []Condition{episode(2, 3)}); len(got) != 0 {
+		t.Fatalf("the same episode after a round trip gave %+v", got)
 	}
 }
 
@@ -377,5 +439,24 @@ func TestEngineDirtyTracking(t *testing.T) {
 	}
 	if e.Dirty() {
 		t.Fatal("identical detector state made the engine dirty")
+	}
+}
+
+func TestEngineAdoptionMarksArePersisted(t *testing.T) {
+	e := NewEngine(State{})
+	e.MarkForAdoption(KindCapacity, KindDown)
+	if !e.Dirty() || !e.AdoptionDue(KindCapacity) || e.AdoptionDue(KindForecast) {
+		t.Fatalf("marks after MarkForAdoption: dirty %v", e.Dirty())
+	}
+	restored := NewEngine(e.Snapshot())
+	if !restored.AdoptionDue(KindCapacity) || !restored.AdoptionDue(KindDown) {
+		t.Fatalf("restored marks = %v", restored.Snapshot().Adopt)
+	}
+	restored.ClearAdoption(KindCapacity)
+	if !restored.Dirty() || restored.AdoptionDue(KindCapacity) {
+		t.Fatal("ClearAdoption left the mark or did not mark the state dirty")
+	}
+	if got := NewEngine(restored.Snapshot()).Snapshot().Adopt; len(got) != 1 || got[0] != KindDown {
+		t.Fatalf("marks after clearing = %v", got)
 	}
 }

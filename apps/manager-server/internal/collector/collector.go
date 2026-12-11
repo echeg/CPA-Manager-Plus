@@ -60,8 +60,15 @@ type Manager struct {
 	usageEventHandler UsageEventHandler
 	mu                sync.Mutex
 	cancel            context.CancelFunc
-	status            Status
-	runtimeCfg        RuntimeConfig
+	// running counts the run goroutines that have not returned yet, a
+	// cancelled one included; idle is closed once it drops to zero.
+	running int
+	idle    chan struct{}
+	// shutDown is set by StopAndWait: later Start calls (a configuration
+	// save while the HTTP server still serves) start nothing.
+	shutDown   bool
+	status     Status
+	runtimeCfg RuntimeConfig
 }
 
 func NewManager(base config.Config, store *store.Store) *Manager {
@@ -81,6 +88,10 @@ func NewManager(base config.Config, store *store.Store) *Manager {
 func (m *Manager) Start(ctx context.Context, cfg RuntimeConfig) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.shutDown {
+		log.Printf("collector not started: the process is shutting down")
+		return
+	}
 	if m.cancel != nil {
 		m.cancel()
 		m.cancel = nil
@@ -99,17 +110,60 @@ func (m *Manager) Start(ctx context.Context, cfg RuntimeConfig) {
 	if runtimeHandler, ok := handler.(UsageRuntimeConfigHandler); ok {
 		go runtimeHandler.UpdateRuntimeConfig(runCtx, cfg)
 	}
-	go m.run(runCtx, cfg)
+	if m.running == 0 {
+		m.idle = make(chan struct{})
+	}
+	m.running++
+	go func() {
+		defer m.runExited()
+		m.run(runCtx, cfg)
+	}()
+}
+
+// runExited records that a run goroutine returned.
+func (m *Manager) runExited() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.running--
+	if m.running == 0 {
+		close(m.idle)
+	}
 }
 
 func (m *Manager) Stop() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.stopLocked()
+}
+
+func (m *Manager) stopLocked() {
 	if m.cancel != nil {
 		m.cancel()
 		m.cancel = nil
 	}
 	m.status.Collector = "stopped"
+}
+
+// StopAndWait stops the collector for good and waits, until ctx is done, for
+// every run goroutine to return: a batch already stored by then has also been
+// handed to the usage event handler. Start does nothing afterwards, so no
+// batch is stored after the handlers' final write. It returns ctx's error
+// when a run outlived ctx.
+func (m *Manager) StopAndWait(ctx context.Context) error {
+	m.mu.Lock()
+	m.shutDown = true
+	m.stopLocked()
+	running, idle := m.running, m.idle
+	m.mu.Unlock()
+	if running == 0 {
+		return nil
+	}
+	select {
+	case <-idle:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (m *Manager) Status() Status {

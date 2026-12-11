@@ -20,29 +20,49 @@ const (
 // It is not persisted: after a restart, the outage is timed from the first
 // failed poll of the new process.
 type CPAReachability struct {
-	lastSuccess  time.Time
-	firstFailure time.Time
-	lastError    string
+	lastSuccess time.Time
+	// outageStart is what the current outage is timed from; zero while the
+	// latest poll succeeded.
+	outageStart time.Time
+	// paused is set while polling is paused (alerts off or no connection).
+	paused    bool
+	lastError string
 }
 
 // RecordPoll records the outcome of one poll at now. A nil error is a
-// success and ends any outage.
+// success and ends any outage. A failure starts the outage at the last
+// successful poll, or at itself when none preceded it since the start or
+// since polling resumed after a pause: time without polls is no outage.
 func (r *CPAReachability) RecordPoll(now time.Time, err error) {
 	if err == nil {
 		r.lastSuccess = now
-		r.firstFailure = time.Time{}
+		r.outageStart = time.Time{}
+		r.paused = false
 		r.lastError = ""
 		return
 	}
-	if r.firstFailure.IsZero() {
-		r.firstFailure = now
+	switch {
+	case r.paused:
+		r.outageStart = now
+	case r.outageStart.IsZero():
+		r.outageStart = now
+		if !r.lastSuccess.IsZero() && r.lastSuccess.Before(now) {
+			r.outageStart = r.lastSuccess
+		}
 	}
+	r.paused = false
 	r.lastError = safePollError(err)
+}
+
+// Pause records that polling stopped. The next failed poll times the outage
+// from itself, so the paused time does not count towards cpa_unreachable.
+func (r *CPAReachability) Pause() {
+	r.paused = true
 }
 
 // Failing reports whether the latest poll failed.
 func (r *CPAReachability) Failing() bool {
-	return !r.firstFailure.IsZero()
+	return !r.outageStart.IsZero()
 }
 
 // LastSuccess is the time of the latest successful poll, zero when none.
@@ -56,17 +76,12 @@ func (r *CPAReachability) LastError() string {
 }
 
 // Conditions returns a critical cpa_unreachable condition when polls have
-// been failing for at least five minutes, counted from the last successful
-// poll, or from the first failed poll when none succeeded since the start.
+// been failing for at least five minutes, timed as RecordPoll describes.
 func (r *CPAReachability) Conditions(now time.Time) []Condition {
 	if !r.Failing() {
 		return nil
 	}
-	since := r.firstFailure
-	if !r.lastSuccess.IsZero() && r.lastSuccess.Before(since) {
-		since = r.lastSuccess
-	}
-	if now.Sub(since) < cpaUnreachableAfter {
+	if now.Sub(r.outageStart) < cpaUnreachableAfter {
 		return nil
 	}
 	data := AlertData{LastError: r.lastError}

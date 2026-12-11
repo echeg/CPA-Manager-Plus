@@ -71,3 +71,9 @@ func (w *CollectorWorker) Stop(ctx context.Context) {
 		log.Printf("stop collector: %v", err)
 	}
 }
+
+// StopAndWait stops the collector and waits, bounded by ctx, until the batch
+// it was processing has reached the usage event handlers.
+func (w *CollectorWorker) StopAndWait(ctx context.Context) error {
+	return w.collectorService.StopAndWait(ctx)
+}

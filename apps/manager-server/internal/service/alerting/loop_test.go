@@ -426,6 +426,69 @@ func TestLoop_StopAndWaitWithoutRunPersistsDetectorState(t *testing.T) {
 	}
 }
 
+// stallingStore is a memStore whose next state save, once armed, hangs
+// until its context is cancelled, like a write stuck on a locked database.
+type stallingStore struct {
+	*memStore
+	stallNext chan struct{}
+	entered   chan struct{}
+}
+
+func (s *stallingStore) SaveAlertState(ctx context.Context, data []byte) error {
+	select {
+	case <-s.stallNext:
+		close(s.entered)
+		<-ctx.Done()
+		return ctx.Err()
+	default:
+		return s.memStore.SaveAlertState(ctx, data)
+	}
+}
+
+func TestLoop_StopAndWaitCancelsAStalledSettingsSaveWrite(t *testing.T) {
+	h := newHarness(t)
+	h.tick()
+	store := &stallingStore{memStore: h.store, stallNext: make(chan struct{}, 1), entered: make(chan struct{})}
+	h.svc.store = store
+	view, err := h.svc.Settings(context.Background())
+	if err != nil {
+		t.Fatalf("Settings: %v", err)
+	}
+
+	// The settings save's state write hangs on a request context that is
+	// never cancelled; StopAndWait must still get its final write in.
+	store.stallNext <- struct{}{}
+	saved := make(chan error, 1)
+	go func() {
+		_, err := h.svc.SaveSettings(context.Background(), SettingsInput{Enabled: true, ChatID: testChatID, Revision: int64Ptr(view.Revision)})
+		saved <- err
+	}()
+	select {
+	case <-store.entered:
+	case <-time.After(failsafe):
+		t.Fatal("the settings save never wrote the state")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	stopped := make(chan error, 1)
+	go func() { stopped <- h.svc.StopAndWait(ctx) }()
+	select {
+	case err := <-stopped:
+		if err != nil {
+			t.Fatalf("StopAndWait: %v", err)
+		}
+	case <-time.After(failsafe):
+		t.Fatal("StopAndWait waited for the stalled settings save write")
+	}
+	if err := <-saved; err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+	engine, _ := h.persistedState()
+	if engine.SettingsRevision() != view.Revision+1 {
+		t.Fatalf("final state revision = %d, want the saved %d", engine.SettingsRevision(), view.Revision+1)
+	}
+}
+
 func TestLoop_RunReturnsOnContextCancel(t *testing.T) {
 	h := newHarness(t)
 	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"))

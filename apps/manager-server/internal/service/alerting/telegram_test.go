@@ -240,6 +240,19 @@ func TestTelegramSend429RetryAfterBeyondDeadlineFailsAtOnce(t *testing.T) {
 	}
 }
 
+func TestTelegramSend429RetryAfterIsReported(t *testing.T) {
+	captureLogs(t)
+	stub := newTelegramStub(t,
+		telegramReply{status: http.StatusTooManyRequests, body: `{"ok":false,"description":"Too Many Requests: retry after 120","parameters":{"retry_after":120}}`},
+	)
+	notifier, _ := newTestNotifier(stub.server.URL)
+
+	err := notifier.Send(context.Background(), Message{Text: "hi"})
+	if tgErr := asTelegramError(t, err); tgErr.RetryAfter != 120*time.Second || tgErr.RetryAfterAge != 0 {
+		t.Errorf("retry after = %v (age %v), want 2m0s just answered", tgErr.RetryAfter, tgErr.RetryAfterAge)
+	}
+}
+
 func TestTelegramSendRetries5xxThenSucceeds(t *testing.T) {
 	stub := newTelegramStub(t,
 		telegramReply{status: http.StatusBadGateway, body: `<html>bad gateway</html>`},
@@ -313,6 +326,37 @@ func TestTelegramSendRejectedOK200(t *testing.T) {
 	assertErrorHasNoSecrets(t, err)
 	if tgErr := asTelegramError(t, err); tgErr.Reason != TelegramErrorRejected {
 		t.Errorf("reason = %q, want %q", tgErr.Reason, TelegramErrorRejected)
+	}
+}
+
+func TestTelegramSendInvalid2xxIsNotDelivery(t *testing.T) {
+	for _, tc := range []struct{ name, body string }{
+		{"empty", ""},
+		{"truncated", `{"ok":tr`},
+		{"proxy page", `<html>captive portal</html>`},
+		{"no ok field", `{"result":{"message_id":1}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			captureLogs(t)
+			stub := newTelegramStub(t, telegramReply{status: http.StatusOK, body: tc.body})
+			notifier, sleeps := newTestNotifier(stub.server.URL)
+
+			err := notifier.Send(context.Background(), Message{Text: "hi"})
+			assertErrorHasNoSecrets(t, err)
+			tgErr := asTelegramError(t, err)
+			if tgErr.Reason != TelegramErrorInvalidResponse || tgErr.StatusCode != http.StatusOK {
+				t.Errorf("error = %+v, want an invalid 200 response", tgErr)
+			}
+			if !strings.Contains(err.Error(), "HTTP 200: invalid response") {
+				t.Errorf("error text = %q", err.Error())
+			}
+			if got := len(stub.recorded()); got != 1 {
+				t.Errorf("calls = %d, want 1: not retried within the send", got)
+			}
+			if got := sleeps.recorded(); len(got) != 0 {
+				t.Errorf("sleeps = %v, want none", got)
+			}
+		})
 	}
 }
 
@@ -533,4 +577,54 @@ func TestCapTelegramText(t *testing.T) {
 
 func TestTelegramNotifierImplementsNotifier(t *testing.T) {
 	var _ Notifier = NewTelegramNotifier("", tgTestToken, testChatID)
+}
+
+func TestTelegramSendCanceledWaitKeepsTheRetryAfterLeft(t *testing.T) {
+	captureLogs(t)
+	stub := newTelegramStub(t,
+		telegramReply{status: http.StatusTooManyRequests, body: `{"ok":false,"description":"Too Many Requests: retry after 40","parameters":{"retry_after":40}}`},
+	)
+	notifier, _ := newTestNotifier(stub.server.URL)
+	// The operator closes the test request while Send waits out the 429.
+	const waited = 20 * time.Millisecond
+	notifier.sleep = func(context.Context, time.Duration) error {
+		time.Sleep(waited)
+		return context.Canceled
+	}
+
+	err := notifier.Send(context.Background(), Message{Text: "hi"})
+	assertErrorHasNoSecrets(t, err)
+	tgErr := asTelegramError(t, err)
+	if tgErr.Reason != TelegramErrorCanceled || tgErr.StatusCode != http.StatusTooManyRequests {
+		t.Errorf("error = %+v, want canceled with last status 429", tgErr)
+	}
+	if tgErr.RetryAfter <= 30*time.Second || tgErr.RetryAfter > 40*time.Second-waited {
+		t.Errorf("retry after = %v, want what is left of 40s", tgErr.RetryAfter)
+	}
+	// The age dates the 429 back to Telegram's answer, before the wait.
+	if tgErr.RetryAfterAge < waited || tgErr.RetryAfterAge > 10*time.Second ||
+		tgErr.RetryAfter+tgErr.RetryAfterAge != 40*time.Second {
+		t.Errorf("retry after age = %v (left %v), want the time waited of 40s", tgErr.RetryAfterAge, tgErr.RetryAfter)
+	}
+}
+
+func TestTelegramSendWaitedOutRetryAfterIsNotReported(t *testing.T) {
+	captureLogs(t)
+	stub := newTelegramStub(t,
+		telegramReply{status: http.StatusTooManyRequests, body: `{"ok":false,"description":"Too Many Requests: retry after 7","parameters":{"retry_after":7}}`},
+	)
+	notifier, _ := newTestNotifier(stub.server.URL)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// The wait runs out, then the send is canceled before the retry answers.
+	notifier.sleep = func(context.Context, time.Duration) error {
+		cancel()
+		return nil
+	}
+
+	err := notifier.Send(ctx, Message{Text: "hi"})
+	tgErr := asTelegramError(t, err)
+	if tgErr.Reason != TelegramErrorCanceled || tgErr.RetryAfter != 0 {
+		t.Errorf("error = %+v, want canceled without a retry_after left", tgErr)
+	}
 }

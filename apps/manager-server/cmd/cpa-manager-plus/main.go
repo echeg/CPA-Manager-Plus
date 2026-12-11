@@ -333,10 +333,13 @@ func runServer() {
 	}
 	stopCodexInspectionWorker(codexInspectionWorker, 20*time.Second)
 	stopUsageExportService(serverApp.AppContext().UsageExportService, 10*time.Second)
+	// The collector stops before alerting: a batch it stores after the alert
+	// state's final write would never reach the alerts, since only newly
+	// stored events are handed on.
+	stopCollectorWorker(collectorWorker, 5*time.Second)
 	stopAlertingService(serverApp.AppContext().AlertingService, 10*time.Second)
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelShutdown()
-	collectorWorker.Stop(context.Background())
 	if pprofServer != nil {
 		if err := pprofServer.Shutdown(shutdownCtx); err != nil {
 			log.Printf("shutdown pprof: %v", err)
@@ -394,6 +397,18 @@ func stopUsageExportService(stopper boundedStopper, timeout time.Duration) {
 	cancelShutdown()
 	if err != nil {
 		log.Printf("shutdown usage export: %v; continuing bounded process shutdown", err)
+	}
+}
+
+// stopCollectorWorker stops the collector and waits, bounded by timeout, until
+// the batch it was processing has reached the usage event handlers. A run
+// still busy after that is abandoned.
+func stopCollectorWorker(stopper boundedStopper, timeout time.Duration) {
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), timeout)
+	err := stopper.StopAndWait(shutdownCtx)
+	cancelShutdown()
+	if err != nil {
+		log.Printf("shutdown collector: %v; continuing bounded process shutdown", err)
 	}
 }
 

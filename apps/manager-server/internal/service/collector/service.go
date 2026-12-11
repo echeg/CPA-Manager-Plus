@@ -33,6 +33,12 @@ func (s *Service) Stop(ctx context.Context) error {
 	return nil
 }
 
+// StopAndWait stops the collector and waits, bounded by ctx, until the batch
+// it was processing has reached the usage event handlers.
+func (s *Service) StopAndWait(ctx context.Context) error {
+	return s.manager.StopAndWait(ctx)
+}
+
 func (s *Service) Restart(ctx context.Context, cfg store.ManagerConfig) error {
 	if err := s.Stop(ctx); err != nil {
 		return err

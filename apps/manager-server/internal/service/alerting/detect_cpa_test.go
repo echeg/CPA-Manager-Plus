@@ -59,6 +59,34 @@ func TestCPAReachabilityWithoutEverSucceeding(t *testing.T) {
 	}
 }
 
+func TestCPAReachabilityPauseIsNoOutage(t *testing.T) {
+	base := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	pollErr := &CPAError{Method: "GET", Path: "/v8/management/credentials", StatusCode: 502}
+	var r CPAReachability
+	r.RecordPoll(base, nil)
+
+	// Polling pauses for ten minutes; the first failure after it starts the
+	// outage, and the last successful poll is still reported.
+	r.Pause()
+	resumed := base.Add(10 * time.Minute)
+	r.RecordPoll(resumed, pollErr)
+	if got := r.Conditions(resumed.Add(4*time.Minute + 59*time.Second)); got != nil {
+		t.Fatalf("4:59 after resuming: %+v, want nothing", got)
+	}
+	got := r.Conditions(resumed.Add(5*time.Minute + time.Second))
+	if len(got) != 1 || got[0].Data.LastPollAtMS != base.UnixMilli() {
+		t.Fatalf("5:01 after resuming: %+v", got)
+	}
+
+	// A pause during an outage restarts its timing too.
+	r.Pause()
+	again := resumed.Add(20 * time.Minute)
+	r.RecordPoll(again, pollErr)
+	if got := r.Conditions(again.Add(time.Minute)); got != nil {
+		t.Fatalf("a minute after the second resume: %+v, want nothing", got)
+	}
+}
+
 func TestCPAReachabilityErrorTextIsAllowlisted(t *testing.T) {
 	const managementKey = "mgmt-secret-key-123"
 	var r CPAReachability

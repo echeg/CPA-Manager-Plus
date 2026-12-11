@@ -80,15 +80,6 @@ function formFromSettings(settings: AlertSettings): FormState {
   };
 }
 
-function sameValue<K extends keyof FormState>(a: FormState[K], b: FormState[K]): boolean {
-  if (typeof a === 'object' && typeof b === 'object') {
-    return KIND_KEYS.every(
-      (kind) => (a as AlertKindToggles)[kind] === (b as AlertKindToggles)[kind]
-    );
-  }
-  return a === b;
-}
-
 // A number field as Save sends it: empty or unparsable text is left out, so
 // the server applies its default; anything else goes as typed and the server
 // validates the range.
@@ -135,13 +126,27 @@ function errorText(error: RequestError, t: TFunction): string {
   return error.message;
 }
 
+// The form fields edited one by one; each kind toggle is its own field.
+type FieldEdits = Partial<Omit<FormState, 'kinds'>>;
+
 // The form: the latest settings the server reported and the operator's
 // unsaved edits over them. A field without an edit follows the server, so a
 // refresh after a conflicting save shows the settings saved meanwhile under
-// the edits; an edit back to the server's value is no edit any more.
+// the edits; an edit back to the server's value is no edit any more. Kind
+// toggles are edited per kind, so a toggle another operator saved meanwhile
+// is shown and kept.
 interface FormModel {
   server: FormState;
-  edits: Partial<FormState>;
+  edits: FieldEdits;
+  kindEdits: Partial<AlertKindToggles>;
+}
+
+function formOf(model: FormModel): FormState {
+  return {
+    ...model.server,
+    ...model.edits,
+    kinds: { ...model.server.kinds, ...model.kindEdits },
+  };
 }
 
 const emptyForm: FormState = {
@@ -157,25 +162,36 @@ const emptyForm: FormState = {
   kinds: { down: true, capacity: true, forecast: true, fallback: true, cpa_unreachable: true },
 };
 
-function editField<K extends keyof FormState>(
+function editField<K extends keyof FieldEdits>(
   model: FormModel,
   field: K,
   value: FormState[K]
 ): FormModel {
   const edits = { ...model.edits };
-  if (sameValue<K>(value, model.server[field])) delete edits[field];
+  if (value === model.server[field]) delete edits[field];
   else edits[field] = value;
   return { ...model, edits };
 }
 
+function editKind(model: FormModel, kind: keyof AlertKindToggles, on: boolean): FormModel {
+  const kindEdits = { ...model.kindEdits };
+  if (on === model.server.kinds[kind]) delete kindEdits[kind];
+  else kindEdits[kind] = on;
+  return { ...model, kindEdits };
+}
+
 function followServer(model: FormModel, server: FormState, tokenStored: boolean): FormModel {
   const edits = { ...model.edits };
-  for (const field of Object.keys(edits) as (keyof FormState)[]) {
-    if (sameValue(edits[field]!, server[field])) delete edits[field];
+  for (const field of Object.keys(edits) as (keyof FieldEdits)[]) {
+    if (edits[field] === server[field]) delete edits[field];
+  }
+  const kindEdits = { ...model.kindEdits };
+  for (const kind of Object.keys(kindEdits) as (keyof AlertKindToggles)[]) {
+    if (kindEdits[kind] === server.kinds[kind]) delete kindEdits[kind];
   }
   // A pending removal is done once no token is stored.
   if (!tokenStored) delete edits.clearToken;
-  return { server, edits };
+  return { server, edits, kindEdits };
 }
 
 const providerName = (provider: string | undefined, t: TFunction) =>
@@ -251,8 +267,8 @@ export function AlertsPage() {
   const [status, setStatus] = useState<AlertStatus | null>(null);
   const [loadError, setLoadError] = useState('');
   const [statusError, setStatusError] = useState('');
-  const [model, setModel] = useState<FormModel>({ server: emptyForm, edits: {} });
-  const form: FormState = { ...model.server, ...model.edits };
+  const [model, setModel] = useState<FormModel>({ server: emptyForm, edits: {}, kindEdits: {} });
+  const form = formOf(model);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<RequestError | null>(null);
   const [testing, setTesting] = useState(false);
@@ -273,7 +289,9 @@ export function AlertsPage() {
     setSettings(next);
     const server = formFromSettings(next);
     const tokenStored = next.bot_token_set || next.bot_token_unreadable;
-    setModel((old) => (resetForm ? { server, edits: {} } : followServer(old, server, tokenStored)));
+    setModel((old) =>
+      resetForm ? { server, edits: {}, kindEdits: {} } : followServer(old, server, tokenStored)
+    );
   }, []);
 
   const refreshSettings = useCallback(async () => {
@@ -329,14 +347,19 @@ export function AlertsPage() {
   }, [available, refreshStatus]);
 
   // The updater reads only its argument: React may run it twice.
-  const update = (patch: Partial<FormState>) => {
+  const update = (patch: FieldEdits) => {
     setModel((old) => {
       let next = old;
-      for (const field of Object.keys(patch) as (keyof FormState)[]) {
+      for (const field of Object.keys(patch) as (keyof FieldEdits)[]) {
         next = editField(next, field, patch[field]!);
       }
       return next;
     });
+    setSaveError(null);
+  };
+
+  const updateKind = (kind: keyof AlertKindToggles, on: boolean) => {
+    setModel((old) => editKind(old, kind, on));
     setSaveError(null);
   };
 
@@ -618,7 +641,7 @@ export function AlertsPage() {
                     <ToggleSwitch
                       ariaLabel={t(`alerts.kinds.${kind}`)}
                       checked={form.kinds[kind]}
-                      onChange={(on) => update({ kinds: { ...form.kinds, [kind]: on } })}
+                      onChange={(on) => updateKind(kind, on)}
                       disabled={formDisabled}
                     />
                   </div>

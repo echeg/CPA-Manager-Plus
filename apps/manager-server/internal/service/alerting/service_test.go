@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
 	appmodel "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/managerconfig"
@@ -41,21 +43,29 @@ func (c *fakeClock) Advance(d time.Duration) {
 	c.now = c.now.Add(d)
 }
 
-// memStore is an in-memory Store. failSaves fails the next state saves and
-// loadStateErr fails the state load.
+// memStore is an in-memory Store. failSaves fails the next state saves,
+// loadStateErr fails the state load and loadSettingsErr the settings load;
+// onLoadState and onSaveState, when set, run at the start of every state load
+// and save.
 type memStore struct {
-	mu           sync.Mutex
-	settings     appmodel.AlertSettings
-	hasSettings  bool
-	state        []byte
-	stateSaves   int
-	failSaves    int
-	loadStateErr error
+	mu              sync.Mutex
+	settings        appmodel.AlertSettings
+	hasSettings     bool
+	state           []byte
+	stateSaves      int
+	failSaves       int
+	loadStateErr    error
+	loadSettingsErr error
+	onLoadState     func()
+	onSaveState     func()
 }
 
 func (m *memStore) LoadAlertSettings(context.Context) (appmodel.AlertSettings, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.loadSettingsErr != nil {
+		return appmodel.AlertSettings{}, false, m.loadSettingsErr
+	}
 	return m.settings, m.hasSettings, nil
 }
 
@@ -68,6 +78,12 @@ func (m *memStore) SaveAlertSettings(_ context.Context, settings appmodel.AlertS
 
 func (m *memStore) LoadAlertState(context.Context) ([]byte, error) {
 	m.mu.Lock()
+	hook := m.onLoadState
+	m.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.loadStateErr != nil {
 		return nil, m.loadStateErr
@@ -76,6 +92,12 @@ func (m *memStore) LoadAlertState(context.Context) ([]byte, error) {
 }
 
 func (m *memStore) SaveAlertState(_ context.Context, data []byte) error {
+	m.mu.Lock()
+	hook := m.onSaveState
+	m.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.failSaves > 0 {
@@ -147,12 +169,20 @@ type staticResolver struct {
 	mu    sync.Mutex
 	setup appmodel.Setup
 	ok    bool
+	// onResolve, when set, runs once after the next resolve has read the
+	// setup, before the round uses it.
+	onResolve func()
 }
 
 func (r *staticResolver) ResolveSetup(context.Context) (appmodel.Setup, bool, error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.setup, r.ok, nil
+	setup, ok, hook := r.setup, r.ok, r.onResolve
+	r.onResolve = nil
+	r.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return setup, ok, nil
 }
 
 func (r *staticResolver) set(baseURL string) {
@@ -165,21 +195,29 @@ func (r *staticResolver) set(baseURL string) {
 // cpaStub serves /v8/management/credentials and /routing/profiles from
 // mutable state. The routing profiles carry a raw client key.
 // cpaStub serves the CPA management API. down answers every request with
-// 503; routingDown answers the routing profiles with 500.
+// 503; routingDown answers the routing profiles with 500. onCredentials, when
+// set, runs before a credentials request is answered.
 type cpaStub struct {
-	server      *httptest.Server
-	mu          sync.Mutex
-	credentials []map[string]any
-	routing     map[string]any
-	requests    int
-	down        bool
-	routingDown bool
+	server        *httptest.Server
+	mu            sync.Mutex
+	credentials   []map[string]any
+	routing       map[string]any
+	requests      int
+	down          bool
+	routingDown   bool
+	onCredentials func()
 }
 
 func newCPAStub(t *testing.T) *cpaStub {
 	t.Helper()
 	stub := &cpaStub{routing: defaultRouting()}
 	stub.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		stub.mu.Lock()
+		hook := stub.onCredentials
+		stub.mu.Unlock()
+		if hook != nil && r.URL.Path == credentialsPath {
+			hook()
+		}
 		stub.mu.Lock()
 		defer stub.mu.Unlock()
 		stub.requests++
@@ -743,7 +781,7 @@ func TestServiceStateSaveFailureIsRetried(t *testing.T) {
 	h.tick()
 
 	h.store.mu.Lock()
-	h.store.failSaves = 2 // both writes of the next tick
+	h.store.failSaves = 1
 	h.store.mu.Unlock()
 	h.clock.Advance(time.Minute)
 	h.cpa.setCredentials(blockedCred(ProviderClaude, "a", serviceT0.Add(time.Hour)), blockedCred(ProviderClaude, "b", serviceT0.Add(time.Hour)))
@@ -754,6 +792,9 @@ func TestServiceStateSaveFailureIsRetried(t *testing.T) {
 	if got := h.store.persisted(t).Firing; len(got) != 0 {
 		t.Fatalf("a failed save changed the stored state: %+v", got)
 	}
+	// An alert that is not saved as pending is not sent: after a crash the
+	// restored state would not know it, and its recovery would never come.
+	h.requireMessages(0)
 
 	// The state stays unsaved, so the next tick writes it.
 	h.clock.Advance(time.Minute)
@@ -771,7 +812,6 @@ func TestServiceUnreadableStateAdoptsSilently(t *testing.T) {
 		corrupt func(*memStore)
 	}{
 		{"corrupt JSON", func(m *memStore) { m.state = []byte("{not json") }},
-		{"load failure", func(m *memStore) { m.loadStateErr = errors.New("database is locked") }},
 		{"corrupt detector state", func(m *memStore) {
 			var raw map[string]json.RawMessage
 			if err := json.Unmarshal(m.state, &raw); err != nil {
@@ -801,6 +841,1191 @@ func TestServiceUnreadableStateAdoptsSilently(t *testing.T) {
 			h.assertClean()
 		})
 	}
+}
+
+// pendingCapacityAlert leaves a capacity:claude alert firing and pending: the
+// pool empties on a tick whose send fails.
+func (h *harness) pendingCapacityAlert() {
+	h.t.Helper()
+	h.store.update(func(s *appmodel.AlertSettings) { s.Kinds.Forecast = false })
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"))
+	h.tick()
+	h.notifier.failNext = 1
+	h.clock.Advance(time.Minute)
+	h.cpa.setCredentials(blockedCred(ProviderClaude, "a", serviceT0.Add(time.Hour)), blockedCred(ProviderClaude, "b", serviceT0.Add(time.Hour)))
+	h.tick()
+	h.requireMessages(0)
+	h.requireFiring("capacity:claude=critical")
+	if got := h.svc.Status().PendingCount; got != 1 {
+		h.t.Fatalf("pending = %d, want 1", got)
+	}
+}
+
+func TestServiceStateLoadFailureIsRetriedBeforeWriting(t *testing.T) {
+	h := newHarness(t)
+	h.pendingCapacityAlert()
+	setLoadErr := func(err error) {
+		h.store.mu.Lock()
+		h.store.loadStateErr = err
+		h.store.mu.Unlock()
+	}
+	saves := func() int {
+		h.store.mu.Lock()
+		defer h.store.mu.Unlock()
+		return h.store.stateSaves
+	}
+	before := saves()
+
+	// A process that starts while the store cannot be read neither
+	// evaluates nor writes, also when it is stopped.
+	setLoadErr(errors.New("database is locked"))
+	stopped := h.newService()
+	if err := stopped.StopAndWait(context.Background()); err != nil {
+		t.Fatalf("StopAndWait: %v", err)
+	}
+	h.svc = h.newService()
+	h.clock.Advance(time.Minute)
+	if err := h.svc.Tick(context.Background()); err == nil || !strings.Contains(err.Error(), "loading the alert state") {
+		t.Fatalf("Tick with an unreadable store = %v, want a load error", err)
+	}
+	if got := saves(); got != before {
+		t.Fatalf("the state was written %d time(s) before it was read", got-before)
+	}
+	if state := h.store.persisted(t); len(state.Pending) != 1 || len(state.Firing) != 1 {
+		t.Fatalf("saved state after the failed read = %+v", state)
+	}
+
+	// The next round reads it: the saved queue is delivered and nothing is
+	// announced again.
+	setLoadErr(nil)
+	h.clock.Advance(time.Minute)
+	h.tick()
+	msgs := h.requireMessages(1)
+	if !strings.Contains(msgs[0], "0 of 2") {
+		t.Fatalf("delivered message = %q", msgs[0])
+	}
+	h.requireFiring("capacity:claude=critical")
+	h.assertClean()
+}
+
+func TestServiceDeliverySavedBeforeNextSend(t *testing.T) {
+	h := newHarness(t)
+	h.store.update(func(s *appmodel.AlertSettings) { s.Kinds.Forecast = false })
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"),
+		subscriptionCred(ProviderCodex, "x"), subscriptionCred(ProviderCodex, "y"))
+	h.tick()
+
+	// Two alerts in one round: when the second send starts, the first
+	// delivery is already saved, so a crash repeats at most one message.
+	var pendingAtSecondSend = -1
+	h.notifier.onSend = func() {
+		if h.notifier.attempts == 1 {
+			pendingAtSecondSend = len(h.store.persisted(t).Pending)
+		}
+	}
+	h.clock.Advance(time.Minute)
+	retry := serviceT0.Add(time.Hour)
+	h.cpa.setCredentials(blockedCred(ProviderClaude, "a", retry), blockedCred(ProviderClaude, "b", retry),
+		blockedCred(ProviderCodex, "x", retry), blockedCred(ProviderCodex, "y", retry))
+	h.tick()
+	h.requireMessages(2)
+	if pendingAtSecondSend != 1 {
+		t.Fatalf("saved pending entries at the second send = %d, want 1", pendingAtSecondSend)
+	}
+	h.assertClean()
+}
+
+func TestServiceSettingsSaveStopsSendRound(t *testing.T) {
+	h := newHarness(t)
+	h.store.update(func(s *appmodel.AlertSettings) { s.Kinds.Forecast = false })
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"),
+		subscriptionCred(ProviderCodex, "x"), subscriptionCred(ProviderCodex, "y"))
+	h.tick()
+
+	// The operator moves alerts to another chat while the first of two
+	// messages is being sent: the second goes out with the new settings.
+	var chats []string
+	h.svc.newNotifier = func(settings appmodel.AlertSettings) Notifier {
+		chats = append(chats, settings.ChatID)
+		return h.notifier
+	}
+	saved := false
+	h.notifier.onSend = func() {
+		if saved {
+			return
+		}
+		saved = true
+		view, err := h.svc.Settings(context.Background())
+		if err != nil {
+			t.Errorf("Settings: %v", err)
+			return
+		}
+		if _, err := h.svc.SaveSettings(context.Background(), SettingsInput{
+			Enabled: true, ChatID: "-100777", Revision: int64Ptr(view.Revision),
+		}); err != nil {
+			t.Errorf("SaveSettings: %v", err)
+		}
+	}
+	h.clock.Advance(time.Minute)
+	retry := serviceT0.Add(time.Hour)
+	h.cpa.setCredentials(blockedCred(ProviderClaude, "a", retry), blockedCred(ProviderClaude, "b", retry),
+		blockedCred(ProviderCodex, "x", retry), blockedCred(ProviderCodex, "y", retry))
+	h.tick()
+	h.requireMessages(1)
+	if got := h.svc.Status().PendingCount; got != 1 {
+		t.Fatalf("pending after the save = %d, want 1", got)
+	}
+
+	h.clock.Advance(time.Minute)
+	h.tick()
+	h.requireMessages(2)
+	if strings.Join(chats, ",") != testChatID+",-100777" {
+		t.Fatalf("send rounds used chats %v", chats)
+	}
+	h.assertClean()
+}
+
+func TestServiceSendRoundStopsAtAChangeDuringItsConnectionLookup(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(h *harness)
+	}{
+		{"settings save", func(h *harness) {
+			view, err := h.svc.Settings(context.Background())
+			if err == nil {
+				_, err = h.svc.SaveSettings(context.Background(), SettingsInput{
+					Enabled: true, ChatID: "-100777", Revision: int64Ptr(view.Revision),
+				})
+			}
+			if err != nil {
+				h.t.Errorf("SaveSettings: %v", err)
+			}
+		}},
+		{"retry_after hold", func(h *harness) {
+			h.svc.holdSends(h.clock.Now(), &TelegramError{StatusCode: http.StatusTooManyRequests,
+				Reason: TelegramErrorStatus, RetryAfter: time.Hour}, enabledAlertSettings())
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.store.update(func(s *appmodel.AlertSettings) { s.Kinds.Forecast = false })
+			h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"),
+				subscriptionCred(ProviderCodex, "x"), subscriptionCred(ProviderCodex, "y"))
+			h.tick()
+
+			// The change comes while the round resolves the CPA connection
+			// before its second message, the same CPA as before: the second
+			// message is not sent to the old chat.
+			h.notifier.onSend = func() {
+				if h.notifier.attempts == 0 {
+					h.resolver.mu.Lock()
+					h.resolver.onResolve = func() { tc.change(h) }
+					h.resolver.mu.Unlock()
+				}
+			}
+			h.clock.Advance(time.Minute)
+			retry := serviceT0.Add(time.Hour)
+			h.cpa.setCredentials(blockedCred(ProviderClaude, "a", retry), blockedCred(ProviderClaude, "b", retry),
+				blockedCred(ProviderCodex, "x", retry), blockedCred(ProviderCodex, "y", retry))
+			h.tick()
+			h.requireMessages(1)
+			if got := h.svc.Status().PendingCount; got != 1 {
+				t.Fatalf("pending after the round = %d, want 1", got)
+			}
+			h.assertClean()
+		})
+	}
+}
+
+func TestServiceQuickDisableEnableAdoptsSilently(t *testing.T) {
+	h := newHarness(t)
+	h.pendingCapacityAlert()
+
+	// Alerts are turned off and on again between two rounds, while the pool
+	// recovers: the queued "0 of 2" must not go out.
+	ctx := context.Background()
+	view, err := h.svc.Settings(ctx)
+	if err != nil {
+		t.Fatalf("Settings: %v", err)
+	}
+	off, err := h.svc.SaveSettings(ctx, SettingsInput{Enabled: false, ChatID: testChatID, Revision: int64Ptr(view.Revision)})
+	if err != nil {
+		t.Fatalf("disable: %v", err)
+	}
+	if _, err := h.svc.SaveSettings(ctx, SettingsInput{Enabled: true, ChatID: testChatID, Revision: int64Ptr(off.Revision)}); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"))
+	h.clock.Advance(time.Minute)
+	h.tick()
+	h.requireMessages(0)
+	h.requireFiring()
+	status := h.svc.Status()
+	if status.PendingCount != 0 || len(status.History) != 1 || status.History[0].SendError != PendingAlertsDisabledError {
+		t.Fatalf("status after re-enabling = %+v", status)
+	}
+	h.assertClean()
+}
+
+func TestServiceKindOffDropsItsPendingAlerts(t *testing.T) {
+	h := newHarness(t)
+	h.pendingCapacityAlert()
+
+	h.store.update(func(s *appmodel.AlertSettings) { s.Kinds.Capacity = false })
+	h.clock.Advance(time.Minute)
+	h.tick()
+	h.requireMessages(0)
+	h.requireFiring()
+	status := h.svc.Status()
+	if status.PendingCount != 0 || len(status.History) != 1 || status.History[0].SendError != PendingKindDisabledError {
+		t.Fatalf("status after turning the kind off = %+v", status)
+	}
+	h.assertClean()
+}
+
+// saveSettings saves in over the stored revision.
+func (h *harness) saveSettings(in SettingsInput) {
+	h.t.Helper()
+	view, err := h.svc.Settings(context.Background())
+	if err != nil {
+		h.t.Fatalf("Settings: %v", err)
+	}
+	in.Revision = int64Ptr(view.Revision)
+	if _, err := h.svc.SaveSettings(context.Background(), in); err != nil {
+		h.t.Fatalf("SaveSettings: %v", err)
+	}
+}
+
+func TestServiceDisableEnableSurvivesRestart(t *testing.T) {
+	h := newHarness(t)
+	h.pendingCapacityAlert()
+
+	// Alerts are turned off and on again, and the process restarts before
+	// any round ran: the queued "0 of 2" must not go out after the restart.
+	h.saveSettings(SettingsInput{Enabled: false, ChatID: testChatID, Language: LanguageEN})
+	h.saveSettings(SettingsInput{Enabled: true, ChatID: testChatID, Language: LanguageEN, Kinds: &KindTogglesInput{Forecast: boolPtr(false)}})
+	h.svc = h.newService()
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"))
+	h.clock.Advance(time.Minute)
+	h.tick()
+	h.requireMessages(0)
+	h.requireFiring()
+	status := h.svc.Status()
+	if status.PendingCount != 0 || len(status.History) != 1 || status.History[0].SendError != PendingAlertsDisabledError {
+		t.Fatalf("status after the restart = %+v", status)
+	}
+	h.assertClean()
+}
+
+func TestServiceDisableEnableSurvivesFailedStateWrites(t *testing.T) {
+	h := newHarness(t)
+	h.pendingCapacityAlert()
+
+	// Alerts are turned off and on again while the state cannot be written,
+	// and the process restarts before any write succeeds: the queued
+	// "0 of 2" must not go out after the restart.
+	h.store.mu.Lock()
+	h.store.failSaves = 2
+	h.store.mu.Unlock()
+	h.saveSettings(SettingsInput{Enabled: false, ChatID: testChatID, Language: LanguageEN})
+	h.saveSettings(SettingsInput{Enabled: true, ChatID: testChatID, Language: LanguageEN, Kinds: &KindTogglesInput{Forecast: boolPtr(false)}})
+	if state := h.store.persisted(t); len(state.Pending) != 1 {
+		t.Fatalf("saved state after the failed writes = %+v", state)
+	}
+	h.requireRestartDropsQueue()
+}
+
+func TestServiceDisableEnableBeforeStateReadSurvivesRestart(t *testing.T) {
+	h := newHarness(t)
+	h.pendingCapacityAlert()
+
+	// The process starts while the state cannot be read, alerts are turned
+	// off and on again, and it restarts before the read succeeded.
+	h.store.mu.Lock()
+	h.store.loadStateErr = errors.New("database is locked")
+	h.store.mu.Unlock()
+	h.svc = h.newService()
+	h.saveSettings(SettingsInput{Enabled: false, ChatID: testChatID, Language: LanguageEN})
+	h.saveSettings(SettingsInput{Enabled: true, ChatID: testChatID, Language: LanguageEN, Kinds: &KindTogglesInput{Forecast: boolPtr(false)}})
+	h.store.mu.Lock()
+	h.store.loadStateErr = nil
+	h.store.mu.Unlock()
+	h.requireRestartDropsQueue()
+}
+
+// requireRestartDropsQueue restarts the service over a saved state that
+// missed a settings save, while the pool recovers: the queue is dropped and
+// the pool adopted silently.
+func (h *harness) requireRestartDropsQueue() {
+	h.t.Helper()
+	h.svc = h.newService()
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"))
+	h.clock.Advance(time.Minute)
+	h.tick()
+	h.requireMessages(0)
+	h.requireFiring()
+	status := h.svc.Status()
+	if status.PendingCount != 0 || len(status.History) != 1 || status.History[0].SendError != PendingSettingsUnsavedError {
+		h.t.Fatalf("status after the restart = %+v", status)
+	}
+	h.assertClean()
+}
+
+func TestServiceSettingsSaveKeepsQueueAcrossRestart(t *testing.T) {
+	h := newHarness(t)
+	h.pendingCapacityAlert()
+
+	// A save that turns nothing off and reaches the saved state keeps the
+	// queue across a restart.
+	h.saveSettings(SettingsInput{Enabled: true, ChatID: testChatID, Language: LanguageEN, Kinds: &KindTogglesInput{Forecast: boolPtr(false)}})
+	h.svc = h.newService()
+	h.clock.Advance(time.Minute)
+	h.tick()
+	msgs := h.requireMessages(1)
+	if !strings.Contains(msgs[0], "0 of 2") {
+		t.Fatalf("delivered message = %q", msgs[0])
+	}
+	h.requireFiring("capacity:claude=critical")
+	h.assertClean()
+}
+
+func TestServiceDisableDuringSendKeepsTheDelivery(t *testing.T) {
+	h := newHarness(t)
+	h.pendingCapacityAlert()
+
+	// Alerts are turned off while the queued alert is being sent, and
+	// Telegram accepts it: the chat has it, so history shows it delivered.
+	turnedOff := false
+	h.notifier.onSend = func() {
+		if turnedOff {
+			return
+		}
+		turnedOff = true
+		h.saveSettings(SettingsInput{Enabled: false, ChatID: testChatID, Language: LanguageEN})
+	}
+	h.clock.Advance(time.Minute)
+	h.tick()
+	h.requireMessages(1)
+	status := h.svc.Status()
+	if status.PendingCount != 0 || len(status.History) != 1 || !status.History[0].Sent || status.History[0].SendError != "" {
+		t.Fatalf("status after the delivery = %+v", status)
+	}
+	if state := h.store.persisted(t); len(state.Pending) != 0 || len(state.History) != 1 || !state.History[0].Sent {
+		t.Fatalf("saved state after the delivery = %+v", state)
+	}
+	h.assertClean()
+}
+
+func TestServiceFallbackQuietWindowChangeAppliesAtOnce(t *testing.T) {
+	h := newHarness(t)
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"))
+	h.tick() // adopts and loads the routing profiles
+	h.svc.observeEvents(fallbackEvents(h.clock.Now(), 1))
+	h.tick()
+	h.requireMessages(1)
+
+	// The quiet window is cut from 15 to 2 minutes: a request 3 minutes
+	// later opens a new episode, before any round ran with the new window.
+	h.saveSettings(SettingsInput{Enabled: true, ChatID: testChatID, Language: LanguageEN, FallbackQuietMinutes: intPtr(2)})
+	h.clock.Advance(3 * time.Minute)
+	if !h.svc.observeEvents(fallbackEvents(h.clock.Now(), 1)) {
+		t.Fatal("a request after the new quiet window joined the old episode")
+	}
+	h.tick()
+	h.requireMessages(3)
+	h.requireFiring("fallback:claude=warning")
+	h.assertClean()
+}
+
+func TestServiceTestSendKeepsAnotherChatsHold(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	oldChat := enabledAlertSettings()
+	newChat := enabledAlertSettings()
+	newChat.ChatID = "-100777"
+	held := func(settings appmodel.AlertSettings, at time.Time) bool {
+		return h.svc.held(at, settings)
+	}
+
+	// A delivery to a new chat got an hour-long retry_after while a test to
+	// the old chat was in flight: the test's success does not end that wait.
+	until := h.clock.Now().Add(time.Hour)
+	h.svc.holdsMu.Lock()
+	h.svc.holds = sendHolds{targetOf(newChat): {until: until, settledAt: h.clock.Now()}}
+	h.svc.holdsMu.Unlock()
+	if err := h.svc.SendTest(ctx); err != nil {
+		t.Fatalf("SendTest: %v", err)
+	}
+	if !held(newChat, h.clock.Now()) {
+		t.Fatal("a test to another chat ended the new chat's hold")
+	}
+
+	// Nor does a retry_after the test to the old chat gets: it holds the
+	// old chat only.
+	h.svc.newNotifier = func(appmodel.AlertSettings) Notifier {
+		return notifierFunc(func(context.Context, Message) error {
+			return &TelegramError{StatusCode: http.StatusTooManyRequests, Reason: TelegramErrorStatus,
+				Description: "Too Many Requests: retry after 120", RetryAfter: 2 * time.Minute}
+		})
+	}
+	var sendErr *SendError
+	if err := h.svc.SendTest(ctx); !errors.As(err, &sendErr) {
+		t.Fatalf("SendTest = %v, want a *SendError", err)
+	}
+	later := h.clock.Now().Add(30 * time.Minute)
+	if !held(newChat, later) {
+		t.Fatal("a retry_after of the old chat replaced the new chat's hold")
+	}
+	if !held(oldChat, h.clock.Now()) || held(oldChat, h.clock.Now().Add(2*time.Minute)) {
+		t.Fatal("the old chat's retry_after was not held for its two minutes")
+	}
+
+	// A test to the held chat ends its wait.
+	h.svc.newNotifier = func(appmodel.AlertSettings) Notifier { return h.notifier }
+	h.store.update(func(s *appmodel.AlertSettings) { s.ChatID = newChat.ChatID })
+	if err := h.svc.SendTest(ctx); err != nil {
+		t.Fatalf("SendTest: %v", err)
+	}
+	if held(newChat, h.clock.Now()) {
+		t.Fatal("a test to the held chat did not end its hold")
+	}
+	h.assertClean()
+}
+
+func TestServiceSendRoundStopsAtANewRetryAfter(t *testing.T) {
+	h := newHarness(t)
+	h.store.update(func(s *appmodel.AlertSettings) { s.Kinds.Forecast = false })
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"),
+		subscriptionCred(ProviderCodex, "x"), subscriptionCred(ProviderCodex, "y"))
+	h.tick()
+
+	// While the first of two alerts is in flight, a test to the same chat
+	// gets an hour-long retry_after: the round does not send the second.
+	h.notifier.onSend = func() {
+		if h.notifier.attempts == 0 {
+			h.svc.holdSends(h.clock.Now(), &TelegramError{StatusCode: http.StatusTooManyRequests,
+				Reason: TelegramErrorStatus, RetryAfter: time.Hour}, enabledAlertSettings())
+		}
+	}
+	h.clock.Advance(time.Minute)
+	retry := serviceT0.Add(time.Hour)
+	h.cpa.setCredentials(blockedCred(ProviderClaude, "a", retry), blockedCred(ProviderClaude, "b", retry),
+		blockedCred(ProviderCodex, "x", retry), blockedCred(ProviderCodex, "y", retry))
+	h.tick()
+	h.requireMessages(1)
+	if got := h.svc.Status().PendingCount; got != 1 {
+		t.Fatalf("pending after the round = %d, want 1", got)
+	}
+	h.assertClean()
+}
+
+func TestServiceSendRoundSeesAHoldSetDuringItsStateWrite(t *testing.T) {
+	h := newHarness(t)
+	h.store.update(func(s *appmodel.AlertSettings) { s.Kinds.Forecast = false })
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"),
+		subscriptionCred(ProviderCodex, "x"), subscriptionCred(ProviderCodex, "y"))
+	h.tick()
+
+	// While the round saves the ack of the first of two alerts, a test to
+	// the same chat gets an hour-long retry_after. Its hold does not wait for
+	// that write, and the round does not send the second alert.
+	settings := enabledAlertSettings()
+	testDone := make(chan error, 1)
+	var once sync.Once
+	h.store.mu.Lock()
+	h.store.onSaveState = func() {
+		if len(h.notifier.texts()) != 1 {
+			return
+		}
+		once.Do(func() {
+			h.svc.newNotifier = func(appmodel.AlertSettings) Notifier {
+				return notifierFunc(func(context.Context, Message) error {
+					return &TelegramError{StatusCode: http.StatusTooManyRequests, Reason: TelegramErrorStatus,
+						Description: "Too Many Requests: retry after 3600", RetryAfter: time.Hour}
+				})
+			}
+			go func() { testDone <- h.svc.SendTest(context.Background()) }()
+			deadline := time.Now().Add(failsafe)
+			for !h.svc.held(h.clock.Now(), settings) {
+				if time.Now().After(deadline) {
+					t.Error("the test send's hold waited for the round's state write")
+					return
+				}
+				time.Sleep(time.Millisecond)
+			}
+		})
+	}
+	h.store.mu.Unlock()
+
+	h.clock.Advance(time.Minute)
+	retry := serviceT0.Add(time.Hour)
+	h.cpa.setCredentials(blockedCred(ProviderClaude, "a", retry), blockedCred(ProviderClaude, "b", retry),
+		blockedCred(ProviderCodex, "x", retry), blockedCred(ProviderCodex, "y", retry))
+	h.tick()
+	select {
+	case err := <-testDone:
+		var sendErr *SendError
+		if !errors.As(err, &sendErr) {
+			t.Fatalf("SendTest = %v, want a *SendError", err)
+		}
+	case <-time.After(failsafe):
+		t.Fatal("the test send did not finish")
+	}
+	h.requireMessages(1)
+	if got := h.svc.Status().PendingCount; got != 1 {
+		t.Fatalf("pending after the round = %d, want 1", got)
+	}
+	h.assertClean()
+}
+
+func TestServiceDeliveryHoldDoesNotOutliveALaterTestSuccess(t *testing.T) {
+	h := newHarness(t)
+	h.pendingCapacityAlert()
+	settings := enabledAlertSettings()
+
+	// The delivery gets an hour-long retry_after while a settings write
+	// holds stateMu. A test to the same chat succeeds after it: the older
+	// delivery result, applied once the write is done, must not hold the
+	// chat again.
+	testDone := make(chan error, 1)
+	writeDone := make(chan struct{})
+	h.svc.newNotifier = func(appmodel.AlertSettings) Notifier {
+		return notifierFunc(func(context.Context, Message) error {
+			h.svc.stateMu.Lock() // the settings write
+			h.svc.newNotifier = func(appmodel.AlertSettings) Notifier { return h.notifier }
+			go func() {
+				defer close(writeDone)
+				defer h.svc.stateMu.Unlock()
+				waitUntil(t, "the delivery's hold waited for stateMu", func() bool { return h.svc.held(h.clock.Now(), settings) })
+				go func() { testDone <- h.svc.SendTest(context.Background()) }()
+				waitUntil(t, "the test's success did not end the hold", func() bool { return !h.svc.held(h.clock.Now(), settings) })
+			}()
+			return &TelegramError{StatusCode: http.StatusTooManyRequests, Reason: TelegramErrorStatus,
+				Description: "Too Many Requests: retry after 3600", RetryAfter: time.Hour}
+		})
+	}
+	h.clock.Advance(time.Minute)
+	h.tick()
+	<-writeDone
+	select {
+	case err := <-testDone:
+		if err != nil {
+			t.Fatalf("SendTest: %v", err)
+		}
+	case <-time.After(failsafe):
+		t.Fatal("the test send did not finish")
+	}
+	if h.svc.held(h.clock.Now(), settings) {
+		t.Fatal("the older delivery result held the chat again after the test's success")
+	}
+	h.assertClean()
+}
+
+// waitUntil polls cond until it holds, failing the test (without stopping
+// it) once failsafe has passed.
+func waitUntil(t *testing.T, failure string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(failsafe)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Error(failure)
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestSendHoldsKeepTelegramsOrder(t *testing.T) {
+	target := targetOf(enabledAlertSettings())
+	var holds sendHolds
+	received := serviceT0
+	// A success that came back later is applied first: the older
+	// retry_after applied after it is ignored.
+	holds.settle(received.Add(time.Second), target, time.Time{})
+	holds.settle(received, target, received.Add(time.Hour))
+	if holds.holds(received.Add(time.Minute), enabledAlertSettings()) {
+		t.Fatal("an older retry_after overrode a later success")
+	}
+	// A newer retry_after stands.
+	holds.settle(received.Add(2*time.Second), target, received.Add(time.Hour))
+	if !holds.holds(received.Add(time.Minute), enabledAlertSettings()) {
+		t.Fatal("a newer retry_after was ignored")
+	}
+}
+
+func TestSendHoldsKeepASuccessWhileAnOlderResultCanArrive(t *testing.T) {
+	chatA := enabledAlertSettings()
+	chatB := enabledAlertSettings()
+	chatB.ChatID = "another-chat"
+	var holds sendHolds
+	received := serviceT0
+	// A test to chat A succeeds; a result for chat B settles after it.
+	holds.settle(received.Add(10*time.Second), targetOf(chatA), time.Time{})
+	holds.settle(received.Add(20*time.Second), targetOf(chatB), received.Add(time.Hour))
+	// A's earlier 429, applied late, holds nothing.
+	holds.settle(received, targetOf(chatA), received.Add(time.Hour))
+	if holds.holds(received.Add(30*time.Second), chatA) {
+		t.Fatal("an older retry_after held chat A again after a result for chat B")
+	}
+	// Once no older result can arrive, the success is forgotten.
+	holds.settle(received.Add(time.Hour), targetOf(chatB), time.Time{})
+	if _, ok := holds[targetOf(chatA)]; ok {
+		t.Fatalf("chat A's success is still kept an hour later: %+v", holds)
+	}
+}
+
+func TestServiceQuickKindOffOnDropsItsQueue(t *testing.T) {
+	h := newHarness(t)
+	h.pendingCapacityAlert()
+
+	// The capacity kind is turned off and on again before any round saw it
+	// off, while the pool recovers: its queued "0 of 2" must not go out, and
+	// the recovered pool is adopted silently.
+	h.saveSettings(SettingsInput{Enabled: true, ChatID: testChatID, Language: LanguageEN,
+		Kinds: &KindTogglesInput{Capacity: boolPtr(false), Forecast: boolPtr(false)}})
+	h.saveSettings(SettingsInput{Enabled: true, ChatID: testChatID, Language: LanguageEN, Kinds: &KindTogglesInput{Forecast: boolPtr(false)}})
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"))
+	h.clock.Advance(time.Minute)
+	h.tick()
+	h.requireMessages(0)
+	h.requireFiring()
+	status := h.svc.Status()
+	if status.PendingCount != 0 || len(status.History) != 1 || status.History[0].SendError != PendingKindDisabledError {
+		t.Fatalf("status after the kind went off and on = %+v", status)
+	}
+	h.assertClean()
+}
+
+func TestServiceSettingsSavedDuringPollAreNotOverruled(t *testing.T) {
+	h := newHarness(t)
+	h.store.update(func(s *appmodel.AlertSettings) { s.Kinds.Forecast = false })
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"))
+	h.tick()
+
+	// One of two subscriptions is blocked, which is a warning at the default
+	// threshold of 1. The operator lowers the threshold to 0 while CPA is
+	// answering the poll: the round must not queue the warning.
+	h.cpa.setCredentials(blockedCred(ProviderClaude, "a", serviceT0.Add(time.Hour)), subscriptionCred(ProviderClaude, "b"))
+	var once sync.Once
+	h.cpa.mu.Lock()
+	h.cpa.onCredentials = func() {
+		once.Do(func() {
+			h.saveSettings(SettingsInput{Enabled: true, ChatID: testChatID, Language: LanguageEN,
+				CapacityThreshold: intPtr(0), Kinds: &KindTogglesInput{Forecast: boolPtr(false)}})
+		})
+	}
+	h.cpa.mu.Unlock()
+	h.clock.Advance(time.Minute)
+	h.tick()
+	if status := h.svc.Status(); status.PendingCount != 0 || len(status.History) != 0 {
+		t.Fatalf("the round queued under the old threshold: %+v", status)
+	}
+
+	h.clock.Advance(time.Minute)
+	h.tick()
+	h.requireMessages(0)
+	h.requireFiring()
+	h.assertClean()
+}
+
+func TestServiceStateRetryKeepsEventsObservedMeanwhile(t *testing.T) {
+	h := newHarness(t)
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"))
+	h.tick()
+	h.svc.observeEvents(failureEvents("a", serviceT0, http.StatusServiceUnavailable, http.StatusServiceUnavailable, http.StatusServiceUnavailable))
+	h.clock.Advance(10 * time.Minute)
+	h.tick()
+	h.requireMessages(1)
+	h.requireFiring("down:claude:a=critical")
+
+	// The process restarts while the store cannot be read, and the
+	// credential answers again before the read succeeds. The collector never
+	// sends that success again, so it must survive the late read.
+	h.store.mu.Lock()
+	h.store.loadStateErr = errors.New("database is locked")
+	h.store.mu.Unlock()
+	h.svc = h.newService()
+	h.svc.observeEvents(failureEvents("a", h.clock.Now(), http.StatusOK))
+	if err := h.svc.Tick(context.Background()); err == nil {
+		t.Fatalf("Tick with an unreadable store succeeded")
+	}
+	h.store.mu.Lock()
+	h.store.loadStateErr = nil
+	h.store.mu.Unlock()
+	h.clock.Advance(time.Minute)
+	h.tick()
+	msgs := h.requireMessages(2)
+	if !strings.Contains(msgs[1], "Label a") {
+		t.Fatalf("recovery message = %q", msgs[1])
+	}
+	h.requireFiring()
+	h.assertClean()
+}
+
+func TestServiceStopReadsTheStateTheRoundsCouldNotRead(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"))
+	h.tick()
+	h.svc.observeEvents(failureEvents("a", serviceT0, http.StatusServiceUnavailable, http.StatusServiceUnavailable, http.StatusServiceUnavailable))
+	h.clock.Advance(10 * time.Minute)
+	h.tick()
+	h.requireMessages(1)
+	h.requireFiring("down:claude:a=critical")
+
+	// The process restarts while the store cannot be read, and the
+	// credential answers again. The store recovers after the last round,
+	// before the stop: the stop reads the state and saves the success.
+	h.restartUnreadable()
+	h.svc.observeEvents(failureEvents("a", h.clock.Now(), http.StatusOK))
+	if err := h.svc.Tick(ctx); err == nil {
+		t.Fatal("Tick with an unreadable store succeeded")
+	}
+	h.store.mu.Lock()
+	h.store.loadStateErr = nil
+	h.store.mu.Unlock()
+	if err := h.svc.StopAndWait(ctx); err != nil {
+		t.Fatalf("StopAndWait: %v", err)
+	}
+
+	h.svc = h.newService()
+	h.clock.Advance(time.Minute)
+	h.tick()
+	msgs := h.requireMessages(2)
+	if !strings.Contains(msgs[1], "Label a") {
+		t.Fatalf("recovery message = %q", msgs[1])
+	}
+	h.requireFiring()
+	h.assertClean()
+}
+
+func TestServiceStopDoesNotWaitPastItsDeadlineForASettingsSave(t *testing.T) {
+	h := newHarness(t)
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"))
+	h.tick()
+	saved := h.store.persisted(t)
+
+	// A settings save holds settingsMu, stuck on the store, when a process
+	// whose state was never read stops: the stop gives up the late read at
+	// its deadline, writes nothing and reports that the kept events were
+	// not saved.
+	h.restartUnreadable()
+	h.svc.observeEvents(failureEvents("a", h.clock.Now(), http.StatusOK))
+	h.store.mu.Lock()
+	h.store.loadStateErr = nil
+	h.store.mu.Unlock()
+	h.svc.settingsMu.Lock()
+	defer h.svc.settingsMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	stopped := make(chan error, 1)
+	go func() { stopped <- h.svc.StopAndWait(ctx) }()
+	select {
+	case err := <-stopped:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("StopAndWait error = %v, want the deadline", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("StopAndWait waited past its deadline for the settings save")
+	}
+	if got := h.store.persisted(t); !reflect.DeepEqual(got, saved) {
+		t.Fatalf("the stop wrote a state it did not read: %+v", got)
+	}
+}
+
+func TestServiceStopReportsAStateItStillCannotRead(t *testing.T) {
+	h := newHarness(t)
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"))
+	h.tick()
+	saved := h.store.persisted(t)
+
+	// The store stays unreadable through the stop: the events kept since
+	// the start cannot be saved, and the stop says so.
+	h.restartUnreadable()
+	h.svc.observeEvents(failureEvents("a", h.clock.Now(), http.StatusOK))
+	err := h.svc.StopAndWait(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "database is locked") {
+		t.Fatalf("StopAndWait error = %v, want the failed state read", err)
+	}
+	if got := h.store.persisted(t); !reflect.DeepEqual(got, saved) {
+		t.Fatalf("the stop wrote a state it did not read: %+v", got)
+	}
+	h.assertClean()
+}
+
+// restartUnreadable restarts the service while the store cannot be read.
+func (h *harness) restartUnreadable() {
+	h.t.Helper()
+	h.store.mu.Lock()
+	h.store.loadStateErr = errors.New("database is locked")
+	h.store.mu.Unlock()
+	h.svc = h.newService()
+}
+
+// readableAgain lets the store be read: the first tick fails on the read, the
+// next one, d later, reads the state.
+func (h *harness) readableAgain(d time.Duration) {
+	h.t.Helper()
+	if err := h.svc.Tick(context.Background()); err == nil {
+		h.t.Fatal("Tick with an unreadable store succeeded")
+	}
+	h.store.mu.Lock()
+	h.store.loadStateErr = nil
+	h.store.mu.Unlock()
+	h.clock.Advance(d)
+	h.tick()
+}
+
+func TestServiceStateRetryCountsFailuresAfterTheSavedEvent(t *testing.T) {
+	h := newHarness(t)
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"))
+	h.tick()
+	saved := h.clock.Now()
+	h.svc.observeEvents(failureEvents("a", saved, http.StatusOK))
+	h.tick()
+
+	// Before the late read: a failure older than the saved success, one
+	// after it, and a long run of later failures. Only the stale one is left
+	// out, so the run starts a minute after the saved success.
+	h.restartUnreadable()
+	h.clock.Advance(time.Minute)
+	h.svc.observeEvents(failureEvents("a", saved.Add(-time.Minute), http.StatusServiceUnavailable))
+	h.svc.observeEvents(failureEvents("a", saved.Add(time.Minute), http.StatusServiceUnavailable))
+	h.clock.Advance(8 * time.Minute)
+	run := make([]int, 40)
+	for i := range run {
+		run[i] = http.StatusServiceUnavailable
+	}
+	burst := failureEvents("a", h.clock.Now(), run...)
+	for i := range burst {
+		burst[i].TimestampMS = h.clock.Now().UnixMilli()
+	}
+	h.svc.observeEvents(burst)
+	h.readableAgain(time.Minute)
+
+	h.requireMessages(1)
+	h.requireFiring("down:claude:a=critical")
+	firing := h.svc.Status().Firing[0].Data
+	if firing.FirstFailureAtMS != saved.Add(time.Minute).UnixMilli() || firing.FailureCount != 41 {
+		t.Fatalf("down data = %+v, want 41 failures from a minute after the saved success", firing)
+	}
+	h.assertClean()
+}
+
+func TestServiceStateRetryContinuesTheSavedFallbackEpisode(t *testing.T) {
+	h := newHarness(t)
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"))
+	h.tick()
+	claudeOnCodex := func(at time.Time) []usage.Event {
+		return []usage.Event{{Provider: ProviderCodex, AuthType: AuthTypeOAuth, AuthIndex: "codex-sub",
+			RequestedModel: "claude-opus-4-1", TimestampMS: at.UnixMilli()}}
+	}
+	saved := h.clock.Now()
+	h.svc.observeEvents(claudeOnCodex(saved))
+	h.tick()
+	h.requireMessages(1)
+
+	// Before the late read, a request from before the saved one comes in a
+	// minute later, then a live one six minutes after the saved one: both
+	// are within the quiet window of the saved episode, which goes on.
+	h.restartUnreadable()
+	h.clock.Advance(time.Minute)
+	h.svc.observeEvents(claudeOnCodex(saved.Add(-10 * time.Minute)))
+	h.clock.Advance(5 * time.Minute)
+	h.svc.observeEvents(claudeOnCodex(h.clock.Now()))
+	h.readableAgain(time.Minute)
+	h.requireMessages(1)
+	h.requireFiring("fallback:claude=warning")
+
+	// It ends once quiet, with all three requests.
+	h.clock.Advance(15 * time.Minute)
+	h.tick()
+	msgs := h.requireMessages(2)
+	if !strings.Contains(msgs[1], "3 requests") {
+		t.Fatalf("end message = %q, want 3 requests", msgs[1])
+	}
+	h.requireFiring()
+	h.assertClean()
+}
+
+func TestServiceStateRetryReplaysWithTheQuietWindowOfItsTime(t *testing.T) {
+	h := newHarness(t)
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"))
+	h.tick()
+	claudeOnCodex := func(at time.Time) []usage.Event {
+		return []usage.Event{{Provider: ProviderCodex, AuthType: AuthTypeOAuth, AuthIndex: "codex-sub",
+			RequestedModel: "claude-opus-4-1", TimestampMS: at.UnixMilli()}}
+	}
+	h.svc.observeEvents(claudeOnCodex(h.clock.Now()))
+	h.tick()
+	h.requireMessages(1)
+
+	// Before the late read, a request three minutes after the saved one comes
+	// in under the 15-minute window, which is then cut to 2 minutes. The
+	// request joined the saved episode when it came in: nothing ends or opens.
+	h.restartUnreadable()
+	h.clock.Advance(3 * time.Minute)
+	h.svc.observeEvents(claudeOnCodex(h.clock.Now()))
+	h.saveSettings(SettingsInput{Enabled: true, ChatID: testChatID, Language: LanguageEN, FallbackQuietMinutes: intPtr(2)})
+	h.readableAgain(time.Minute)
+	h.requireMessages(1)
+	h.requireFiring("fallback:claude=warning")
+	h.assertClean()
+}
+
+func TestServiceStateRetryAfterASettingsReadFailureKeepsTheQuietWindow(t *testing.T) {
+	h := newHarness(t)
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"))
+	h.tick()
+	claudeOnCodex := func(at time.Time) []usage.Event {
+		return []usage.Event{{Provider: ProviderCodex, AuthType: AuthTypeOAuth, AuthIndex: "codex-sub",
+			RequestedModel: "claude-opus-4-1", TimestampMS: at.UnixMilli()}}
+	}
+	h.svc.observeEvents(claudeOnCodex(h.clock.Now()))
+	h.tick()
+	h.requireMessages(1)
+
+	// The process restarts while neither the settings nor the state can be
+	// read. A round then reads the 15-minute window, though not the state.
+	// A request three minutes after the saved one comes in under that
+	// window, which is then cut to 2 minutes: the request joined the saved
+	// episode when it came in, so nothing ends or opens.
+	h.store.mu.Lock()
+	h.store.loadSettingsErr = errors.New("database is locked")
+	h.store.mu.Unlock()
+	h.restartUnreadable()
+	h.store.mu.Lock()
+	h.store.loadSettingsErr = nil
+	h.store.mu.Unlock()
+	if err := h.svc.Tick(context.Background()); err == nil {
+		t.Fatal("Tick with an unreadable state succeeded")
+	}
+	h.clock.Advance(3 * time.Minute)
+	h.svc.observeEvents(claudeOnCodex(h.clock.Now()))
+	h.saveSettings(SettingsInput{Enabled: true, ChatID: testChatID, Language: LanguageEN, FallbackQuietMinutes: intPtr(2)})
+	h.readableAgain(time.Minute)
+	h.requireMessages(1)
+	h.requireFiring("fallback:claude=warning")
+	h.assertClean()
+}
+
+func TestServiceStateRetryReadsWithoutLocks(t *testing.T) {
+	h := newHarness(t)
+	h.tick()
+	h.store.mu.Lock()
+	h.store.loadStateErr = errors.New("database is locked")
+	h.store.mu.Unlock()
+	h.svc = h.newService()
+
+	// The retried read hangs: event intake and Status must not wait for it.
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	h.store.mu.Lock()
+	h.store.loadStateErr = nil
+	h.store.onLoadState = func() {
+		close(entered)
+		<-release
+	}
+	h.store.mu.Unlock()
+	tickDone := make(chan error, 1)
+	go func() { tickDone <- h.svc.Tick(context.Background()) }()
+	select {
+	case <-entered:
+	case <-time.After(failsafe):
+		t.Fatal("the tick never retried the state read")
+	}
+
+	intakeDone := make(chan struct{})
+	go func() {
+		h.svc.observeEvents(failureEvents("a", h.clock.Now(), http.StatusOK))
+		_ = h.svc.Status()
+		close(intakeDone)
+	}()
+	select {
+	case <-intakeDone:
+	case <-time.After(failsafe):
+		t.Fatal("event intake or Status waited for the state read")
+	}
+	close(release)
+	select {
+	case err := <-tickDone:
+		if err != nil {
+			t.Fatalf("Tick: %v", err)
+		}
+	case <-time.After(failsafe):
+		t.Fatal("the tick did not finish")
+	}
+}
+
+func TestServiceFallbackReplacedEpisodeKeepsFinalCount(t *testing.T) {
+	h := newHarness(t)
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"))
+	h.tick() // adopts and loads the routing profiles
+
+	h.svc.observeEvents(fallbackEvents(h.clock.Now(), 1))
+	h.tick()
+	h.requireMessages(1)
+
+	// Two more requests join the episode, it goes quiet and a new one opens,
+	// all before the next round: the end message counts all three.
+	h.clock.Advance(time.Minute)
+	h.svc.observeEvents(fallbackEvents(h.clock.Now(), 2))
+	h.clock.Advance(16 * time.Minute)
+	h.svc.observeEvents(fallbackEvents(h.clock.Now(), 1))
+	h.tick()
+	msgs := h.requireMessages(3)
+	if !strings.Contains(msgs[1], "3 requests") {
+		t.Fatalf("end message of the replaced episode = %q, want 3 requests", msgs[1])
+	}
+	h.requireFiring("fallback:claude=warning")
+	h.assertClean()
+}
+
+func TestServiceRetryAfterHoldsOnlyItsBotAndChat(t *testing.T) {
+	h := newHarness(t)
+	h.pendingCapacityAlert()
+
+	h.svc.newNotifier = func(appmodel.AlertSettings) Notifier {
+		return notifierFunc(func(context.Context, Message) error {
+			return &TelegramError{StatusCode: http.StatusTooManyRequests, Reason: TelegramErrorStatus,
+				Description: "Too Many Requests: retry after 3600", RetryAfter: time.Hour}
+		})
+	}
+	h.clock.Advance(time.Minute)
+	h.tick()
+
+	// The operator moves alerts to another chat: the hour-long wait of the
+	// old one does not hold the new chat's deliveries.
+	h.svc.newNotifier = func(appmodel.AlertSettings) Notifier { return h.notifier }
+	h.store.update(func(s *appmodel.AlertSettings) { s.ChatID = "-100777" })
+	h.clock.Advance(time.Minute)
+	h.tick()
+	h.requireMessages(1)
+	h.assertClean()
+}
+
+func TestServiceCPAChangeDropsPendingAlerts(t *testing.T) {
+	h := newHarness(t)
+	h.pendingCapacityAlert()
+
+	other := newCPAStub(t)
+	other.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"))
+	h.resolver.set(other.URL())
+	h.clock.Advance(time.Minute)
+	h.tick()
+	h.requireMessages(0)
+	h.requireFiring()
+	status := h.svc.Status()
+	if status.PendingCount != 0 || len(status.History) != 1 || status.History[0].SendError != PendingCPAChangedError {
+		t.Fatalf("status after the CPA switch = %+v", status)
+	}
+	h.assertClean()
+}
+
+func TestServiceCPAChangeStopsTheSendRound(t *testing.T) {
+	h := newHarness(t)
+	h.store.update(func(s *appmodel.AlertSettings) { s.Kinds.Forecast = false })
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"),
+		subscriptionCred(ProviderCodex, "x"), subscriptionCred(ProviderCodex, "y"))
+	h.tick()
+
+	// The operator switches to another CPA while the first of two alerts
+	// about the old one is being sent: the second is dropped, not sent.
+	other := newCPAStub(t)
+	other.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"))
+	switched := false
+	h.notifier.onSend = func() {
+		if !switched {
+			switched = true
+			h.resolver.set(other.URL())
+		}
+	}
+	h.clock.Advance(time.Minute)
+	retry := serviceT0.Add(time.Hour)
+	h.cpa.setCredentials(blockedCred(ProviderClaude, "a", retry), blockedCred(ProviderClaude, "b", retry),
+		blockedCred(ProviderCodex, "x", retry), blockedCred(ProviderCodex, "y", retry))
+	h.tick()
+	h.requireMessages(1)
+	if got := h.svc.Status().PendingCount; got != 1 {
+		t.Fatalf("pending after the switch = %d, want 1", got)
+	}
+
+	h.clock.Advance(time.Minute)
+	h.tick()
+	h.requireMessages(1)
+	status := h.svc.Status()
+	if status.PendingCount != 0 || status.History[0].SendError != PendingCPAChangedError {
+		t.Fatalf("status after the switching round = %+v", status)
+	}
+	h.assertClean()
+}
+
+func TestServiceHoldsDeliveriesDuringTelegramRetryAfter(t *testing.T) {
+	h := newHarness(t)
+	h.pendingCapacityAlert()
+
+	// Telegram asks for a wait longer than one send can take.
+	var flood int
+	h.svc.newNotifier = func(appmodel.AlertSettings) Notifier {
+		return notifierFunc(func(context.Context, Message) error {
+			flood++
+			return &TelegramError{StatusCode: http.StatusTooManyRequests, Reason: TelegramErrorStatus,
+				Description: "Too Many Requests: retry after 300", RetryAfter: 5 * time.Minute}
+		})
+	}
+	h.clock.Advance(time.Minute)
+	h.tick()
+	if flood != 1 {
+		t.Fatalf("sends = %d, want 1", flood)
+	}
+	for i := 0; i < 4; i++ {
+		h.clock.Advance(time.Minute)
+		h.tick()
+	}
+	if flood != 1 {
+		t.Fatalf("sends during the retry_after = %d, want none", flood-1)
+	}
+
+	h.svc.newNotifier = func(appmodel.AlertSettings) Notifier { return h.notifier }
+	h.clock.Advance(time.Minute)
+	h.tick()
+	h.requireMessages(1)
+	h.assertClean()
+}
+
+type notifierFunc func(context.Context, Message) error
+
+func (f notifierFunc) Send(ctx context.Context, msg Message) error { return f(ctx, msg) }
+
+func TestServiceRestoredPollingDoesNotCountPausedTime(t *testing.T) {
+	h := newHarness(t)
+	h.store.update(func(s *appmodel.AlertSettings) { s.Kinds.Forecast = false })
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"))
+	h.tick()
+
+	// The CPA connection is cleared for ten minutes, then restored to a CPA
+	// that is down: the outage is timed from the first failed poll.
+	h.resolver.mu.Lock()
+	h.resolver.ok = false
+	h.resolver.mu.Unlock()
+	for i := 0; i < 10; i++ {
+		h.clock.Advance(time.Minute)
+		h.tick()
+	}
+	h.cpa.setDown(true)
+	h.resolver.set(h.cpa.URL())
+	h.clock.Advance(time.Minute)
+	h.tick()
+	h.requireMessages(0)
+	h.requireFiring()
+
+	for i := 0; i < 5; i++ {
+		h.clock.Advance(time.Minute)
+		h.tick()
+	}
+	h.requireMessages(1)
+	h.requireFiring("cpa_unreachable=critical")
+	h.assertClean()
 }
 
 func TestAcceptance_KindToggleOffWhileFiring(t *testing.T) {
@@ -1010,6 +2235,452 @@ func TestAcceptance_BaseURLChangeClearsCaches(t *testing.T) {
 	h.svc.observeEvents(fallbackEvents(h.clock.Now(), 1))
 	h.tick()
 	h.requireMessages(1) // no fallback routing on the new CPA
+	h.assertClean()
+}
+
+// switchedCPA points the resolver at a new CPA with the same two Claude
+// subscriptions and returns it.
+func (h *harness) switchedCPA() *cpaStub {
+	h.t.Helper()
+	other := newCPAStub(h.t)
+	other.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"))
+	h.resolver.set(other.URL())
+	return other
+}
+
+func TestServiceCPAChangeKeepsTheNewCPAsEventsConsumedFirst(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"))
+	h.tick()
+
+	// The collector switches to the new CPA before the round that resets the
+	// detectors: the new CPA's failures of a survive the reset, a late batch
+	// of the old CPA's failures of b does not.
+	other := h.switchedCPA()
+	h.svc.HandleUsageEvents(ctx, collector.RuntimeConfig{CPAUpstreamURL: h.cpa.URL()},
+		failureEvents("b", h.clock.Now(), http.StatusBadGateway, http.StatusBadGateway, http.StatusBadGateway))
+	h.svc.HandleUsageEvents(ctx, collector.RuntimeConfig{CPAUpstreamURL: other.URL() + "/"},
+		failureEvents("a", h.clock.Now(), http.StatusBadGateway, http.StatusBadGateway, http.StatusBadGateway))
+	h.clock.Advance(time.Minute)
+	h.tick()
+	h.requireMessages(0)
+
+	// a stays silent: its alert fires once the delay has passed.
+	h.clock.Advance(10 * time.Minute)
+	h.tick()
+	msgs := h.requireMessages(1)
+	if !strings.Contains(msgs[0], "Label a") {
+		t.Fatalf("down message = %q", msgs[0])
+	}
+	h.requireFiring("down:claude:a=critical")
+	h.svc.detectorMu.Lock()
+	kept := h.svc.otherCPA
+	h.svc.detectorMu.Unlock()
+	if kept != nil {
+		t.Fatalf("events of another CPA are still kept after the switch: %+v", kept.events)
+	}
+	h.assertClean()
+}
+
+func TestServiceCPAChangeKeepsTheNewCPAsEventsAcrossTheStateRetry(t *testing.T) {
+	h := newHarness(t)
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"))
+	h.tick()
+
+	// The process restarts on a new CPA while the store cannot be read, and
+	// the collector consumes three failures of a meanwhile. The late read
+	// replays them into the old CPA's detectors, which the switch resets:
+	// the failures must survive it.
+	other := h.switchedCPA()
+	h.restartUnreadable()
+	h.svc.HandleUsageEvents(context.Background(), collector.RuntimeConfig{CPAUpstreamURL: other.URL()},
+		failureEvents("a", h.clock.Now(), http.StatusBadGateway, http.StatusBadGateway, http.StatusBadGateway))
+	h.readableAgain(time.Minute)
+	h.requireMessages(0)
+
+	h.clock.Advance(10 * time.Minute)
+	h.tick()
+	msgs := h.requireMessages(1)
+	if !strings.Contains(msgs[0], "Label a") {
+		t.Fatalf("down message = %q", msgs[0])
+	}
+	h.requireFiring("down:claude:a=critical")
+	h.assertClean()
+}
+
+func TestServiceCPAChangeKeepsALateBatchOfTheOldCPAOut(t *testing.T) {
+	h := newHarness(t)
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"))
+	h.tick()
+	old := h.cpa.URL()
+	other := h.switchedCPA()
+	h.clock.Advance(time.Minute)
+	h.tick() // switches to the new CPA
+
+	// A late batch of the old CPA's fallback requests and failures reaches
+	// neither the new CPA's detectors nor its alerts.
+	late := append(fallbackEvents(h.clock.Now(), 1),
+		failureEvents("a", h.clock.Now(), http.StatusBadGateway, http.StatusBadGateway, http.StatusBadGateway)...)
+	if h.svc.observeEventsFrom(old, late) {
+		t.Fatal("a late batch of the old CPA opened a fallback episode on the new one")
+	}
+	h.clock.Advance(10 * time.Minute)
+	h.tick()
+	h.requireMessages(0)
+	h.requireFiring()
+	h.svc.detectorMu.Lock()
+	kept, downState := h.svc.otherCPA, h.svc.down.State()
+	h.svc.detectorMu.Unlock()
+	if kept != nil {
+		t.Fatalf("the old CPA's late events are still kept: %+v", kept.events)
+	}
+	if len(downState.Credentials) != 0 {
+		t.Fatalf("down state of the new CPA = %+v, want nothing of the old one", downState)
+	}
+
+	// The new CPA's own fallback is announced.
+	if !h.svc.observeEventsFrom(other.URL(), fallbackEvents(h.clock.Now(), 1)) {
+		t.Fatal("the new CPA's fallback request opened no episode")
+	}
+	h.tick()
+	if msgs := h.requireMessages(1); !strings.Contains(msgs[0], "Claude API") {
+		t.Fatalf("fallback message = %q", msgs[0])
+	}
+	h.assertClean()
+}
+
+func TestServiceCPAChangeKeepsTheNewCPAsEventsConsumedWhileARoundResolved(t *testing.T) {
+	h := newHarness(t)
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"))
+	h.tick()
+
+	// A round resolves the old CPA; before it records that, the collector
+	// switches to the new CPA and consumes three failures of a. The round
+	// keeps them for the next one, which switches.
+	h.resolver.onResolve = func() {
+		other := h.switchedCPA()
+		h.svc.HandleUsageEvents(context.Background(), collector.RuntimeConfig{CPAUpstreamURL: other.URL()},
+			failureEvents("a", h.clock.Now(), http.StatusBadGateway, http.StatusBadGateway, http.StatusBadGateway))
+	}
+	h.clock.Advance(time.Minute)
+	h.tick()
+	h.clock.Advance(time.Minute)
+	h.tick()
+	h.requireMessages(0)
+
+	// a stays silent: its alert fires once the delay has passed.
+	h.clock.Advance(10 * time.Minute)
+	h.tick()
+	msgs := h.requireMessages(1)
+	if !strings.Contains(msgs[0], "Label a") {
+		t.Fatalf("down message = %q", msgs[0])
+	}
+	h.requireFiring("down:claude:a=critical")
+	h.assertClean()
+}
+
+func TestServiceStateRetryKeepsAnotherCPAsEventsOutOfTheRestoredDetectors(t *testing.T) {
+	h := newHarness(t)
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"))
+	h.tick()
+
+	// While the store cannot be read, the collector consumes failures of a
+	// from another CPA; the connection stays on the restored one.
+	h.restartUnreadable()
+	h.svc.HandleUsageEvents(context.Background(), collector.RuntimeConfig{CPAUpstreamURL: "http://another-cpa.invalid"},
+		failureEvents("a", h.clock.Now(), http.StatusBadGateway, http.StatusBadGateway, http.StatusBadGateway))
+	h.readableAgain(time.Minute)
+	h.clock.Advance(10 * time.Minute)
+	h.tick()
+	h.requireMessages(0)
+	h.requireFiring()
+	h.svc.detectorMu.Lock()
+	kept, downState := h.svc.otherCPA, h.svc.down.State()
+	h.svc.detectorMu.Unlock()
+	if kept != nil || downState.Credentials["a"].Failures != 0 {
+		t.Fatalf("another CPA's failures reached the restored detectors: kept %+v, down %+v", kept, downState)
+	}
+	h.assertClean()
+}
+
+func TestServiceKeepsNoEventsAsAnotherCPAsBeforeAnyRound(t *testing.T) {
+	h := newHarness(t)
+	h.store.update(func(s *appmodel.AlertSettings) { s.Enabled = false })
+	h.svc = h.newService() // a fresh installation with alerts off
+	h.tick()
+
+	// Before any round resolved a connection, the detectors take the CPA of
+	// the first events as theirs: its events are observed, not kept.
+	h.svc.HandleUsageEvents(context.Background(), collector.RuntimeConfig{CPAUpstreamURL: h.cpa.URL()},
+		failureEvents("a", h.clock.Now(), http.StatusBadGateway, http.StatusBadGateway, http.StatusBadGateway))
+	h.svc.detectorMu.Lock()
+	kept, downState := h.svc.otherCPA, h.svc.down.State()
+	h.svc.detectorMu.Unlock()
+	if kept != nil {
+		t.Fatalf("events kept before any round: %+v", kept.events)
+	}
+	if downState.Credentials["a"].Failures != 3 {
+		t.Fatalf("down state = %+v, want the three failures observed", downState)
+	}
+	h.assertClean()
+}
+
+func TestServiceFreshInstallKeepsTheFirstCPAsEventsFromAnother(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart=%v", restart), func(t *testing.T) {
+			h := newHarness(t)
+			ctx := context.Background()
+			h.store.update(func(s *appmodel.AlertSettings) { s.Enabled = false })
+			h.svc = h.newService() // a fresh installation with alerts off
+			h.tick()
+
+			// While alerts are off, the collector consumes a fallback request
+			// and three failures of a from the first CPA.
+			events := append([]usage.Event{{Provider: ProviderCodex, AuthType: AuthTypeOAuth, AuthIndex: "x",
+				RequestedModel: "claude-opus-4-1", TimestampMS: h.clock.Now().UnixMilli()}}, // opens a fallback episode without routing
+
+				failureEvents("a", h.clock.Now(), http.StatusBadGateway, http.StatusBadGateway, http.StatusBadGateway)...)
+			h.svc.HandleUsageEvents(ctx, collector.RuntimeConfig{CPAUpstreamURL: h.cpa.URL()}, events)
+			if restart {
+				if err := h.svc.StopAndWait(ctx); err != nil {
+					t.Fatalf("StopAndWait: %v", err)
+				}
+				h.svc = h.newService()
+			}
+
+			// Alerts are turned on with another CPA connected: the first CPA's
+			// episode and failures are not the new one's.
+			h.switchedCPA()
+			h.store.update(func(s *appmodel.AlertSettings) { s.Enabled = true })
+			h.clock.Advance(time.Minute)
+			h.tick()
+			h.requireFiring()
+			h.clock.Advance(30 * time.Minute)
+			h.tick()
+			h.requireMessages(0)
+			h.requireFiring()
+			h.assertClean()
+		})
+	}
+}
+
+func TestServiceSettingsSaveDuringACPASwitchSavesNoOldDetectorState(t *testing.T) {
+	h := newHarness(t)
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"))
+	h.tick()
+	h.svc.observeEvents(failureEvents("a", h.clock.Now(), http.StatusBadGateway, http.StatusBadGateway, http.StatusBadGateway))
+	h.tick() // saves the old CPA's failures of a
+
+	// A settings save during the switching round's poll writes the state;
+	// the process crashes before that round evaluates.
+	other := h.switchedCPA()
+	other.mu.Lock()
+	other.onCredentials = func() {
+		other.onCredentials = nil
+		view, err := h.svc.Settings(context.Background())
+		if err == nil {
+			_, err = h.svc.SaveSettings(context.Background(), SettingsInput{Enabled: true, ChatID: testChatID,
+				Language: LanguageEN, Revision: int64Ptr(view.Revision)})
+		}
+		if err != nil {
+			t.Errorf("SaveSettings during the poll: %v", err)
+		}
+	}
+	other.mu.Unlock()
+	h.clock.Advance(time.Minute)
+	h.tick()
+	state := h.store.persisted(t)
+	var down DownState
+	if err := json.Unmarshal(state.Detectors[downDetectorName], &down); err != nil {
+		t.Fatalf("decode the saved down state: %v", err)
+	}
+	if state.CPABaseURL != other.URL() || len(down.Credentials) != 0 {
+		t.Fatalf("saved state of %q holds down state %+v, want the new CPA's empty one", state.CPABaseURL, down)
+	}
+
+	// Restarted on the new CPA, a stays silent: the old CPA's failures raise
+	// nothing.
+	h.svc = h.newService()
+	h.clock.Advance(10 * time.Minute)
+	h.tick()
+	h.requireMessages(0)
+	h.requireFiring()
+	h.assertClean()
+}
+
+func TestServiceStopKeepsTheNewCPAsEventsConsumedBeforeTheSwitch(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"))
+	h.tick()
+
+	// The collector switches to the new CPA and consumes three failures of
+	// a; the process stops before a round switches the alerts to it.
+	other := h.switchedCPA()
+	h.svc.HandleUsageEvents(ctx, collector.RuntimeConfig{CPAUpstreamURL: other.URL()},
+		failureEvents("a", h.clock.Now(), http.StatusBadGateway, http.StatusBadGateway, http.StatusBadGateway))
+	if err := h.svc.StopAndWait(ctx); err != nil {
+		t.Fatalf("StopAndWait: %v", err)
+	}
+	h.svc = h.newService()
+	h.clock.Advance(time.Minute)
+	h.tick()
+	h.requireMessages(0)
+
+	// a stays silent: its alert fires once the delay has passed.
+	h.clock.Advance(10 * time.Minute)
+	h.tick()
+	msgs := h.requireMessages(1)
+	if !strings.Contains(msgs[0], "Label a") {
+		t.Fatalf("down message = %q", msgs[0])
+	}
+	h.requireFiring("down:claude:a=critical")
+	if _, ok := h.store.persisted(t).Detectors[otherCPAStateName]; ok {
+		t.Fatal("the kept events are still saved after the switch replayed them")
+	}
+	h.assertClean()
+}
+
+func TestServiceRestoredEventsOfAnotherCPAAreDroppedByTheNextRound(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"))
+	h.tick()
+
+	// A batch of another CPA is kept when the process stops; the restarted
+	// process stays on the same CPA, so its first round drops it.
+	h.svc.HandleUsageEvents(ctx, collector.RuntimeConfig{CPAUpstreamURL: "http://another-cpa.invalid"},
+		failureEvents("a", h.clock.Now(), http.StatusBadGateway, http.StatusBadGateway, http.StatusBadGateway))
+	if err := h.svc.StopAndWait(ctx); err != nil {
+		t.Fatalf("StopAndWait: %v", err)
+	}
+	h.svc = h.newService()
+	h.clock.Advance(time.Minute)
+	h.tick()
+	h.svc.detectorMu.Lock()
+	kept, downState := h.svc.otherCPA, h.svc.down.State()
+	h.svc.detectorMu.Unlock()
+	if kept != nil || downState.Credentials["a"].Failures != 0 {
+		t.Fatalf("another CPA's restored failures were not dropped: kept %+v, down %+v", kept, downState)
+	}
+	h.clock.Advance(10 * time.Minute)
+	h.tick()
+	h.requireMessages(0)
+	h.requireFiring()
+	h.assertClean()
+}
+
+func TestServiceSettingsSaveDuringAPollSavesNoDroppedEventsOfAnotherCPA(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	h.cpa.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"))
+	h.tick()
+
+	// Failures of another CPA are kept when the process stops. The restarted
+	// process stays on the same CPA, so its first round drops them; a
+	// settings save during that round's poll writes the state, and the
+	// process crashes before the round evaluates.
+	other := newCPAStub(t)
+	other.setCredentials(subscriptionCred(ProviderClaude, "a"), subscriptionCred(ProviderClaude, "b"))
+	h.svc.HandleUsageEvents(ctx, collector.RuntimeConfig{CPAUpstreamURL: other.URL()},
+		failureEvents("a", h.clock.Now(), http.StatusBadGateway, http.StatusBadGateway, http.StatusBadGateway))
+	if err := h.svc.StopAndWait(ctx); err != nil {
+		t.Fatalf("StopAndWait: %v", err)
+	}
+	h.svc = h.newService()
+	h.cpa.mu.Lock()
+	h.cpa.onCredentials = func() {
+		h.cpa.onCredentials = nil
+		view, err := h.svc.Settings(ctx)
+		if err == nil {
+			_, err = h.svc.SaveSettings(ctx, SettingsInput{Enabled: true, ChatID: testChatID,
+				Language: LanguageEN, Revision: int64Ptr(view.Revision)})
+		}
+		if err != nil {
+			t.Errorf("SaveSettings during the poll: %v", err)
+		}
+	}
+	h.cpa.mu.Unlock()
+	h.clock.Advance(time.Minute)
+	h.tick()
+	if _, ok := h.store.persisted(t).Detectors[otherCPAStateName]; ok {
+		t.Fatal("the save wrote back the kept events the round dropped")
+	}
+
+	// Restarted on the other CPA, a stays silent: the dropped failures are
+	// not replayed.
+	h.resolver.set(other.URL())
+	h.svc = h.newService()
+	h.clock.Advance(time.Minute)
+	h.tick()
+	h.clock.Advance(10 * time.Minute)
+	h.tick()
+	h.requireMessages(0)
+	h.requireFiring()
+	h.assertClean()
+}
+
+func TestServiceCPAChangeClearsTheOldCPAsFiringAlerts(t *testing.T) {
+	h := newHarness(t)
+	h.cpa.setCredentials(blockedCred(ProviderClaude, "a", serviceT0.Add(time.Hour)), subscriptionCred(ProviderClaude, "b"))
+	h.tick()
+	h.requireFiring("capacity:claude=warning") // adopted
+	history := h.historyTransitions()
+
+	// The new CPA cannot be polled yet: the old CPA's alert leaves the
+	// current alerts at once, without a transition.
+	other := h.switchedCPA()
+	other.server.Close()
+	h.clock.Advance(time.Minute)
+	h.tick()
+	h.requireFiring()
+	h.requireMessages(0)
+	if got := h.historyTransitions(); strings.Join(got, ",") != strings.Join(history, ",") {
+		t.Fatalf("history = %v, want it unchanged: %v", got, history)
+	}
+	if !h.svc.engine.AdoptionDue(KindCapacity) {
+		t.Fatal("the new CPA's capacity is no longer adopted silently")
+	}
+	h.assertClean()
+}
+
+func TestServiceCancelledTestDoesNotHoldAfterALaterSuccess(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	settings := enabledAlertSettings()
+	cancelledTest := func(age time.Duration) {
+		t.Helper()
+		h.svc.newNotifier = func(appmodel.AlertSettings) Notifier {
+			return notifierFunc(func(context.Context, Message) error {
+				return &TelegramError{StatusCode: http.StatusTooManyRequests, Reason: TelegramErrorCanceled,
+					RetryAfter: 15 * time.Second, RetryAfterAge: age, cause: context.Canceled}
+			})
+		}
+		var sendErr *SendError
+		if err := h.svc.SendTest(ctx); !errors.As(err, &sendErr) {
+			t.Fatalf("SendTest = %v, want a *SendError", err)
+		}
+	}
+
+	// A test got a 30 s retry_after and waits it out; meanwhile another test
+	// to the same chat succeeds.
+	if err := h.svc.SendTest(ctx); err != nil {
+		t.Fatalf("SendTest: %v", err)
+	}
+	// The first test is cancelled 15 s into its wait, 10 s after the
+	// success: its 429 came before the success, so it holds nothing.
+	h.clock.Advance(10 * time.Second)
+	cancelledTest(15 * time.Second)
+	if h.svc.held(h.clock.Now(), settings) {
+		t.Fatal("a cancelled test's 429 that came before a later success held the deliveries")
+	}
+
+	// A 429 that came after the success holds them for what is left.
+	cancelledTest(5 * time.Second)
+	if !h.svc.held(h.clock.Now(), settings) || h.svc.held(h.clock.Now().Add(15*time.Second), settings) {
+		t.Fatal("a 429 after the success was not held for the 15 s left")
+	}
 	h.assertClean()
 }
 

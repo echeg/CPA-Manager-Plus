@@ -219,6 +219,7 @@
   - a hostile body echoing the management key and a raw client key never reaches error text or logs (`assertNoSecrets`).
 - [x] run `cd apps/manager-server && go test ./internal/service/alerting/...` - must pass before task 2
 - ➕ Review: key profiles are hashed with `usage.HashAPIKey` (exported from `usage.hashString`, the collector's own `APIKeyHash`), not `NormalizeOpaqueHashForPersistence`. The latter keeps a 64-char hex key as is, so a client key made with `openssl rand -hex 32` never matched its events and stayed raw in memory. A test feeds the event hash through `usage.NormalizeRaw`.
+- ➕ Review 3: a credentials answer without a `files` list fails the poll, because read as an empty pool it would resolve every down and capacity alert. Review 6: so does a list with an entry that is not an object (`{"files":[null]}`); skipped, the entry would read as a credential that is gone. `{"files":[]}` is still an empty pool. A Codex window shorter than a day is never the weekly one, so the 5-hour window cannot stand in for missing weekly headers. Routing's `supported: false` (Home or a scheduler plugin routes; CPA fork `provider_fallback.go:17-19`) is kept as `RoutingState.Unsupported`. A routing answer without `shared.providers` (CPA always sends them, `routing_profiles.go`) fails the routing poll, so `null` or `{}` keeps the last good profiles.
 
 ### Task 2: Codex plan weights
 - [x] create `alerting/planweight.go`:
@@ -280,6 +281,7 @@
   - text capped at 4096 characters; an injected sleeper for tests.
 - [x] write tests with `httptest`: success with the exact request body; 429 with `retry_after` honoured; 5xx retry then success; 400 no retry; deadline exceeded; `assertNoSecrets` on every error path including a description that echoes the token
 - [x] run `cd apps/manager-server && go test -race ./internal/service/alerting/...` - must pass before task 6
+- ➕ Review 3: a 2xx answer counts as delivered only when it decodes with `ok: true`; anything else is `TelegramErrorInvalidResponse` and is not retried within the send. A 429 that Send cannot wait out reports `TelegramError.RetryAfter`.
 
 ### Task 6: Down detector
 - [x] create `alerting/detect_down.go`:
@@ -309,6 +311,7 @@
   - ➕ above the threshold, emit `capacity:<provider>` with `SeverityNone` and the current N/M so the engine resolve message reads "2 of 7 available" (Task 3 engine: a `SeverityNone` condition resolves a firing key and lends it its data)
 - [x] create `alerting/detect_cpa.go`: from the last successful poll time, `cpa_unreachable` is present after 5 min of failed polls. While polls fail, the service does not apply the poll-based kinds (capacity, forecast) and down's removal-based resolution.
 - ➕ `detect_cpa.go` is a `CPAReachability` tracker (`RecordPoll(now, err)`, `Failing()`, `LastSuccess()`, `LastError()`, `Conditions(now)`); it times the outage from the first failed poll when none succeeded since the start, and keeps only `CPAError` text (anything else becomes "CPA poll failed"). Skipping the poll-based kinds while `Failing()` is wired in the service (Task 10).
+- ➕ Review 3: `CPAReachability.Pause()` is called while alerts are off or no connection is configured; the first failed poll after it times the outage from itself, so paused time does not count.
 - [x] write table tests:
   - 7 credentials with 4 blocked and threshold 1 give nothing; 6 blocked give a warning; 7 blocked give severity critical;
   - disabled credentials are excluded from M; the soonest reset is selected;
@@ -359,6 +362,7 @@
   - the latest episode per provider is kept after it closes and yields a `SeverityNone` condition carrying the count and span, so `Conditions` stays pure and the engine resolves with the final data; a later matching event replaces it with a new episode;
   - a matching event joins an open episode even when it is older than the window (backlog of an ongoing fallback); event times in the future are clamped to now;
   - a provider marked `disabled` in the profile is never a fallback; the target label is the routing `api_credentials` label, else the event label snapshot (empty renders as "API key"); the Claude->Codex leg is labelled "Codex" and needs no routing data.
+- ➕ Review 3: an episode keeps `OpenedAtMS` and reports it as `Condition.Episode`. The engine resolves a firing key whose episode changed before it fires the new one, so an episode that closes and is replaced between two evaluations keeps its end message and count. The replaced episode is kept as `Replaced` and reported as `Condition.Replaced`, so requests that joined it after the last evaluation still count in that end message. While routing is `Unsupported`, no event is a fallback.
 - [x] write table tests:
   - a shared-profile fallback;
   - a key profile with fallback off and the same credential in `mode: api` (not counted);
@@ -404,6 +408,49 @@
   - `Settings`/`SaveSettings` wrap the Task 4 helpers for Task 13; `Status` already uses the Task 13 JSON field names (history newest first; a provider with no result reports `insufficient_data`);
   - `observeEvents` feeds the down and fallback detectors under the detector mutex; Task 11's `HandleUsageEvents` wraps it. `tick(ctx, poll=false)` is ready for Task 11's no-poll wake;
   - an entirely blocked pool also fires `forecast` ("empty now", Task 8 behaviour), so capacity-only tests switch the forecast kind off.
+- ➕ Review 3:
+  - a failed state read at construction is retried at the start of every enabled tick; until it succeeds nothing is evaluated or written, `StopAndWait` included. An unreadable (corrupt) state still starts empty. The retry reads without `stateMu`/`detectorMu`, and the detector events consumed meanwhile are kept (`preReadBuffer`, at most 10,000, oldest dropped past that) and replayed into the restored detectors in consumed order, each with its consume time, since the collector never sends them again (meanwhile intake does not wake `Run`: the next tick retries the read). Merging detectors fed without the saved state lost what the saved state changes about each event (a failure older than the saved newest event, an episode the saved one continues);
+  - nothing is sent when the pending write of the round failed, and each ack is saved before the next send, so a crash repeats at most one message as documented;
+  - a settings save bumps a generation counter that stops a round before it evaluates (so an in-flight poll cannot queue under old thresholds) and a send round before its next message, and wakes `Run` for a polling round;
+  - saving alerts or a kind off drops the queue it covers and marks its kinds for silent adoption at once (`PendingAlertsDisabledError`, `PendingKindDisabledError`). The adoption marks live in the persisted engine state (`State.Adopt`), so an off/on between two rounds, or with a restart in between, still adopts silently instead of sending the old queue;
+  - a kind turned off drops its pending entries (`PendingKindDisabledError`), and a CPA base URL change drops all of them (`PendingCPAChangedError`);
+  - a Telegram `retry_after` longer than the send deadline holds deliveries to the same bot token and chat until it passes (`sendHolds`, one per bot and chat, so a test to another chat neither ends nor replaces it; a successful test send to the same bot and chat clears it, and a send round stops before its next message once one starts). A settings save's state write is cancelled once `StopAndWait` starts, so it never holds `stateMu` past the stop deadline. The hold is not persisted: after a restart the first send gets a fresh `retry_after`;
+  - `Status.Firing` is a `StatusFiring` list, so the episode stays out of the public status.
+- ➕ Review 4:
+  - a fallback episode replaced before an evaluation passes the episode that evaluation saw on as `Replaced`, so two replacements between evaluations still resolve the firing episode with its final count; `FallbackDetector.Conditions` reports `Replaced` once;
+  - the state records the settings revision it reflects (`State.SettingsRevision`); a state read at start that is older than the settings missed a save whose write failed (or that came before the state was read), so its queue is dropped (`PendingSettingsUnsavedError`) and every kind adopts silently. The state is installed only with a known settings revision, under `settingsMu` on a retried read;
+  - a settings save installs the event-fed detectors' settings at once (a round that loaded older ones leaves them alone);
+  - an entry dropped from the queue while it was being sent is marked delivered when Telegram accepts it.
+- ➕ Review 5:
+  - each event kept before the state read records the fallback quiet window in force when it was consumed, and the replay uses it; an event consumed while no settings were known (the settings read at start failed and nothing installed them yet) uses the window of the settings the state was read with. API-key events are not kept: the replay always runs before the first routing poll, so the fallback detector ignores them, and kept they could push a subscription recovery out of the buffer;
+  - a fallback episode that `Conditions` reported ended is marked `Closed` (persisted): a longer quiet window saved later neither re-announces it nor lets a request join it, and the next request opens a new episode;
+  - a 429 wait that the context cut short reports what was left of it as `TelegramError.RetryAfter` (a wait already slept out is not reported), so a cancelled test send still holds the deliveries;
+  - the `retry_after` holds have their own mutex (`holdsMu`). A test send settles its hold without `stateMu`, so it does not wait for a delivery round's state write, and the round checks the hold before every message.
+- ➕ Review 6:
+  - an enabled round installs the settings it loaded for the event-fed detectors before it retries the state read, so the events kept while that read fails record the quiet window in force, not an unknown one a later save would stand in for;
+  - the detectors track the CPA their state belongs to (`detectorBaseURL`); events the collector consumed from another CPA (`HandleUsageEvents` passes the collector's `CPAUpstreamURL`, normalised like the resolver's) are observed and also kept (`otherCPA`) until the next round resolves the connection. A round that switches to their CPA replays them into the reset detectors, so a new CPA's failures consumed before that round, or before a late state read, are not lost; events of any other CPA are dropped. The kept events go only as far as that round;
+  - a delivery settles its `retry_after` hold right after Telegram answers, before `stateMu`, and each hold records when its Telegram result came back: a hold change applied after a newer one of the same bot and chat (a test send's success) is ignored.
+- ➕ Review 7:
+  - events of another CPA than `detectorBaseURL` are kept in `otherCPA` *instead of* observed (Review 6 observed them too): a late batch of the old CPA that arrives after the switch would otherwise open a fallback episode or count failures on the new one. The state-read replay also leaves them out of the restored detectors. With no known CPA yet (a fresh installation before its first enabled round) every event is the detectors' own and nothing is kept, so a default-disabled installation buffers nothing;
+  - every consumed batch gets an intake sequence number, and a round reads it before resolving the connection. When the round records the connection it replays the kept events of that CPA (after the reset on a switch) and keeps those of another CPA consumed after its read, for the next round: the collector may have switched to a new CPA after this round resolved the old one. Older ones are dropped, so the buffer lives until the next enabled round at most (or, while alerts are off or unconfigured, until one, bounded at 10,000 events);
+  - a credentials answer with an entry without `auth_index` fails the poll: CPA lists the auth files on disk (no `auth_index`, `account_type` or state) while its auth manager is unavailable, and read as the pool it would prune firing down credentials and resolve capacity alerts. The failed poll counts towards `cpa_unreachable`, since CPA cannot serve requests then;
+  - a 429 wait that the context cut short also reports how long before the return Telegram answered (`TelegramError.RetryAfterAge`); the hold is ordered by that answer, so a test that succeeded during the wait is not overridden by the cancelled one.
+- ➕ Review 8:
+  - with no known CPA yet, the detectors take the CPA of the first events observed (after a state retry, that of the newest kept event) as theirs, instead of treating every event as their own: a fresh installation whose collector consumed from one CPA while alerts were off resets the detectors when its first enabled round resolves another. This replaces Review 7's "nothing is kept" for that case; a single-CPA installation still keeps nothing;
+  - the engine saves the detectors' CPA with their state (`syncDetectorStateLocked` sets both), and the switch copies the reset detectors into the engine at once, so a settings save during the switching round's poll cannot write the old CPA's detector state under the new URL;
+  - the events kept from another CPA are saved with the detector state (`State.Detectors["other_cpa"]`), so an orderly stop before the switching round keeps the new CPA's failures. Restored, they carry intake sequence 0, so a first round that resolves another CPA drops them;
+  - the switch drops the old CPA's firing keys silently, keeping history and the adoption marks: the forecast may not be valid for an hour, and the old forecast must not stay under current alerts meanwhile;
+  - a `retry_after` record of another bot or chat, including a success, is dropped only once no older result of it can still be applied (twice the send deadline), so a later result for another chat cannot let a stale 429 hold the first one again;
+  - not changed: CPA answering an empty disk-only list. The disk list is served only while CPA's management handler has no auth manager, which the CPA server built by `sdk/cliproxy` always has, and an empty auth directory then means CPA has no credentials at all.
+- ➕ Review 9:
+  - a send round also stops before its next message once the CPA connection no longer resolves to the base URL the round evaluated (resolved again before every message), and wakes `Run`: the next round drops the old CPA's queue (`PendingCPAChangedError`) instead of this one sending it;
+  - a round that settles kept events of another CPA copies what is left of them into the engine at once, so a settings save during its poll cannot write back events it dropped;
+  - `StopAndWait` retries a state read that failed so far before its final write (`loadStateBeforeStop`), so the events kept since the start are replayed and saved instead of lost; it waits for a settings save holding `settingsMu` only until its deadline;
+  - shutdown stops the collector and waits for the batch it was processing (`collector.Manager.StopAndWait`, `stopCollectorWorker`, 5 s at most) before alerting's final write: a batch stored after that write would never reach the alerts.
+- ➕ Review 10:
+  - a send round resolves the CPA connection before it checks the settings generation and the `retry_after` hold: the lookup may wait on the store, and a save or a hold that comes meanwhile still stops the message instead of it going to the old chat;
+  - `collector.Manager.StopAndWait` fences later starts: a manager-config or setup save while the HTTP server still serves during shutdown starts no collector that could store a batch after alerting's final write;
+  - `StopAndWait` returns the error of a state read that still failed, or the deadline when it gave up waiting for a settings save, when events were kept since the start: the final write is skipped then and they are lost. With none kept the saved state is still current, and the stop returns nil.
 - [x] run `npm run manager-server:test` and `cd apps/manager-server && go test -race ./internal/service/alerting/...` - must pass before task 11
 
 ### Task 11: Event intake, run loop and shutdown
@@ -465,7 +512,7 @@
 - ➕ Implemented. Details:
   - `alertsApi.ts` exports `getAlertSettings`, `saveAlertSettings`, `getAlertStatus` and `sendAlertTest` (POST `{}`), `AlertsApiError` (message, status, code) and `ALERTS_ERROR_CODES` / `isAlertsErrorCode`; the test call waits 75 s (`TEST_TIMEOUT_MS`), longer than the server's 60 s Telegram send deadline, so the server's answer wins;
   - the `alerts` locale object sits after `usage_export` and already holds the Task 15 page strings (token set/replace/clear, thresholds, kind toggles and hints, firing/history columns, delivery states); `alertsLocales.test.ts` also checks that `errors`, `kinds`, `severities` and `transitions` name exactly the server values and that the forecast placeholders survive translation;
-  - ⚠️ `npm run lint` failed on a pre-existing `react-hooks/set-state-in-effect` error in `usage-analytics/useUsageAnalytics.ts` (routing keys reset inside the effect). Fixed by keeping the loaded keys tagged with the connection and refresh they answer and deriving `null` otherwise; a new hook test pins the behaviour (keys shown, dropped on refresh, shown again) and passes on both the old and new code.
+  - ⚠️ `npm run lint` failed on a pre-existing `react-hooks/set-state-in-effect` error in `usage-analytics/useUsageAnalytics.ts` (routing keys reset inside the effect). Fixed by keeping the loaded keys tagged with the connection and refresh they answer and deriving `null` otherwise. Review 3: `main` fixed the same lint error with a request object compared by identity, which also refuses an earlier visit's answer after switching back to a server; the hook and its test now match `main` exactly.
 
 ### Task 15: Panel page, route and System link
 - [x] create `apps/web/src/features/system/AlertsPage.tsx` + `.module.scss` (pattern `UsageExportPage.tsx`):
@@ -483,6 +530,7 @@
   - the forecast ETA is formatted locally with the `usage_stats.duration_unit_*` strings (two largest units), because `utils/usage.ts` pulls in the i18n bootstrap;
   - severity pills use their own `severityInfo/Warning/Critical` classes so they do not collide with the `.warning` banner style;
   - the System card uses `IconTriangleAlert` and the same `updates.available` guard as Usage export.
+- ➕ Review 3: kind toggles are edited per kind (`kindEdits`), so after a 409 a toggle that another operator saved meanwhile is shown and kept by the next save.
 
 ### Task 16: Verify acceptance criteria
 - [x] confirm the Task 10 acceptance tests and the Task 13 endpoint tests pass unchanged

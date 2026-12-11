@@ -234,6 +234,81 @@ func TestFallbackDetectorEpisodeCountAndClose(t *testing.T) {
 	}
 }
 
+func TestFallbackDetectorEpisodeReplacedBeforeEvaluationResolvesFirst(t *testing.T) {
+	d := newRoutedFallbackDetector()
+	settings := fallbackSettings()
+	engine := NewEngine(State{})
+
+	d.Observe(fallbackBase, settings, []usage.Event{
+		apiKeyEvent("claude", fallbackClaudeCredential, "", 0),
+		apiKeyEvent("claude", fallbackClaudeCredential, "", 0),
+	})
+	engine.Apply(fallbackBase, KindFallback, d.Conditions(fallbackBase, settings))
+
+	// The quiet window ends and a new request arrives before the next
+	// evaluation: the first episode is replaced unseen.
+	reopened := fallbackBase.Add(15*time.Minute + 30*time.Second)
+	if !d.Observe(reopened, settings, []usage.Event{apiKeyEvent("claude", fallbackClaudeCredential, "", reopened.Sub(fallbackBase))}) {
+		t.Fatal("the event after the quiet window must open a new episode")
+	}
+	got := engine.Apply(reopened, KindFallback, d.Conditions(reopened, settings))
+	requireTransitions(t, got, "fallback:claude/resolved", "fallback:claude/fired")
+	if got[0].Data.RequestCount != 2 || got[1].Data.RequestCount != 1 {
+		t.Fatalf("episode counts = %d then %d, want 2 then 1", got[0].Data.RequestCount, got[1].Data.RequestCount)
+	}
+}
+
+func TestFallbackDetectorTwoReplacementsKeepTheEvaluatedEpisode(t *testing.T) {
+	d := newRoutedFallbackDetector()
+	settings := fallbackSettings()
+	engine := NewEngine(State{})
+	event := func(at time.Time) []usage.Event {
+		return []usage.Event{apiKeyEvent("claude", fallbackClaudeCredential, "", at.Sub(fallbackBase))}
+	}
+
+	d.Observe(fallbackBase, settings, append(event(fallbackBase), event(fallbackBase)...))
+	engine.Apply(fallbackBase, KindFallback, d.Conditions(fallbackBase, settings))
+
+	// Before the next evaluation the episode gains a request and goes quiet,
+	// a second one opens and goes quiet, and a third one opens.
+	joined := fallbackBase.Add(time.Minute)
+	d.Observe(joined, settings, event(joined))
+	second := joined.Add(15*time.Minute + 30*time.Second)
+	if !d.Observe(second, settings, event(second)) {
+		t.Fatal("the event after the quiet window must open a second episode")
+	}
+	third := second.Add(15*time.Minute + 30*time.Second)
+	if !d.Observe(third, settings, event(third)) {
+		t.Fatal("the event after the quiet window must open a third episode")
+	}
+	got := engine.Apply(third, KindFallback, d.Conditions(third, settings))
+	requireTransitions(t, got, "fallback:claude/resolved", "fallback:claude/fired")
+	if got[0].Data.RequestCount != 3 || got[1].Data.RequestCount != 1 {
+		t.Fatalf("episode counts = %d then %d, want 3 then 1", got[0].Data.RequestCount, got[1].Data.RequestCount)
+	}
+
+	// The replaced episode is reported once.
+	if conditions := d.Conditions(third, settings); len(conditions) != 1 || conditions[0].Replaced != nil {
+		t.Fatalf("conditions after the evaluation = %+v", conditions)
+	}
+}
+
+func TestFallbackDetectorUnsupportedRoutingIsNoFallback(t *testing.T) {
+	d := NewFallbackDetector(FallbackState{})
+	routing := fallbackRouting()
+	routing.Unsupported = true // Home or a scheduler plugin routes
+	d.SetRouting(routing)
+	if d.Observe(fallbackBase, fallbackSettings(), []usage.Event{
+		apiKeyEvent("claude", fallbackClaudeCredential, "", 0),
+		claudeOnCodexEvent(0),
+	}) {
+		t.Fatal("traffic while profiles are unsupported must not open a fallback episode")
+	}
+	if got := d.Conditions(fallbackBase, fallbackSettings()); len(got) != 0 {
+		t.Fatalf("conditions = %+v", got)
+	}
+}
+
 func TestFallbackDetectorStaleBacklogDoesNotOpen(t *testing.T) {
 	d := newRoutedFallbackDetector()
 	now := fallbackBase.Add(time.Hour)
@@ -346,5 +421,33 @@ func TestFallbackDetectorStateRoundTripKeepsOpenEpisode(t *testing.T) {
 	}
 	if got := firingFallback(restored.Conditions(later, fallbackSettings()))["fallback:claude"]; got.Data.RequestCount != 3 || got.Data.Target != "Mac mini Claude" {
 		t.Fatalf("restored episode = %+v", got)
+	}
+}
+
+func TestFallbackDetectorClosedEpisodeStaysClosedUnderALongerWindow(t *testing.T) {
+	d := newRoutedFallbackDetector()
+	short := appmodel.AlertSettings{FallbackQuietMinutes: 2}
+	long := fallbackSettings()
+	engine := NewEngine(State{})
+	event := func(at time.Time) []usage.Event {
+		return []usage.Event{apiKeyEvent("claude", fallbackClaudeCredential, "", at.Sub(fallbackBase))}
+	}
+
+	d.Observe(fallbackBase, short, event(fallbackBase))
+	requireTransitions(t, engine.Apply(fallbackBase, KindFallback, d.Conditions(fallbackBase, short)), "fallback:claude/fired")
+	ended := fallbackBase.Add(2 * time.Minute)
+	requireTransitions(t, engine.Apply(ended, KindFallback, d.Conditions(ended, short)), "fallback:claude/resolved")
+
+	// The window grows to 15 minutes: the resolved episode is not announced
+	// again, and a new request opens a new episode instead of joining it.
+	later := fallbackBase.Add(3 * time.Minute)
+	requireTransitions(t, engine.Apply(later, KindFallback, d.Conditions(later, long)))
+	if !d.Observe(later, long, event(later)) {
+		t.Fatal("a request after the reported end joined the closed episode")
+	}
+	got := engine.Apply(later, KindFallback, d.Conditions(later, long))
+	requireTransitions(t, got, "fallback:claude/fired")
+	if got[0].Data.RequestCount != 1 || got[0].Data.StartedAtMS != later.UnixMilli() {
+		t.Fatalf("new episode = %+v", got[0].Data)
 	}
 }

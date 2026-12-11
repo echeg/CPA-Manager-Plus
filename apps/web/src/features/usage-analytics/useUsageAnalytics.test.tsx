@@ -15,7 +15,11 @@ import type {
   MonitoringAnalyticsRequest,
   MonitoringAnalyticsResponse,
 } from '@/services/api/usageService';
-import type { ApiCredentials } from '@/features/personal-quota-support/services/api/routingProfiles';
+import {
+  routingProfilesApi,
+  type RoutingProfilesState,
+} from '@/features/personal-quota-support/services/api/routingProfiles';
+import { useAuthStore } from '@/stores/useAuthStore';
 import { useUsageAnalytics } from './useUsageAnalytics';
 
 vi.mock('@/features/monitoring/hooks/useMonitoringAnalytics', () => ({
@@ -34,26 +38,19 @@ vi.mock('@/features/monitoring/services/monitoringMetaService', () => ({
   loadMonitoringMetaPayload: monitoringMetaMocks.load,
 }));
 
-const routingProfilesMocks = vi.hoisted(() => ({
-  get: vi.fn(),
-  // Without a connection the hook never asks for the routing profiles.
-  auth: { apiBase: null as string | null, managementKey: null as string | null },
-}));
-
-vi.mock('@/stores/useAuthStore', () => ({
-  useAuthStore: Object.assign(
-    (selector: (state: typeof routingProfilesMocks.auth) => unknown) =>
-      selector(routingProfilesMocks.auth),
-    { getState: () => routingProfilesMocks.auth }
-  ),
-}));
-
-vi.mock('@/features/personal-quota-support/services/api/routingProfiles', () => ({
-  routingProfilesApi: { get: routingProfilesMocks.get },
-}));
-
 vi.mock('@/stores', () => ({
   useConfigStore: (selector: (state: { config: null }) => unknown) => selector({ config: null }),
+}));
+
+// The auth store persists through this storage; the test environment has no
+// localStorage.
+vi.mock('@/services/storage/secureStorage', () => ({
+  obfuscatedStorage: {
+    getItem: vi.fn(() => null),
+    setItem: vi.fn(),
+    removeItem: vi.fn(),
+    clear: vi.fn(),
+  },
 }));
 
 const useMonitoringAnalyticsMock = vi.mocked(useMonitoringAnalytics);
@@ -380,13 +377,11 @@ describe('useUsageAnalytics request orchestration', () => {
     });
     useMonitoringAnalyticsMock.mockReset();
     useMonitoringAnalyticsMock.mockImplementation(resultFor);
-    routingProfilesMocks.get.mockReset().mockRejectedValue(new Error('not configured'));
   });
 
   afterEach(() => {
     renderer?.unmount();
     renderer = null;
-    routingProfilesMocks.auth = { apiBase: null, managementKey: null };
   });
 
   const renderHook = async (initialEntry = '/usage-analytics') => {
@@ -399,48 +394,6 @@ describe('useUsageAnalytics request orchestration', () => {
       await Promise.resolve();
     });
   };
-
-  it('labels API-key credentials from the routing profiles and reloads them on refresh', async () => {
-    const credentials = (label: string): ApiCredentials => ({
-      claude: [
-        { authIndex: 'api-claude-0001', label, baseUrl: 'http://mini.local', disabled: false },
-      ],
-      codex: [],
-    });
-    let answerSecond: (value: { apiCredentials: ApiCredentials }) => void = () => {};
-    routingProfilesMocks.get
-      .mockReset()
-      .mockResolvedValueOnce({ apiCredentials: credentials('Mac mini') })
-      .mockReturnValueOnce(
-        new Promise((resolve) => {
-          answerSecond = resolve;
-        })
-      );
-    routingProfilesMocks.auth = { apiBase: 'http://cpa.local', managementKey: 'management-key' };
-
-    await renderHook();
-    await act(async () => {
-      await Promise.resolve();
-    });
-    const option = (label: string) => ({ value: 'api-claude-0001', label: `${label} · ude-0001` });
-    expect(latestResult?.providerCredentialOptions).toContainEqual(option('Mac mini'));
-
-    // A refresh drops the keys of the previous answer until the new one arrives.
-    await act(async () => {
-      latestResult?.refresh();
-      await Promise.resolve();
-    });
-    expect(routingProfilesMocks.get).toHaveBeenCalledTimes(2);
-    expect(
-      latestResult?.providerCredentialOptions.some((entry) => entry.value === 'api-claude-0001')
-    ).toBe(false);
-
-    await act(async () => {
-      answerSecond({ apiCredentials: credentials('Mac mini 2') });
-      await Promise.resolve();
-    });
-    expect(latestResult?.providerCredentialOptions).toContainEqual(option('Mac mini 2'));
-  });
 
   it('uses a tab-scoped main request and a tab-independent selector request', async () => {
     await renderHook();
@@ -689,6 +642,72 @@ describe('useUsageAnalytics request orchestration', () => {
     });
     expect(mainRefresh).toHaveBeenCalledTimes(1);
     expect(selectorRefresh).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows routing key labels only for the server, key and refresh they answer', async () => {
+    const initialAuth = useAuthStore.getState();
+    const answers: Array<(state: RoutingProfilesState) => void> = [];
+    const get = vi
+      .spyOn(routingProfilesApi, 'get')
+      .mockImplementation(() => new Promise((resolve) => answers.push(resolve)));
+    const answer = async (index: number, label: string) => {
+      await act(async () => {
+        answers[index]({
+          apiCredentials: {
+            claude: [{ authIndex: 'routing-index', label, baseUrl: '', disabled: false }],
+            codex: [],
+          },
+        } as unknown as RoutingProfilesState);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+    };
+    const routingLabel = () =>
+      latestResult?.providerCredentialOptions.find((option) => option.value === 'routing-index')
+        ?.label;
+    try {
+      useAuthStore.setState({ apiBase: 'https://cpa-a.example', managementKey: 'key-a' });
+      await renderHook();
+      expect(get).toHaveBeenCalledTimes(1);
+
+      // A late answer for the previous server adds no labels.
+      await act(async () => {
+        useAuthStore.setState({ apiBase: 'https://cpa-b.example' });
+      });
+      expect(get).toHaveBeenCalledTimes(2);
+      await answer(0, 'Server A');
+      expect(routingLabel()).toBeUndefined();
+      await answer(1, 'Server B');
+      expect(routingLabel()).toMatch(/^Server B · /);
+
+      // A refresh hides the labels until its own answer arrives.
+      await act(async () => {
+        latestResult?.refresh();
+      });
+      expect(get).toHaveBeenCalledTimes(3);
+      expect(routingLabel()).toBeUndefined();
+      await answer(2, 'Server B renamed');
+      expect(routingLabel()).toMatch(/^Server B renamed · /);
+
+      // Returning to a server before the other one answers does not reuse
+      // the answer of the earlier visit: it waits for its own.
+      await act(async () => {
+        useAuthStore.setState({ apiBase: 'https://cpa-a.example' });
+      });
+      expect(get).toHaveBeenCalledTimes(4);
+      await act(async () => {
+        useAuthStore.setState({ apiBase: 'https://cpa-b.example' });
+      });
+      expect(get).toHaveBeenCalledTimes(5);
+      expect(routingLabel()).toBeUndefined();
+      await answer(3, 'Server A');
+      expect(routingLabel()).toBeUndefined();
+      await answer(4, 'Server B again');
+      expect(routingLabel()).toMatch(/^Server B again · /);
+    } finally {
+      get.mockRestore();
+      useAuthStore.setState(initialAuth, true);
+    }
   });
 
   it('loads only the selected credential timeline after the credential ranking', async () => {

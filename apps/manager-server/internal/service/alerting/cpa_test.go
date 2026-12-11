@@ -220,10 +220,33 @@ func TestParseCodexWeeklyEdgeCases(t *testing.T) {
 				"x-codex-primary-used-percent":     "30",
 				"x-codex-primary-window-minutes":   "+Inf",
 				"x-codex-secondary-used-percent":   "60",
-				"x-codex-secondary-window-minutes": "300",
+				"x-codex-secondary-window-minutes": "10080",
 			},
 			known: true,
 			used:  60,
+		},
+		{
+			// The weekly headers are invalid: the 5-hour window must not
+			// stand in for them.
+			name: "five-hour window alone is not weekly",
+			signals: map[string]string{
+				"x-codex-primary-used-percent":        "95",
+				"x-codex-primary-window-minutes":      "300",
+				"x-codex-primary-reset-after-seconds": "600",
+				"x-codex-secondary-used-percent":      "oops",
+				"x-codex-secondary-window-minutes":    "10080",
+			},
+		},
+		{
+			name: "monthly window kept",
+			signals: map[string]string{
+				"x-codex-primary-used-percent":     "20",
+				"x-codex-primary-window-minutes":   "300",
+				"x-codex-secondary-used-percent":   "40",
+				"x-codex-secondary-window-minutes": "43200",
+			},
+			known: true,
+			used:  40,
 		},
 	}
 	for _, tc := range cases {
@@ -296,6 +319,60 @@ func TestFetchRoutingParsesProfiles(t *testing.T) {
 	}
 
 	assertNoSecrets(t, []string{fmt.Sprintf("%+v", routing), fmt.Sprintf("%#v", routing)}, testRawClientKey)
+}
+
+func TestParseRoutingSupportedFlag(t *testing.T) {
+	for _, tc := range []struct {
+		body        string
+		unsupported bool
+	}{
+		{`{"shared":{"providers":{}}}`, false},
+		{`{"supported":true,"shared":{"providers":{}}}`, false},
+		{`{"supported":false,"shared":{"providers":{}}}`, true},
+	} {
+		routing, err := parseRouting([]byte(tc.body))
+		if err != nil || routing.Unsupported != tc.unsupported {
+			t.Fatalf("parseRouting(%s) = unsupported %v, %v; want %v", tc.body, routing.Unsupported, err, tc.unsupported)
+		}
+	}
+}
+
+func TestParseRoutingRequiresSharedProviders(t *testing.T) {
+	// A 200 without the shared providers must fail the routing poll, so the
+	// last good profiles stay in use instead of empty ones.
+	for _, body := range []string{`null`, `{}`, `{"shared":null}`, `{"shared":{}}`, `{"shared":{"providers":null}}`, `{"keys":[]}`} {
+		if _, err := parseRouting([]byte(body)); err == nil {
+			t.Errorf("parseRouting(%s) succeeded; an answer without the shared providers must fail", body)
+		}
+	}
+}
+
+func TestParseCredentialsRequiresFilesList(t *testing.T) {
+	for _, body := range []string{`{}`, `null`, `{"files":null}`, `{"error":"not here"}`} {
+		if _, err := parseCredentials([]byte(body)); err == nil {
+			t.Errorf("parseCredentials(%s) succeeded; an answer without the files list must fail", body)
+		}
+	}
+	// A malformed entry fails the poll too: skipped, it would read as a
+	// credential that is gone and resolve its alerts.
+	for _, body := range []string{`{"files":[null]}`, `{"files":[1]}`, `{"files":["x"]}`, `{"files":[{"auth_index":"0"},null]}`} {
+		if _, err := parseCredentials([]byte(body)); err == nil {
+			t.Errorf("parseCredentials(%s) succeeded; a malformed files entry must fail", body)
+		}
+	}
+	// So does CPA's disk listing, sent while its auth manager is unavailable:
+	// its entries have no auth_index, so it says nothing about the pool.
+	disk := `{"observed_at":"2026-12-11T10:00:00Z","files":[{"name":"claude-a.json","size":512,` +
+		`"modtime":"2026-12-10T08:00:00Z","cooldowns":null,"type":"claude","email":"a@example.com","quota_reserve_active":false}]}`
+	for _, body := range []string{disk, `{"files":[{"auth_index":"0"},{"name":"b.json"}]}`, `{"files":[{"auth_index":null}]}`} {
+		if _, err := parseCredentials([]byte(body)); err == nil {
+			t.Errorf("parseCredentials(%s) succeeded; an entry without auth_index must fail", body)
+		}
+	}
+	credentials, err := parseCredentials([]byte(`{"files":[]}`))
+	if err != nil || len(credentials) != 0 {
+		t.Fatalf("an empty pool = %+v, %v", credentials, err)
+	}
 }
 
 func TestRoutingProfileForKeyHash(t *testing.T) {

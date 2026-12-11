@@ -49,6 +49,19 @@ const (
 	// PendingSupersededError is recorded for the entries dropped because
 	// alerts were turned off and on again.
 	PendingSupersededError = "superseded: alerts were re-enabled"
+	// PendingAlertsDisabledError is recorded for the entries dropped because
+	// alerts were turned off in the settings.
+	PendingAlertsDisabledError = "dropped: alerts were turned off"
+	// PendingCPAChangedError is recorded for the entries dropped because the
+	// CPA connection changed: they describe the previous CPA.
+	PendingCPAChangedError = "superseded: the CPA connection changed"
+	// PendingKindDisabledError is recorded for the entries dropped because
+	// their alert kind was turned off.
+	PendingKindDisabledError = "dropped: the alert kind was turned off"
+	// PendingSettingsUnsavedError is recorded for the entries dropped
+	// because a settings change of the previous run never reached the saved
+	// state: it may have turned alerts or a kind off and on again.
+	PendingSettingsUnsavedError = "superseded: a settings change was not saved with the alert state"
 )
 
 // AlertData is the payload of a condition. It is a flat, comparable struct so
@@ -96,6 +109,20 @@ type Condition struct {
 	Kind     string    `json:"kind"`
 	Severity string    `json:"severity"`
 	Data     AlertData `json:"data"`
+	// Episode identifies one occurrence of the key; zero for kinds without
+	// episodes. A firing key observed with another episode ended between two
+	// evaluations and started again, so it resolves and fires anew.
+	Episode int64 `json:"episode,omitempty"`
+	// Replaced is the final data of the episode this one replaced, when the
+	// detector kept it. A key still firing with that episode resolves with
+	// it rather than with the data of its last evaluation.
+	Replaced *EpisodeEnd `json:"replaced,omitempty"`
+}
+
+// EpisodeEnd is the final data of an ended episode.
+type EpisodeEnd struct {
+	Episode int64     `json:"episode"`
+	Data    AlertData `json:"data"`
 }
 
 // Transition is a change of a condition that is worth a message.
@@ -119,6 +146,8 @@ type FiringCondition struct {
 	Severity  string    `json:"severity"`
 	FiredAtMS int64     `json:"fired_at_ms"`
 	Data      AlertData `json:"data"`
+	// Episode is the Condition.Episode the key fired with.
+	Episode int64 `json:"episode,omitempty"`
 }
 
 // PendingTransition is a transition queued for delivery. It is persisted
@@ -153,12 +182,21 @@ type State struct {
 	History    []HistoryEntry      `json:"history"`
 	NextID     int64               `json:"next_id"`
 	// Detectors holds opaque per-detector state ("down", "fallback"), each
-	// serialised by its detector.
+	// serialised by its detector, and the events kept from another CPA
+	// ("other_cpa"). It belongs to the CPA at CPABaseURL; both are set
+	// together.
 	Detectors map[string]json.RawMessage `json:"detectors,omitempty"`
+	// Adopt lists the kinds whose next valid evaluation is adopted silently,
+	// so a restart before that evaluation still adopts them.
+	Adopt []string `json:"adopt,omitempty"`
+	// SettingsRevision is the newest settings revision whose changes this
+	// state reflects. A saved state older than the stored settings missed a
+	// save that may have dropped its queue.
+	SettingsRevision int64 `json:"settings_revision,omitempty"`
 }
 
 // Engine deduplicates conditions and turns them into transitions. It is not
-// safe for concurrent use: the service runs it on one goroutine.
+// safe for concurrent use: the service guards it with its state mutex.
 type Engine struct {
 	cpaBaseURL string
 	firing     map[string]FiringCondition
@@ -166,7 +204,10 @@ type Engine struct {
 	history    []HistoryEntry
 	nextID     int64
 	detectors  map[string]json.RawMessage
-	dirty      bool
+	adopt      map[string]bool
+	// settingsRevision is State.SettingsRevision.
+	settingsRevision int64
+	dirty            bool
 }
 
 // NewEngine restores an engine from a persisted state. The zero State gives
@@ -177,6 +218,14 @@ func NewEngine(state State) *Engine {
 		firing:     make(map[string]FiringCondition, len(state.Firing)),
 		nextID:     state.NextID,
 		detectors:  make(map[string]json.RawMessage, len(state.Detectors)),
+		adopt:      make(map[string]bool, len(state.Adopt)),
+
+		settingsRevision: state.SettingsRevision,
+	}
+	for _, kind := range state.Adopt {
+		if kind != "" {
+			e.adopt[kind] = true
+		}
 	}
 	for _, f := range state.Firing {
 		if f.Key == "" || f.Severity == SeverityNone {
@@ -210,6 +259,9 @@ func NewEngine(state State) *Engine {
 // produced on this tick and returns the transitions in key order:
 //   - a new key with a severity fires;
 //   - a firing key that is missing, or present with SeverityNone, resolves;
+//   - a firing key observed with another episode resolves with the final
+//     data of its episode (Condition.Replaced) or else its last data, and
+//     fires again with the new one;
 //   - a severity change on a firing key escalates or de-escalates;
 //   - an unchanged key gives nothing (its data is refreshed silently).
 //
@@ -229,7 +281,7 @@ func (e *Engine) Apply(now time.Time, kind string, conditions []Condition) []Tra
 		}
 		data := current.Data
 		if ok {
-			data = cond.Data
+			data = endData(current, cond)
 		}
 		delete(e.firing, key)
 		e.dirty = true
@@ -251,8 +303,17 @@ func (e *Engine) Apply(now time.Time, kind string, conditions []Condition) []Tra
 			continue
 		}
 		current, firing := e.firing[key]
+		if firing && current.Episode != cond.Episode {
+			// The previous episode ended unobserved: close it before the
+			// new one fires, so neither its end nor its counts are lost.
+			transitions = append(transitions, Transition{
+				Key: key, Kind: kind, Type: TransitionResolved, Severity: current.Severity, PreviousSeverity: current.Severity,
+				AtMS: nowMS, FiredAtMS: current.FiredAtMS, Data: endData(current, cond),
+			})
+			firing = false
+		}
 		if !firing {
-			e.firing[key] = FiringCondition{Key: key, Kind: kind, Severity: cond.Severity, FiredAtMS: nowMS, Data: cond.Data}
+			e.firing[key] = FiringCondition{Key: key, Kind: kind, Severity: cond.Severity, FiredAtMS: nowMS, Data: cond.Data, Episode: cond.Episode}
 			e.dirty = true
 			transitions = append(transitions, Transition{
 				Key: key, Kind: kind, Type: TransitionFired, Severity: cond.Severity,
@@ -307,8 +368,8 @@ func (e *Engine) AdoptSilently(now time.Time, kind string, conditions []Conditio
 		if cond.Severity == SeverityNone {
 			continue
 		}
-		next := FiringCondition{Key: key, Kind: kind, Severity: cond.Severity, FiredAtMS: nowMS, Data: cond.Data}
-		if current, ok := e.firing[key]; ok {
+		next := FiringCondition{Key: key, Kind: kind, Severity: cond.Severity, FiredAtMS: nowMS, Data: cond.Data, Episode: cond.Episode}
+		if current, ok := e.firing[key]; ok && current.Episode == cond.Episode {
 			next.FiredAtMS = current.FiredAtMS
 			if current == next {
 				continue
@@ -317,6 +378,44 @@ func (e *Engine) AdoptSilently(now time.Time, kind string, conditions []Conditio
 		e.firing[key] = next
 		e.dirty = true
 	}
+}
+
+// MarkForAdoption marks kinds so their next valid evaluation is adopted
+// silently. The marks are persisted with the state.
+func (e *Engine) MarkForAdoption(kinds ...string) {
+	for _, kind := range kinds {
+		if kind == "" || e.adopt[kind] {
+			continue
+		}
+		e.adopt[kind] = true
+		e.dirty = true
+	}
+}
+
+// AdoptionDue reports whether the next valid evaluation of kind is adopted
+// silently.
+func (e *Engine) AdoptionDue(kind string) bool { return e.adopt[kind] }
+
+// ClearAdoption removes the adoption mark of kind once it was adopted.
+func (e *Engine) ClearAdoption(kind string) {
+	if !e.adopt[kind] {
+		return
+	}
+	delete(e.adopt, kind)
+	e.dirty = true
+}
+
+// SettingsRevision is the newest settings revision the state reflects.
+func (e *Engine) SettingsRevision() int64 { return e.settingsRevision }
+
+// SetSettingsRevision records the newest settings revision the state
+// reflects.
+func (e *Engine) SetSettingsRevision(revision int64) {
+	if e.settingsRevision == revision {
+		return
+	}
+	e.settingsRevision = revision
+	e.dirty = true
 }
 
 // Pending returns the queued transitions, oldest first.
@@ -328,19 +427,23 @@ func (e *Engine) Pending() []PendingTransition {
 func (e *Engine) PendingCount() int { return len(e.pending) }
 
 // MarkSent removes a delivered transition from the queue and records the
-// success in history. Unknown ids are ignored.
+// success in history. A transition dropped from the queue while it was being
+// sent (SupersedePending, the queue cap) was still delivered, so its history
+// entry is marked sent too. Unknown ids are ignored.
 func (e *Engine) MarkSent(id int64) {
-	index := e.pendingIndex(id)
-	if index < 0 {
-		return
+	if index := e.pendingIndex(id); index >= 0 {
+		e.pending = append(e.pending[:index], e.pending[index+1:]...)
+		e.dirty = true
 	}
-	e.pending = append(e.pending[:index], e.pending[index+1:]...)
 	e.updateHistory(id, func(h *HistoryEntry) {
+		if h.Sent && !h.Failed && h.SendError == "" {
+			return
+		}
 		h.Sent = true
 		h.Failed = false
 		h.SendError = ""
+		e.dirty = true
 	})
-	e.dirty = true
 }
 
 // MarkFailed records a failed delivery attempt; the transition stays queued.
@@ -357,14 +460,21 @@ func (e *Engine) MarkFailed(id int64, sendError string) {
 	e.dirty = true
 }
 
-// SupersedePending drops every queued transition and marks it failed in
-// history with PendingSupersededError. The service calls it when alerts are
-// enabled again: what was queued before describes a state that the silent
-// adoption has replaced. It returns the number of dropped entries.
-func (e *Engine) SupersedePending() int {
-	n := len(e.pending)
-	for len(e.pending) > 0 {
-		e.dropPending(0, PendingSupersededError)
+// SupersedePending drops the queued transitions of kind, or every queued
+// transition when kind is empty, and marks them failed in history with
+// reason. The service calls it when what was queued no longer describes the
+// state: alerts were enabled again or the CPA connection changed (both
+// adopted silently), or the kind was turned off. It returns the number of
+// dropped entries.
+func (e *Engine) SupersedePending(kind string, reason string) int {
+	n := 0
+	for i := 0; i < len(e.pending); {
+		if kind != "" && e.pending[i].Transition.Kind != kind {
+			i++
+			continue
+		}
+		e.dropPending(i, reason)
+		n++
 	}
 	return n
 }
@@ -436,6 +546,15 @@ func (e *Engine) SetDetectorState(name string, value any) error {
 	return nil
 }
 
+// ClearDetectorState removes the state stored under name.
+func (e *Engine) ClearDetectorState(name string) {
+	if _, ok := e.detectors[name]; !ok {
+		return
+	}
+	delete(e.detectors, name)
+	e.dirty = true
+}
+
 // DetectorState decodes the state stored under name into target; target is
 // left untouched when there is none.
 func (e *Engine) DetectorState(name string, target any) error {
@@ -473,7 +592,24 @@ func (e *Engine) Snapshot() State {
 			state.Detectors[name] = append(json.RawMessage(nil), raw...)
 		}
 	}
+	if len(e.adopt) > 0 {
+		state.Adopt = sortedKeys(e.adopt)
+	}
+	state.SettingsRevision = e.settingsRevision
 	return state
+}
+
+// endData is the data a firing key resolves with when cond was observed for
+// it: cond's own for the same episode, else the final data of the replaced
+// episode the key fired with, else the data of the key's last evaluation.
+func endData(current FiringCondition, cond Condition) AlertData {
+	if cond.Episode == current.Episode {
+		return cond.Data
+	}
+	if cond.Replaced != nil && cond.Replaced.Episode == current.Episode {
+		return cond.Replaced.Data
+	}
+	return current.Data
 }
 
 func (e *Engine) enqueue(nowMS int64, t Transition) {

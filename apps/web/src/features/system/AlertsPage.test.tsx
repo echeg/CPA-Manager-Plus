@@ -368,6 +368,29 @@ describe('AlertsPage', () => {
     });
   });
 
+  it('keeps a kind toggle another operator saved meanwhile after a conflict', async () => {
+    mocks.saveSettings.mockRejectedValue(
+      new AlertsApiError('settings changed', 409, 'settings_changed')
+    );
+    await renderPage();
+    await toggle('alerts.kinds.down', false);
+    // Meanwhile another operator turned the capacity alerts off.
+    const theirs = settings().kinds;
+    mocks.getSettings.mockResolvedValue(
+      settings({ kinds: { ...theirs, capacity: false }, revision: 5 })
+    );
+    await submit();
+    expect(checkbox('alerts.kinds.down').props.checked).toBe(false);
+    expect(checkbox('alerts.kinds.capacity').props.checked).toBe(false);
+
+    mocks.saveSettings.mockResolvedValue(settings({ revision: 6 }));
+    await submit();
+    expect(mocks.saveSettings.mock.calls[1][2]).toMatchObject({
+      revision: 5,
+      kinds: { down: false, capacity: false, forecast: true, fallback: true, cpa_unreachable: true },
+    });
+  });
+
   it('keeps a save when a settings read started before it answers after it', async () => {
     await renderPage();
     const stale = deferred<AlertSettings>();

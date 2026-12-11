@@ -43,6 +43,9 @@ const (
 	TelegramErrorRejected = "rejected"
 	TelegramErrorDeadline = "deadline exceeded"
 	TelegramErrorCanceled = "canceled"
+	// TelegramErrorInvalidResponse is a 2xx answer that is not a Bot API
+	// response with ok true: a proxy page, an empty or truncated body.
+	TelegramErrorInvalidResponse = "invalid response"
 )
 
 // Configuration errors returned before any request is made.
@@ -64,7 +67,15 @@ type TelegramError struct {
 	Description string
 	Reason      string
 	Attempts    int
-	cause       error
+	// RetryAfter is the part of a 429's wait that Send could not wait out:
+	// all of it when it would outlast the deadline, what was left of it when
+	// the context ended the send.
+	RetryAfter time.Duration
+	// RetryAfterAge is how long before Send returned Telegram answered that
+	// 429: the time the context ended the wait, zero when Send returned at
+	// once. A hold is ordered by Telegram's answer, not by the return.
+	RetryAfterAge time.Duration
+	cause         error
 }
 
 func (e *TelegramError) Error() string {
@@ -85,8 +96,11 @@ func (e *TelegramError) Error() string {
 		}
 	case e.StatusCode > 0:
 		fmt.Fprintf(&b, "HTTP %d", e.StatusCode)
-		if e.Description != "" {
+		switch {
+		case e.Description != "":
 			b.WriteString(": " + e.Description)
+		case e.Reason == TelegramErrorInvalidResponse:
+			b.WriteString(": " + e.Reason)
 		}
 	default:
 		b.WriteString(e.Reason)
@@ -195,7 +209,7 @@ func (n *TelegramNotifier) Send(ctx context.Context, msg Message) error {
 		}
 		attemptErr.Attempts = attempt
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return contextFailure(ctxErr, last, attemptErr, attempt)
+			return contextFailure(ctxErr, last, attemptErr, attempt, attemptErr.RetryAfter)
 		}
 		last = attemptErr
 		if !retry || attempt >= TelegramMaxAttempts {
@@ -209,8 +223,14 @@ func (n *TelegramNotifier) Send(ctx context.Context, msg Message) error {
 			// Waiting would outlast the deadline: fail now with what we know.
 			return last
 		}
+		slept := time.Now()
 		if err := n.sleep(ctx, wait); err != nil {
-			return contextFailure(err, last, nil, attempt)
+			age := time.Since(slept)
+			failure := contextFailure(err, last, nil, attempt, max(last.RetryAfter-age, 0))
+			if failure.RetryAfter > 0 {
+				failure.RetryAfterAge = age
+			}
+			return failure
 		}
 	}
 }
@@ -249,7 +269,12 @@ func (n *TelegramNotifier) attempt(ctx context.Context, body []byte) (time.Durat
 
 	switch {
 	case res.StatusCode >= 200 && res.StatusCode < 300:
-		if decoded && parsed.OK != nil && !*parsed.OK {
+		switch {
+		case !decoded || parsed.OK == nil:
+			// Only a Bot API answer proves delivery. Not retried at once: the
+			// message may have gone out; the next round retries it.
+			return 0, false, &TelegramError{StatusCode: res.StatusCode, Reason: TelegramErrorInvalidResponse}
+		case !*parsed.OK:
 			return 0, false, &TelegramError{StatusCode: res.StatusCode, Reason: TelegramErrorRejected, Description: description}
 		}
 		return 0, false, nil
@@ -258,7 +283,7 @@ func (n *TelegramNotifier) attempt(ctx context.Context, body []byte) (time.Durat
 		if decoded && parsed.Parameters.RetryAfter > 0 {
 			wait = time.Duration(parsed.Parameters.RetryAfter) * time.Second
 		}
-		return wait, true, &TelegramError{StatusCode: res.StatusCode, Reason: TelegramErrorStatus, Description: description}
+		return wait, true, &TelegramError{StatusCode: res.StatusCode, Reason: TelegramErrorStatus, Description: description, RetryAfter: wait}
 	case res.StatusCode >= 500:
 		return 0, true, &TelegramError{StatusCode: res.StatusCode, Reason: TelegramErrorStatus, Description: description}
 	default:
@@ -267,9 +292,10 @@ func (n *TelegramNotifier) attempt(ctx context.Context, body []byte) (time.Durat
 }
 
 // contextFailure reports a Send cut short by its context, keeping the status
-// and description of the last answered attempt.
-func contextFailure(ctxErr error, last, current *TelegramError, attempts int) error {
-	failure := &TelegramError{Reason: TelegramErrorDeadline, cause: context.DeadlineExceeded, Attempts: attempts}
+// and description of the last answered attempt and retryAfter, the part of a
+// 429's wait still to run.
+func contextFailure(ctxErr error, last, current *TelegramError, attempts int, retryAfter time.Duration) *TelegramError {
+	failure := &TelegramError{Reason: TelegramErrorDeadline, cause: context.DeadlineExceeded, Attempts: attempts, RetryAfter: retryAfter}
 	if errors.Is(ctxErr, context.Canceled) {
 		failure.Reason = TelegramErrorCanceled
 		failure.cause = context.Canceled

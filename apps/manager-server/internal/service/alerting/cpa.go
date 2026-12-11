@@ -32,6 +32,10 @@ const (
 
 	claudeWeeklyUtilizationSignal = "anthropic-ratelimit-unified-7d-utilization"
 	claudeWeeklyResetSignal       = "anthropic-ratelimit-unified-7d-reset"
+
+	// minCodexWeeklyWindowMinutes keeps the 5-hour Codex window out of the
+	// weekly forecast when the weekly headers are missing or invalid.
+	minCodexWeeklyWindowMinutes = 24 * 60
 )
 
 // Provider names the alerting package reasons about.
@@ -147,6 +151,10 @@ type APICredential struct {
 
 // RoutingState is the parsed GET /v8/management/routing/profiles response.
 type RoutingState struct {
+	// Unsupported is CPA's "supported": false, sent while Home or a
+	// scheduler plugin routes requests: no profile fallback applies then. A
+	// response without the field counts as supported.
+	Unsupported    bool
 	Shared         RoutingProfile
 	KeyProfiles    []KeyRoutingProfile
 	APICredentials map[string][]APICredential
@@ -265,16 +273,32 @@ func unwrapTransportCause(err error) error {
 
 func parseCredentials(body []byte) ([]CredentialState, error) {
 	var envelope struct {
-		Files []json.RawMessage `json:"files"`
+		Files *[]json.RawMessage `json:"files"`
 	}
 	if err := json.Unmarshal(body, &envelope); err != nil {
 		return nil, errors.New("credentials response is not a JSON object")
 	}
-	credentials := make([]CredentialState, 0, len(envelope.Files))
-	for _, raw := range envelope.Files {
+	// Without the list the answer says nothing about the credentials; read
+	// as an empty pool it would resolve every down and capacity alert.
+	if envelope.Files == nil {
+		return nil, errors.New("credentials response has no files list")
+	}
+	credentials := make([]CredentialState, 0, len(*envelope.Files))
+	for _, raw := range *envelope.Files {
+		// An entry that is not an object says nothing about its credential;
+		// skipped, the poll would prune it from the down state and the
+		// capacity count as if it were gone.
 		var entry map[string]any
 		if err := json.Unmarshal(raw, &entry); err != nil || entry == nil {
-			continue
+			return nil, errors.New("credentials response has a malformed files entry")
+		}
+		// CPA's auth manager lists every credential with its auth_index.
+		// While the manager is unavailable CPA answers 200 with the auth
+		// files on disk instead, without auth_index, account_type or state:
+		// read as the pool, it would match no credential and resolve their
+		// down and capacity alerts.
+		if _, ok := entry["auth_index"].(string); !ok {
+			return nil, errors.New("credentials response has an entry without auth_index")
 		}
 		credentials = append(credentials, parseCredential(entry))
 	}
@@ -330,7 +354,8 @@ func parseClaudeWeekly(signals map[string]string) WeeklyWindow {
 }
 
 // parseCodexWeekly picks the Codex window with the longest window minutes,
-// which is the weekly one, and returns the raw plan type.
+// which is the weekly one, and returns the raw plan type. A window shorter
+// than a day is never taken for it.
 func parseCodexWeekly(signals map[string]string, observedAt time.Time) (WeeklyWindow, string) {
 	if len(signals) == 0 {
 		return WeeklyWindow{}, ""
@@ -349,7 +374,7 @@ func parseCodexWeekly(signals map[string]string, observedAt time.Time) (WeeklyWi
 		if candidate == nil || candidate.UsedPercent == nil || candidate.WindowMinutes == nil {
 			continue
 		}
-		if !isFinite(*candidate.UsedPercent) || !isFinite(*candidate.WindowMinutes) || *candidate.WindowMinutes <= 0 {
+		if !isFinite(*candidate.UsedPercent) || !isFinite(*candidate.WindowMinutes) || *candidate.WindowMinutes < minCodexWeeklyWindowMinutes {
 			continue
 		}
 		if picked == nil || *candidate.WindowMinutes > *picked.WindowMinutes {
@@ -385,8 +410,9 @@ func parseRouting(body []byte) (RoutingState, error) {
 	}
 	// raw holds the client keys only for the duration of this function.
 	var raw struct {
-		Shared rawProfile `json:"shared"`
-		Keys   []struct {
+		Supported *bool       `json:"supported"`
+		Shared    *rawProfile `json:"shared"`
+		Keys      []struct {
 			Key     string     `json:"key"`
 			Profile rawProfile `json:"profile"`
 		} `json:"keys"`
@@ -394,6 +420,12 @@ func parseRouting(body []byte) (RoutingState, error) {
 	}
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return RoutingState{}, errors.New("routing profiles response does not match the expected shape")
+	}
+	// CPA always sends the shared profile with its effective providers. An
+	// answer without them says nothing about the routing; taken as empty
+	// profiles it would hide every API-key fallback.
+	if raw.Shared == nil || raw.Shared.Providers == nil {
+		return RoutingState{}, errors.New("routing profiles response has no shared providers")
 	}
 	convert := func(profile rawProfile) RoutingProfile {
 		out := RoutingProfile{Providers: make(map[string]ProviderRouting, len(profile.Providers))}
@@ -408,7 +440,8 @@ func parseRouting(body []byte) (RoutingState, error) {
 		return out
 	}
 	state := RoutingState{
-		Shared:         convert(raw.Shared),
+		Unsupported:    raw.Supported != nil && !*raw.Supported,
+		Shared:         convert(*raw.Shared),
 		KeyProfiles:    make([]KeyRoutingProfile, 0, len(raw.Keys)),
 		APICredentials: make(map[string][]APICredential, len(raw.APICredentials)),
 	}
