@@ -98,6 +98,7 @@ Each message is saved as pending before it is sent and removed once Telegram acc
 - Each credential's burn rate is its usage change over the last 6 hours. Codex credentials are weighted by plan (plus 0.05, pro 5x and business premium 5x 0.25, pro 20x 1, unknown 1); every Claude credential weighs 1.
 - Pool demand is assumed constant: CPA moves the traffic of an exhausted credential to the others, so a newly blocked credential's recent usage stays in the pool's burn rate. A credential's capacity comes back at its reset.
 - A blocked credential counts as fully used until its block ends. A block that ends before the weekly reset (a 5-hour limit or a per-model cooldown) gives back only the weekly capacity the credential has left; the rest comes back at the weekly reset.
+- A subscription CPA took out of rotation for an auth failure (a sign-in is required, or a 401, 402 or 403 cooldown) adds no capacity until a poll shows it back in rotation, even after its weekly reset. Its recent usage stays in the pool's burn rate.
 - The pool is simulated forward in 15-minute steps up to the horizon. A pool whose every subscription is blocked is reported as empty now.
 - A firing forecast alert ends only once the pool lasts past the horizon by a margin of a tenth of the horizon, at least 1 hour (1.2 h for the default 12 h). A burn rate that wobbles while the run-out time crosses the horizon therefore does not send a series of alert and recovery messages.
 

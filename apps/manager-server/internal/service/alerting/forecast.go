@@ -200,6 +200,9 @@ type forecastReset struct {
 //     recent slope stays in the pool burn. A block that ends before the
 //     weekly reset gives back only w·(100-weekly used); the rest returns at
 //     the weekly reset;
+//   - a credential CPA took out of rotation for an auth failure
+//     (CredentialState.AuthFailure) adds no remaining capacity within the
+//     horizon and needs no coverage. Its recent slope stays in the pool burn;
 //   - every other credential needs >= 1 h of sample coverage in its current
 //     cycle, else the provider's result is insufficient_data;
 //   - a credential whose weekly reset already passed counts as unused;
@@ -260,6 +263,13 @@ func Forecast(now time.Time, credentials []CredentialState, samples *ForecastSam
 				continue
 			}
 			p.resets = append(p.resets, forecastReset{at: returnAt, amount: w * 100})
+			continue
+		}
+		if _, down := c.AuthFailure(); down {
+			// CPA routes nothing to it until it is signed in again or a poll
+			// shows it back in rotation. Its demand stays in the pool burn,
+			// as for a block.
+			p.burn += w * burnPerHour(now, samples.Samples(c.AuthIndex))
 			continue
 		}
 

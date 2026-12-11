@@ -306,6 +306,92 @@ func TestForecastCoverage(t *testing.T) {
 	}
 }
 
+func TestForecastAuthFailure(t *testing.T) {
+	revoked := func(c *CredentialState) {
+		c.Status = "error"
+		c.Unavailable = true
+		c.RequiresSignIn = true
+	}
+	cases := []struct {
+		name  string
+		fail  func(*CredentialState)
+		other fcCred
+		// down is whether the failed credential is an auth failure
+		down bool
+		want ForecastResult
+	}{
+		{
+			// R = 50, B = 5 -> 10 h; without it the pool would last 30 h
+			name:  "a revoked credential adds no remaining capacity",
+			fail:  revoked,
+			other: fcCred{used: 50},
+			down:  true,
+			want: ForecastResult{Provider: ProviderClaude, Status: ForecastOK,
+				ETAAtMS: forecastNow.Add(10 * time.Hour).UnixMilli(), RemainingPercent: 25, BurnPerHour: 2.5},
+		},
+		{
+			// a passed weekly reset would otherwise count it as unused
+			name:  "a revoked credential past its weekly reset stays out of the pool",
+			fail:  revoked,
+			other: fcCred{used: 95, resetIn: -time.Hour},
+			down:  true,
+			want: ForecastResult{Provider: ProviderClaude, Status: ForecastOK,
+				ETAAtMS: forecastNow.Add(10 * time.Hour).UnixMilli(), RemainingPercent: 25, BurnPerHour: 2.5},
+		},
+		{
+			name: "a revoked credential without quota data needs no coverage",
+			fail: func(c *CredentialState) {
+				revoked(c)
+				c.Weekly = WeeklyWindow{}
+			},
+			other: fcCred{used: 50},
+			down:  true,
+			want: ForecastResult{Provider: ProviderClaude, Status: ForecastOK,
+				ETAAtMS: forecastNow.Add(10 * time.Hour).UnixMilli(), RemainingPercent: 25, BurnPerHour: 2.5},
+		},
+		{
+			name: "a 401 cooldown adds no remaining capacity",
+			fail: func(c *CredentialState) {
+				c.Status = "error"
+				c.Unavailable = true
+				c.StatusMessage = "unauthorized"
+				c.NextRetryAfter = forecastNow.Add(30 * time.Minute)
+			},
+			other: fcCred{used: 50},
+			down:  true,
+			want: ForecastResult{Provider: ProviderClaude, Status: ForecastOK,
+				ETAAtMS: forecastNow.Add(10 * time.Hour).UnixMilli(), RemainingPercent: 25, BurnPerHour: 2.5},
+		},
+		{
+			// R = 50 + 50 = 100, B = 5 -> 20 h
+			name: "a transient 5xx cooldown still counts as capacity",
+			fail: func(c *CredentialState) {
+				c.Status = "error"
+				c.Unavailable = true
+				c.StatusMessage = "internal_server_error"
+				c.NextRetryAfter = forecastNow.Add(time.Minute)
+			},
+			other: fcCred{used: 50},
+			want: ForecastResult{Provider: ProviderClaude, Status: ForecastNotWithinHorizon,
+				RemainingPercent: 50, BurnPerHour: 2.5},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			credentials, samples := buildForecast(t, []fcCred{{used: 50, burn: 5}, tc.other})
+			tc.fail(&credentials[1])
+			if _, down := credentials[1].AuthFailure(); down != tc.down {
+				t.Fatalf("AuthFailure() = %v for %+v", down, credentials[1])
+			}
+			got := Forecast(forecastNow, credentials, samples, nil, 12*time.Hour)
+			tc.want.HorizonHours = 12
+			if len(got) != 1 || !reflect.DeepEqual(got[0], tc.want) {
+				t.Fatalf("Forecast() =\n%+v\nwant\n%+v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestForecastInsufficientData(t *testing.T) {
 	t.Run("one uncovered credential makes the provider insufficient", func(t *testing.T) {
 		credentials, samples := buildForecast(t, []fcCred{{used: 10}, {used: 10}})
