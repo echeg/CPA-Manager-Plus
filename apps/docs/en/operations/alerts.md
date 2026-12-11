@@ -18,13 +18,13 @@ Open them from **System Info → Alerts**, or directly at `#/system/alerts` in a
 
 The CPA connection is the one Manager Server uses for everything else: the environment first, then the connection saved in the panel. No CPA change is needed.
 
-**Subscription down** and **API-key fallback** come from usage events, so they need usage collection to be running (Request Monitoring shows new requests). Without it, only pool capacity, pool forecast and CPA unreachable are reported.
+**API-key fallback** comes from usage events, and so does **Subscription down**, except for subscriptions CPA itself took out of rotation (see below). Both need usage collection to be running (Request Monitoring shows new requests). Without it, only pool capacity, pool forecast, CPA unreachable and the poll-based part of subscription down are reported.
 
 ## Alert Kinds
 
 | Kind              | Fires when                                                                                                                                                                                       | Severity           | Ends when                                                                     |
 | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------ | ----------------------------------------------------------------------------- |
-| Subscription down | A Claude or Codex subscription (OAuth) credential has at least 3 counted failures (401, 403, 408, 5xx, network error) and no success for the **down after** time.                                 | critical           | The next successful request, or the credential is removed or disabled in CPA. |
+| Subscription down | A Claude or Codex subscription (OAuth) credential has at least 3 counted failures (401, 403, 408, 5xx, network error) and no success for the **down after** time, or the CPA poll has shown it out of rotation for an auth failure for the **down after** time. | critical           | The next successful request (or, for an auth failure, a poll that no longer shows it), or the credential is removed or disabled in CPA. |
 | Pool capacity     | The enabled subscriptions of a provider that are neither quota-blocked nor unavailable drop to the **capacity threshold** or fewer. The message has "N of M" and the soonest reset.               | warning; critical at 0 | More subscriptions than the threshold are available again, or the provider has no enabled subscriptions left. |
 | Pool forecast     | The weekly limits of a provider's pool are forecast to run out within the **forecast horizon**.                                                                                                   | warning            | The forecast moves past the horizon plus a margin (a tenth of the horizon, at least 1 h). |
 | API-key fallback  | A request is served by the API-key fallback of a routing profile, or a Claude request is moved to Codex.                                                                                          | warning            | The **fallback quiet window** passes without such requests; the message has the request count and duration. |
@@ -32,6 +32,7 @@ The CPA connection is the one Manager Server uses for everything else: the envir
 
 Notes:
 
+- An auth failure is what CPA reports for a subscription it no longer routes to: a refresh token that needs a new sign-in, a 401, 402 or 403 cooldown, or a ToS suspension (CPA disables the credential itself; it stays down rather than counting as disabled). After such a failure CPA sends few or no requests to the credential, so the 3-failure rule alone would report it late or never. The message ends with CPA's status, for example `CPA status: unauthorized (refresh token invalid)`.
 - 429 and other 4xx answers never count as a failure. A single subscription hitting its own limit is not reported; limits show up only at pool level, through capacity, forecast and fallback.
 - A capacity change between warning and critical sends a message in both directions.
 - A long alert is not repeated. Each start, severity change and end is one message.

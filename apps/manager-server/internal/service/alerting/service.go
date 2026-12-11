@@ -807,7 +807,7 @@ func (s *Service) recordPoll(now time.Time, credentials []CredentialState, credE
 
 	s.detectorMu.Lock()
 	defer s.detectorMu.Unlock()
-	s.down.Prune(credentials)
+	s.down.Prune(now, credentials)
 	if routingErr == nil {
 		s.fallback.SetRouting(routing)
 	}

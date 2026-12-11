@@ -28,6 +28,17 @@ type downCredential struct {
 	LastFailSummary  string `json:"last_fail_summary,omitempty"`
 	LastSuccessAtMS  int64  `json:"last_success_at_ms,omitempty"`
 	NewestEventAtMS  int64  `json:"newest_event_at_ms,omitempty"`
+	// AuthFailedSinceMS is the time of the first successful poll that showed
+	// the credential out of rotation for an auth failure
+	// (CredentialState.AuthFailure); zero once a poll no longer shows it.
+	// Only polls set and clear it, never events.
+	AuthFailedSinceMS int64  `json:"auth_failed_since_ms,omitempty"`
+	AuthFailure       string `json:"auth_failure,omitempty"`
+}
+
+// wasDown reports whether the credential may have a firing down alert.
+func (c *downCredential) wasDown() bool {
+	return c.Failures >= downMinFailures || c.AuthFailedSinceMS > 0
 }
 
 // DownState is the serialised down detector state, keyed by auth_index.
@@ -80,6 +91,8 @@ func (d *DownDetector) Reset() {
 //   - an event older than the credential's newest seen event is ignored, so a
 //     late success cannot hide newer failures.
 //
+// A success leaves a poll-reported auth failure alone: only the next poll can
+// clear it, so a down alert neither flaps nor resolves on a stale success.
 // FailBody is never read.
 func (d *DownDetector) Observe(events []usage.Event) {
 	for i := range events {
@@ -124,22 +137,56 @@ func (d *DownDetector) Observe(events []usage.Event) {
 	}
 }
 
-// Prune drops the state of every credential that the latest successful poll
-// no longer lists as an enabled subscription, so its down alert resolves; the
-// next Conditions marks that resolve as a removal. The service calls it only
-// after a successful poll.
-func (d *DownDetector) Prune(credentials []CredentialState) {
-	enabled := make(map[string]bool, len(credentials))
+// Prune applies the latest successful poll at now. It records every
+// subscription CPA took out of rotation for an auth failure
+// (CredentialState.AuthFailure) and clears that mark from the others: with no
+// requests routed to such a credential, its usage events alone would never
+// reach the failure threshold. It then drops the state of every credential
+// the poll no longer lists as an enabled subscription, so its down alert
+// resolves; the next Conditions marks that resolve as a removal. A credential
+// CPA disabled itself for a ToS suspension stays, as an auth failure. The
+// service calls it only after a successful poll.
+func (d *DownDetector) Prune(now time.Time, credentials []CredentialState) {
+	nowMS := now.UnixMilli()
+	listed := make(map[string]bool, len(credentials))
 	for _, c := range credentials {
-		if c.IsSubscription() && !c.Disabled {
-			enabled[strings.TrimSpace(c.AuthIndex)] = true
-		}
-	}
-	for authIndex, entry := range d.credentials {
-		if enabled[authIndex] {
+		authIndex := strings.TrimSpace(c.AuthIndex)
+		if authIndex == "" || !c.IsSubscription() {
 			continue
 		}
-		if entry.Failures >= downMinFailures {
+		status, failed := c.AuthFailure()
+		if c.Disabled && !failed {
+			continue
+		}
+		listed[authIndex] = true
+		entry := d.credentials[authIndex]
+		if !failed {
+			if entry != nil {
+				entry.AuthFailedSinceMS = 0
+				entry.AuthFailure = ""
+			}
+			continue
+		}
+		if entry == nil {
+			entry = &downCredential{}
+			d.credentials[authIndex] = entry
+		}
+		if entry.Provider == "" {
+			entry.Provider = c.Provider
+		}
+		if entry.Label == "" {
+			entry.Label = c.Label
+		}
+		if entry.AuthFailedSinceMS <= 0 {
+			entry.AuthFailedSinceMS = nowMS
+		}
+		entry.AuthFailure = truncateRunes(status, maxFailSummaryRunes)
+	}
+	for authIndex, entry := range d.credentials {
+		if listed[authIndex] {
+			continue
+		}
+		if entry.wasDown() {
 			if d.removed == nil {
 				d.removed = make(map[string]downCredential)
 			}
@@ -151,7 +198,9 @@ func (d *DownDetector) Prune(credentials []CredentialState) {
 
 // Conditions returns a critical down:<provider>:<auth_index> condition for
 // every credential with at least three counted failures in a row whose first
-// failure is at least the configured delay old, with no success since. It also
+// failure is at least the configured delay old, with no success since, and
+// for every credential polls have shown out of rotation for an auth failure
+// for at least the configured delay. It also
 // reports, once, a SeverityNone condition marked Removed for every failing
 // credential the last Prune dropped, so a firing key resolves as removed
 // rather than "answering again".
@@ -182,27 +231,34 @@ func (d *DownDetector) Conditions(now time.Time, settings appmodel.AlertSettings
 	}
 	d.removed = nil
 
+	downAfterMS := downAfter.Milliseconds()
 	for _, authIndex := range authIndexes {
 		entry := d.credentials[authIndex]
-		if entry.Failures < downMinFailures || entry.FirstFailureAtMS <= 0 {
+		byEvents := entry.Failures >= downMinFailures && entry.FirstFailureAtMS > 0 &&
+			nowMS-entry.FirstFailureAtMS >= downAfterMS
+		byPoll := entry.AuthFailedSinceMS > 0 && nowMS-entry.AuthFailedSinceMS >= downAfterMS
+		if !byEvents && !byPoll {
 			continue
 		}
-		if nowMS-entry.FirstFailureAtMS < downAfter.Milliseconds() {
-			continue
+		data := AlertData{
+			Provider:  entry.Provider,
+			AuthIndex: authIndex,
+			Label:     entry.Label,
+		}
+		if entry.Failures > 0 {
+			data.FailureCount = entry.Failures
+			data.FirstFailureAtMS = entry.FirstFailureAtMS
+			data.LastStatusCode = entry.LastStatusCode
+			data.LastFailSummary = entry.LastFailSummary
+		}
+		if entry.AuthFailedSinceMS > 0 {
+			data.CPAStatus = entry.AuthFailure
 		}
 		conditions = append(conditions, Condition{
 			Key:      KindDown + ":" + entry.Provider + ":" + authIndex,
 			Kind:     KindDown,
 			Severity: SeverityCritical,
-			Data: AlertData{
-				Provider:         entry.Provider,
-				AuthIndex:        authIndex,
-				Label:            entry.Label,
-				FailureCount:     entry.Failures,
-				FirstFailureAtMS: entry.FirstFailureAtMS,
-				LastStatusCode:   entry.LastStatusCode,
-				LastFailSummary:  entry.LastFailSummary,
-			},
+			Data:     data,
 		})
 	}
 	return conditions

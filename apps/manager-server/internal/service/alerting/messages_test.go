@@ -185,6 +185,8 @@ func TestRenderEscapesInterpolatedValues(t *testing.T) {
 	transitions := []Transition{
 		{Kind: KindDown, Type: TransitionFired, Severity: SeverityCritical,
 			Data: AlertData{Provider: ProviderClaude, Label: hostile, FailureCount: 3, LastFailSummary: hostile}},
+		{Kind: KindDown, Type: TransitionFired, Severity: SeverityCritical,
+			Data: AlertData{Provider: ProviderClaude, AuthIndex: hostile, CPAStatus: hostile}},
 		{Kind: KindDown, Type: TransitionResolved, Data: AlertData{Provider: ProviderClaude, Label: hostile}},
 		{Kind: KindFallback, Type: TransitionFired, Severity: SeverityWarning, Data: AlertData{Provider: ProviderClaude, Target: hostile}},
 		{Kind: KindCPAUnreachable, Type: TransitionFired, Severity: SeverityCritical, Data: AlertData{LastError: hostile}},
@@ -308,6 +310,7 @@ func TestRenderedMessagesAreValidTelegramHTML(t *testing.T) {
 			{},
 			{Provider: ProviderClaude, Label: hostile, AuthIndex: hostile, FailureCount: 3, FirstFailureAtMS: ms(now),
 				LastFailSummary: hostile, Removed: true},
+			{Provider: ProviderClaude, Label: hostile, AuthIndex: hostile, FailureCount: 1, LastStatusCode: 401, CPAStatus: hostile},
 			{Provider: ProviderCodex, Available: 0, Total: 2, NextResetAtMS: ms(now.Add(30 * time.Second))},
 			{Provider: ProviderCodex, ETAAtMS: ms(now.Add(30 * time.Second)), HorizonHours: 12},
 			{Provider: ProviderCodex, ETAAtMS: ms(now.Add(-time.Hour))},
@@ -325,5 +328,22 @@ func TestRenderedMessagesAreValidTelegramHTML(t *testing.T) {
 			assertTelegramHTML(t, RenderTransition(lang, tr, now, time.UTC).Text)
 		}
 		assertTelegramHTML(t, RenderTest(lang, now, time.UTC).Text)
+	}
+}
+
+func TestRenderDownWithCPAStatus(t *testing.T) {
+	tr := Transition{Kind: KindDown, Type: TransitionFired, Severity: SeverityCritical,
+		Data: AlertData{Provider: ProviderClaude, Label: "alice", CPAStatus: "unauthorized (refresh token invalid)"}}
+	if text := RenderTransition(LanguageEN, tr, msgNow, time.UTC).Text; !strings.Contains(text, "subscription alice stopped answering. CPA status: unauthorized (refresh token invalid).") ||
+		strings.Contains(text, "in a row") {
+		t.Fatalf("en: %q", text)
+	}
+	if text := RenderTransition(LanguageRU, tr, msgNow, time.UTC).Text; !strings.Contains(text, "подписка alice не отвечает. Статус в CPA: unauthorized (refresh token invalid).") {
+		t.Fatalf("ru: %q", text)
+	}
+	tr.Data.FailureCount, tr.Data.LastStatusCode, tr.Data.CPAStatus = 1, 403, "tos_violation"
+	if text := RenderTransition(LanguageEN, tr, msgNow, time.UTC).Text; !strings.Contains(text, "1 failure in a row") ||
+		!strings.HasSuffix(text, "CPA status: tos_violation.") {
+		t.Fatalf("en with failures: %q", text)
 	}
 }

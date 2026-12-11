@@ -100,15 +100,19 @@ type WeeklyWindow struct {
 
 // CredentialState is one credential from GET /v8/management/credentials.
 type CredentialState struct {
-	Provider       string
-	AuthIndex      string
-	AuthType       string
-	Label          string
-	Account        string
-	Status         string
-	Disabled       bool
-	Unavailable    bool
-	QuotaBlocked   bool
+	Provider     string
+	AuthIndex    string
+	AuthType     string
+	Label        string
+	Account      string
+	Status       string
+	Disabled     bool
+	Unavailable  bool
+	QuotaBlocked bool
+	// RequiresSignIn is set once upstream rejected the refresh token.
+	RequiresSignIn bool
+	// StatusMessage is CPA's reason for the status, such as "unauthorized".
+	StatusMessage  string
 	NextRetryAfter time.Time
 	ObservedAt     time.Time
 	Weekly         WeeklyWindow
@@ -116,10 +120,55 @@ type CredentialState struct {
 	PlanType string
 }
 
+// cpaTOSViolationStatus is the status message of a credential CPA disabled
+// itself after a 403 ToS suspension (CPA fork conductor_cooldown.go).
+const cpaTOSViolationStatus = "tos_violation"
+
+// cpaAuthFailureStatuses are the status messages CPA sets when upstream
+// rejects a credential with 401, 402 or 403, or rejects its refresh grant; CPA
+// then keeps the credential out of rotation for 30 minutes (CPA fork
+// conductor_cooldown.go applyAuthFailureState).
+var cpaAuthFailureStatuses = map[string]bool{
+	"unauthorized":     true,
+	"invalid_grant":    true,
+	"payment_required": true,
+}
+
 // IsSubscription reports whether the credential is a Claude or Codex OAuth
 // subscription.
 func (c CredentialState) IsSubscription() bool {
 	return c.AuthType == AuthTypeOAuth && (c.Provider == ProviderClaude || c.Provider == ProviderCodex)
+}
+
+// AuthFailure reports whether CPA took this subscription out of rotation
+// because upstream rejected it, and returns CPA's status for the alert text.
+// CPA then routes no more requests to it, so few usage events follow:
+//   - a refresh token that needs a new sign-in, once CPA stopped using the
+//     credential (an access token that still works keeps it in rotation);
+//   - a 401, 402 or 403 cooldown;
+//   - a ToS suspension, which CPA marks disabled.
+//
+// A quota block, a transient error and a credential disabled in CPA by hand
+// are not auth failures.
+func (c CredentialState) AuthFailure() (string, bool) {
+	if !c.IsSubscription() {
+		return "", false
+	}
+	status := strings.TrimSpace(c.StatusMessage)
+	normalized := strings.ToLower(status)
+	if c.Disabled {
+		return status, normalized == cpaTOSViolationStatus
+	}
+	if !c.Unavailable || c.QuotaBlocked {
+		return "", false
+	}
+	if c.RequiresSignIn || cpaAuthFailureStatuses[normalized] || strings.HasPrefix(normalized, "unauthorized") {
+		if status == "" {
+			status = "sign-in required"
+		}
+		return status, true
+	}
+	return "", false
 }
 
 // ProviderRouting is the routing policy of one provider inside a profile.
@@ -316,6 +365,8 @@ func parseCredential(entry map[string]any) CredentialState {
 		Disabled:       boolField(entry, "disabled"),
 		Unavailable:    boolField(entry, "unavailable"),
 		QuotaBlocked:   boolField(entry, "quota_blocked"),
+		RequiresSignIn: boolField(entry, "requires_sign_in"),
+		StatusMessage:  firstString(entry, "status_message"),
 		NextRetryAfter: timeField(entry, "next_retry_after"),
 	}
 	// "account" holds the raw API key for api_key credentials, so only the

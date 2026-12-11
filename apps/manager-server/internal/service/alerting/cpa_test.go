@@ -569,3 +569,62 @@ func TestNewCPAClientDefaultTimeout(t *testing.T) {
 		t.Fatal("the CPA client must not share http.DefaultClient")
 	}
 }
+
+func TestParseCredentialsReadsSignInAndStatusMessage(t *testing.T) {
+	credentials, err := parseCredentials([]byte(`{"files":[
+		{"auth_index":"c1","provider":"claude","account_type":"oauth","status":"error","unavailable":true,
+		 "requires_sign_in":true,"status_message":" unauthorized (refresh token invalid) "},
+		{"auth_index":"c2","provider":"codex","account_type":"oauth","status":"active"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := credentials[0]; !c.RequiresSignIn || c.StatusMessage != "unauthorized (refresh token invalid)" {
+		t.Fatalf("c1 = %+v", c)
+	}
+	if c := credentials[1]; c.RequiresSignIn || c.StatusMessage != "" {
+		t.Fatalf("c2 = %+v", c)
+	}
+}
+
+func TestCredentialAuthFailure(t *testing.T) {
+	sub := func(c CredentialState) CredentialState {
+		c.Provider, c.AuthIndex, c.AuthType = ProviderClaude, "a1", AuthTypeOAuth
+		return c
+	}
+	cases := []struct {
+		name       string
+		credential CredentialState
+		wantStatus string
+		want       bool
+	}{
+		{name: "refresh token invalid", credential: sub(CredentialState{Status: "error", Unavailable: true, RequiresSignIn: true,
+			StatusMessage: "unauthorized (refresh token invalid)"}), wantStatus: "unauthorized (refresh token invalid)", want: true},
+		{name: "sign-in required without a message", credential: sub(CredentialState{Status: "error", Unavailable: true, RequiresSignIn: true}),
+			wantStatus: "sign-in required", want: true},
+		{name: "sign-in required while the access token still works", credential: sub(CredentialState{Status: "active", RequiresSignIn: true})},
+		{name: "401 cooldown", credential: sub(CredentialState{Status: "error", Unavailable: true, StatusMessage: "unauthorized"}),
+			wantStatus: "unauthorized", want: true},
+		{name: "402/403 cooldown", credential: sub(CredentialState{Status: "error", Unavailable: true, StatusMessage: "payment_required"}),
+			wantStatus: "payment_required", want: true},
+		{name: "invalid grant", credential: sub(CredentialState{Status: "error", Unavailable: true, StatusMessage: "invalid_grant"}),
+			wantStatus: "invalid_grant", want: true},
+		{name: "ToS suspension disabled by CPA", credential: sub(CredentialState{Status: "disabled", Disabled: true, Unavailable: true,
+			StatusMessage: "tos_violation"}), wantStatus: "tos_violation", want: true},
+		{name: "disabled by hand", credential: sub(CredentialState{Status: "disabled", Disabled: true, StatusMessage: "disabled via management API"})},
+		{name: "disabled by hand after a failed refresh", credential: sub(CredentialState{Status: "disabled", Disabled: true, Unavailable: true,
+			RequiresSignIn: true, StatusMessage: "disabled (invalid grant)"})},
+		{name: "quota block", credential: sub(CredentialState{Status: "error", Unavailable: true, QuotaBlocked: true, StatusMessage: "quota exhausted"})},
+		{name: "transient upstream error", credential: sub(CredentialState{Status: "error", Unavailable: true, StatusMessage: "transient upstream error"})},
+		{name: "active", credential: sub(CredentialState{Status: "active"})},
+		{name: "api key", credential: CredentialState{Provider: ProviderClaude, AuthIndex: "k1", AuthType: AuthTypeAPIKey, Status: "error",
+			Unavailable: true, StatusMessage: "unauthorized"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			status, ok := tc.credential.AuthFailure()
+			if ok != tc.want || (ok && status != tc.wantStatus) {
+				t.Fatalf("AuthFailure() = %q, %v; want %q, %v", status, ok, tc.wantStatus, tc.want)
+			}
+		})
+	}
+}

@@ -121,6 +121,9 @@ func (r renderer) down(t Transition) string {
 		}
 		b.WriteString(".")
 	}
+	if status := truncateRunes(strings.TrimSpace(d.CPAStatus), maxFailSummaryRunes); status != "" {
+		b.WriteString(r.pick(" Статус в CPA: ", " CPA status: ") + escapeHTML(status) + ".")
+	}
 	return b.String()
 }
 

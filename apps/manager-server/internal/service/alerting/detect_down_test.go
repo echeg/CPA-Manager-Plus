@@ -295,7 +295,7 @@ func TestDownDetectorPrune(t *testing.T) {
 		t.Fatalf("conditions = %v", got)
 	}
 
-	d.Prune([]CredentialState{
+	d.Prune(now, []CredentialState{
 		{Provider: ProviderClaude, AuthIndex: "a1", AuthType: AuthTypeOAuth},
 		{Provider: ProviderClaude, AuthIndex: "a2", AuthType: AuthTypeOAuth, Disabled: true},
 		// a3 was removed from CPA.
@@ -326,7 +326,7 @@ func TestDownDetectorPrune(t *testing.T) {
 	failing(d2, "a1")
 	failing(d2, "a2")
 	engine.Apply(now, KindDown, d2.Conditions(now, downSettings()))
-	d2.Prune([]CredentialState{{Provider: ProviderClaude, AuthIndex: "a1", AuthType: AuthTypeOAuth, Disabled: true}})
+	d2.Prune(now, []CredentialState{{Provider: ProviderClaude, AuthIndex: "a1", AuthType: AuthTypeOAuth, Disabled: true}})
 	transitions := engine.Apply(now.Add(time.Minute), KindDown, d2.Conditions(now.Add(time.Minute), downSettings()))
 	if len(transitions) != 2 || transitions[0].Type != TransitionResolved || transitions[1].Type != TransitionResolved {
 		t.Fatalf("transitions = %+v", transitions)
@@ -401,5 +401,122 @@ func TestDownDetectorReset(t *testing.T) {
 	}
 	if len(d.State().Credentials) != 0 {
 		t.Fatalf("state after reset = %+v", d.State())
+	}
+}
+
+func revokedCredential(authIndex string) CredentialState {
+	return CredentialState{Provider: ProviderClaude, AuthIndex: authIndex, AuthType: AuthTypeOAuth, Label: "Alice",
+		Status: "error", Unavailable: true, RequiresSignIn: true, StatusMessage: "unauthorized (refresh token invalid)"}
+}
+
+func healthyCredential(authIndex string) CredentialState {
+	return CredentialState{Provider: ProviderClaude, AuthIndex: authIndex, AuthType: AuthTypeOAuth, Label: "Alice", Status: "active"}
+}
+
+// CPA stops routing to a subscription whose refresh token upstream rejected,
+// so only the one 401 that found it out is ever seen as an event.
+func TestDownDetectorRevokedSubscriptionFiresFromThePoll(t *testing.T) {
+	d := NewDownDetector(DownState{})
+	engine := NewEngine(State{})
+	d.Observe([]usage.Event{subEvent("a1", 0, 401)})
+	d.Prune(downBase.Add(time.Minute), []CredentialState{revokedCredential("a1")})
+	if got := d.Conditions(downBase.Add(5*time.Minute+59*time.Second), downSettings()); len(got) != 0 {
+		t.Fatalf("fired before the delay: %+v", got)
+	}
+
+	now := downBase.Add(6 * time.Minute)
+	d.Prune(now, []CredentialState{revokedCredential("a1")})
+	conditions := d.Conditions(now, downSettings())
+	want := AlertData{Provider: ProviderClaude, AuthIndex: "a1", Label: "alice@example.com", FailureCount: 1,
+		FirstFailureAtMS: downAt(0), LastStatusCode: 401, CPAStatus: "unauthorized (refresh token invalid)"}
+	if len(conditions) != 1 || conditions[0].Key != "down:claude:a1" || conditions[0].Severity != SeverityCritical || conditions[0].Data != want {
+		t.Fatalf("conditions = %+v", conditions)
+	}
+	if got := engine.Apply(now, KindDown, conditions); len(got) != 1 || got[0].Type != TransitionFired {
+		t.Fatalf("fire = %+v", got)
+	}
+
+	// A success seen before the next poll neither resolves nor flaps: only a
+	// poll clears the auth failure.
+	d.Observe([]usage.Event{subEvent("a1", 7*time.Minute, 200)})
+	if got := engine.Apply(now.Add(2*time.Minute), KindDown, d.Conditions(now.Add(2*time.Minute), downSettings())); len(got) != 0 {
+		t.Fatalf("a success before the poll changed the alert: %+v", got)
+	}
+
+	// The user signs in again: the next poll resolves it as answering.
+	later := now.Add(3 * time.Minute)
+	d.Prune(later, []CredentialState{healthyCredential("a1")})
+	got := engine.Apply(later, KindDown, d.Conditions(later, downSettings()))
+	if len(got) != 1 || got[0].Type != TransitionResolved || got[0].Data.Removed {
+		t.Fatalf("resolve = %+v", got)
+	}
+}
+
+func TestDownDetectorPollAuthFailureNeedsTheDelay(t *testing.T) {
+	d := NewDownDetector(DownState{})
+	// A 401 the token refresh recovers within a second can be caught by one
+	// poll; the next poll clears it before the delay ends.
+	d.Prune(downBase, []CredentialState{{Provider: ProviderCodex, AuthIndex: "c1", AuthType: AuthTypeOAuth,
+		Status: "error", Unavailable: true, StatusMessage: "unauthorized"}})
+	d.Prune(downBase.Add(time.Minute), []CredentialState{{Provider: ProviderCodex, AuthIndex: "c1", AuthType: AuthTypeOAuth, Status: "active"}})
+	if got := d.Conditions(downBase.Add(time.Hour), downSettings()); len(got) != 0 {
+		t.Fatalf("a cleared auth failure fired: %+v", got)
+	}
+
+	// The delay counts from the first poll that showed the failure, without
+	// any usage event, and a later poll does not restart it.
+	for _, offset := range []time.Duration{2 * time.Minute, 4 * time.Minute, 6 * time.Minute} {
+		d.Prune(downBase.Add(offset), []CredentialState{{Provider: ProviderCodex, AuthIndex: "c1", AuthType: AuthTypeOAuth,
+			Label: "Codex One", Status: "error", Unavailable: true, StatusMessage: "payment_required"}})
+	}
+	conditions := d.Conditions(downBase.Add(7*time.Minute), downSettings())
+	want := AlertData{Provider: ProviderCodex, AuthIndex: "c1", Label: "Codex One", CPAStatus: "payment_required"}
+	if len(conditions) != 1 || conditions[0].Key != "down:codex:c1" || conditions[0].Data != want {
+		t.Fatalf("conditions = %+v", conditions)
+	}
+}
+
+func TestDownDetectorToSSuspensionIsDownNotRemoved(t *testing.T) {
+	d := NewDownDetector(DownState{})
+	engine := NewEngine(State{})
+	banned := CredentialState{Provider: ProviderClaude, AuthIndex: "a1", AuthType: AuthTypeOAuth, Label: "Alice",
+		Status: "disabled", Disabled: true, Unavailable: true, StatusMessage: "tos_violation"}
+	d.Observe([]usage.Event{subEvent("a1", 0, 403), subEvent("a1", time.Second, 403), subEvent("a1", 2*time.Second, 403)})
+	d.Prune(downBase.Add(time.Minute), []CredentialState{banned})
+	now := downBase.Add(6 * time.Minute)
+	d.Prune(now, []CredentialState{banned})
+	conditions := d.Conditions(now, downSettings())
+	if len(conditions) != 1 || conditions[0].Severity != SeverityCritical || conditions[0].Data.Removed ||
+		conditions[0].Data.CPAStatus != "tos_violation" {
+		t.Fatalf("conditions = %+v", conditions)
+	}
+	if got := engine.Apply(now, KindDown, conditions); len(got) != 1 || got[0].Type != TransitionFired {
+		t.Fatalf("fire = %+v", got)
+	}
+
+	// Deleted from CPA afterwards, it resolves as removed.
+	later := now.Add(time.Minute)
+	d.Prune(later, nil)
+	got := engine.Apply(later, KindDown, d.Conditions(later, downSettings()))
+	if len(got) != 1 || got[0].Type != TransitionResolved || !got[0].Data.Removed {
+		t.Fatalf("resolve = %+v", got)
+	}
+}
+
+func TestDownDetectorPollAuthFailureSurvivesARestart(t *testing.T) {
+	d := NewDownDetector(DownState{})
+	d.Prune(downBase, []CredentialState{revokedCredential("a1")})
+	raw, err := json.Marshal(d.State())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state DownState
+	if err := json.Unmarshal(raw, &state); err != nil {
+		t.Fatal(err)
+	}
+	restored := NewDownDetector(state)
+	conditions := restored.Conditions(downBase.Add(5*time.Minute), downSettings())
+	if len(conditions) != 1 || conditions[0].Data.CPAStatus != "unauthorized (refresh token invalid)" || conditions[0].Data.Label != "Alice" {
+		t.Fatalf("restored conditions = %+v", conditions)
 	}
 }

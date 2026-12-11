@@ -64,6 +64,7 @@ export interface AlertData {
   first_failure_at_ms?: number;
   last_status_code?: number;
   last_fail_summary?: string;
+  cpa_status?: string;
   // capacity
   available?: number;
   total?: number;

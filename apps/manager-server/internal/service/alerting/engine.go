@@ -77,6 +77,9 @@ type AlertData struct {
 	FirstFailureAtMS int64  `json:"first_failure_at_ms,omitempty"`
 	LastStatusCode   int    `json:"last_status_code,omitempty"`
 	LastFailSummary  string `json:"last_fail_summary,omitempty"`
+	// CPAStatus is CPA's status of a credential it took out of rotation for
+	// an auth failure, such as "unauthorized" or "tos_violation".
+	CPAStatus string `json:"cpa_status,omitempty"`
 	// Removed marks the resolve of a credential that a poll no longer lists
 	// as an enabled subscription (disabled or deleted in CPA).
 	Removed bool `json:"removed,omitempty"`
