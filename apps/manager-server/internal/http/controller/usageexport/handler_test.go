@@ -50,12 +50,28 @@ func (g *gatedAnalytics) Analytics(ctx context.Context, _ monitoring.Request) (m
 
 func (g *gatedAnalytics) open() { g.once.Do(func() { close(g.release) }) }
 
+// receiverAliasPath is the receiver's alias endpoint.
+const receiverAliasPath = "/api/service/gateway-key-aliases"
+
 // newReceiver is a receiver with no cursor that acknowledges every upload and
-// answers its checkpoint as the cursor, as the real receiver does.
+// answers its checkpoint as the cursor, as the real receiver does. An alias
+// snapshot is answered as fully stored.
 func newReceiver(t *testing.T) *httptest.Server {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == receiverAliasPath {
+			if r.Method != http.MethodPut {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			var snapshot struct {
+				Aliases []json.RawMessage `json:"aliases"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&snapshot)
+			_ = json.NewEncoder(w).Encode(map[string]any{"stored": len(snapshot.Aliases), "removed": 0, "rejected": 0, "stale": false})
+			return
+		}
 		if r.Method == http.MethodGet {
 			_ = json.NewEncoder(w).Encode(map[string]any{"source": r.URL.Query().Get("source"), "latestBucket": nil, "lastUploadAt": nil})
 			return
@@ -87,14 +103,29 @@ type fixture struct {
 	service   *usageexportsvc.Service
 	analytics *gatedAnalytics
 	receiver  *httptest.Server
+	// state writes the stored status blob, to seed a previous run.
+	state interface {
+		SaveUsageExportState(ctx context.Context, data []byte) error
+	}
+	// aliases is the alias table the run's alias sync reads.
+	aliases interface {
+		UpsertAPIKeyAliases(ctx context.Context, aliases []model.APIKeyAlias) error
+	}
 }
+
+// fixtureClientKey is the one configured client key the alias sync's
+// credential filter checks the aliases against.
+const fixtureClientKey = "sk-fixture-client-key-0001"
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	cfg := testutil.NewConfig(t)
 	st := testutil.NewStore(t, cfg)
 	analytics := newGatedAnalytics()
-	service := usageexportsvc.New(st.Settings, analytics)
+	// Wired as in app.Context, with the client keys of CPA stubbed.
+	service := usageexportsvc.New(st.Settings, analytics).WithAliasSync(st, func(context.Context) (usageexportsvc.CPAKeys, error) {
+		return usageexportsvc.CPAKeys{ClientKeys: []string{fixtureClientKey}, ManagementKey: "fixture-management-key"}, nil
+	})
 	t.Cleanup(func() {
 		analytics.open()
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -112,6 +143,8 @@ func newFixture(t *testing.T) *fixture {
 		service:   service,
 		analytics: analytics,
 		receiver:  newReceiver(t),
+		state:     st.Settings,
+		aliases:   st,
 	}
 }
 
@@ -479,5 +512,111 @@ func TestUnknownMethodOrSuffixAndMissingService(t *testing.T) {
 	f.handler.App.UsageExportService = nil
 	if res := f.do(t, http.MethodGet, "/usage-service/usage-export", ""); res.Code != http.StatusServiceUnavailable {
 		t.Fatalf("missing service: %d", res.Code)
+	}
+}
+
+// statusMember returns the raw JSON of one member of the answer's status.
+func statusMember(t *testing.T, res *httptest.ResponseRecorder, name string) string {
+	t.Helper()
+	var out struct {
+		Status map[string]json.RawMessage `json:"status"`
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode %q: %v", res.Body.String(), err)
+	}
+	raw, ok := out.Status[name]
+	if !ok {
+		t.Fatalf("status has no %q member: %s", name, res.Body.String())
+	}
+	return string(raw)
+}
+
+func TestGetShowsTheStoredAliasSync(t *testing.T) {
+	f := newFixture(t)
+	f.configure(t)
+	at := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+	seeded := usageexportsvc.AliasSyncStatus{
+		Outcome:         usageexportsvc.AliasOutcomeWarning,
+		Code:            "not_supported",
+		At:              at,
+		Sent:            0,
+		Filtered:        1,
+		ReceiverBaseURL: f.receiver.URL,
+		Source:          "cpa-test",
+	}
+	blob, err := json.Marshal(map[string]any{"last_error": "", "alias_sync": seeded})
+	if err != nil {
+		t.Fatalf("encode state: %v", err)
+	}
+	if err := f.state.SaveUsageExportState(context.Background(), blob); err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
+
+	res := f.do(t, http.MethodGet, "/usage-service/usage-export", "")
+	if res.Code != http.StatusOK {
+		t.Fatalf("get: %d %s", res.Code, res.Body.String())
+	}
+	got := decodeAnswer(t, res).Status.AliasSync
+	if got == nil || *got != seeded {
+		t.Fatalf("status.alias_sync = %+v, want %+v", got, seeded)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal([]byte(statusMember(t, res, "alias_sync")), &fields); err != nil {
+		t.Fatalf("decode alias_sync: %v", err)
+	}
+	if fields["outcome"] != "warning" || fields["code"] != "not_supported" || fields["at"] != "2026-12-10T10:00:00Z" ||
+		fields["filtered"] != float64(1) || fields["source"] != "cpa-test" {
+		t.Fatalf("status.alias_sync = %v", fields)
+	}
+}
+
+func TestGetAnswersNullAliasSyncForAnOldStatus(t *testing.T) {
+	f := newFixture(t)
+	f.configure(t)
+	blob := `{"last_finished_at":"2026-12-10T09:00:00Z","last_success_at":"2026-12-10T09:00:00Z","last_error":"","last_run":null,"backfill_from":null}`
+	if err := f.state.SaveUsageExportState(context.Background(), []byte(blob)); err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
+
+	res := f.do(t, http.MethodGet, "/usage-service/usage-export", "")
+	if res.Code != http.StatusOK {
+		t.Fatalf("get: %d %s", res.Code, res.Body.String())
+	}
+	if got := statusMember(t, res, "alias_sync"); got != "null" {
+		t.Fatalf("status.alias_sync = %s, want null", got)
+	}
+	if decodeAnswer(t, res).Status.LastSuccessAt == nil {
+		t.Fatalf("the old status lost last_success_at: %s", res.Body.String())
+	}
+}
+
+// TestRunSyncsTheStoredAliases runs the export over the real alias table: the
+// plain alias reaches the receiver, the pasted key is filtered, and the
+// result comes back under status.alias_sync.
+func TestRunSyncsTheStoredAliases(t *testing.T) {
+	f := newFixture(t)
+	f.configure(t)
+	if err := f.aliases.UpsertAPIKeyAliases(context.Background(), []model.APIKeyAlias{
+		{APIKeyHash: strings.Repeat("a", 64), Alias: "Team A"},
+		{APIKeyHash: strings.Repeat("b", 64), Alias: "copy of " + fixtureClientKey},
+	}); err != nil {
+		t.Fatalf("seed aliases: %v", err)
+	}
+	f.analytics.open()
+
+	if res := f.do(t, http.MethodPost, "/usage-service/usage-export/run", ""); res.Code != http.StatusAccepted {
+		t.Fatalf("run: %d %s", res.Code, res.Body.String())
+	}
+	waitIdle(t, f.service)
+
+	res := f.do(t, http.MethodGet, "/usage-service/usage-export", "")
+	if res.Code != http.StatusOK {
+		t.Fatalf("get: %d %s", res.Code, res.Body.String())
+	}
+	got := decodeAnswer(t, res).Status.AliasSync
+	// The receiver answers stored = the number of aliases it got.
+	if got == nil || got.Outcome != usageexportsvc.AliasOutcomeOK || got.Code != "" || got.Sent != 1 ||
+		got.Filtered != 1 || got.Stored != 1 || got.ReceiverBaseURL != f.receiver.URL || got.Source != "cpa-test" {
+		t.Fatalf("status.alias_sync = %+v", got)
 	}
 }

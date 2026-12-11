@@ -387,7 +387,7 @@ rm static/management.html
 
 不会回传遥测。CPAMP 不包含分析 SDK，也不需要云账号。默认只连接你配置的 CPA 网关；模型价格同步、OAuth、提供商检查等可选功能只会在你明确配置或触发时访问对应外部服务。
 
-[用量导出](../operations/usage-export.md) 默认关闭。启用或手动运行后，它会把按 API 密钥哈希汇总的每小时用量（调用次数、Token 和按模型估算的费用）发送到你配置的计费接收端。原始 API 密钥和请求内容永远不会被发送。
+[用量导出](../operations/usage-export.md) 默认关闭。启用或手动运行后，它会把按 API 密钥哈希汇总的每小时用量（调用次数、Token 和按模型估算的费用）以及客户端密钥别名及其密钥哈希发送到你配置的计费接收端。可能是凭据的别名会在发送前被过滤掉。原始 API 密钥和请求内容永远不会被发送。
 
 [告警](../operations/alerts.md) 默认关闭。启用后，Manager Server 通过 Telegram Bot API（或 `CPA_MANAGER_ALERTS_TELEGRAM_BASE_URL` 设置的地址）向你配置的 Telegram 聊天发送消息。消息可能包含提供方名称、凭证标签（通常是账号邮箱）、HTTP 状态码、来自用量事件的简短失败摘要（截断到 200 个字符；原始失败响应体永远不会被发送）、订阅池数量和预测数值。API 密钥、令牌和请求内容永远不会被发送。
 

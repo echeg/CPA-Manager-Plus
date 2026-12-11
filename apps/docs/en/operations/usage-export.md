@@ -21,7 +21,15 @@ For every hour, every client API key and every model, Manager Server sends one r
 
 The key itself is never sent. A key is identified by `keyHash`, the lowercase hex SHA-256 of the trimmed key, which is the same value Manager Server stores as `api_key_hash`. Usage without a client API key (no valid hash) is skipped and counted as a warning.
 
-The rows go only to the receiver URL configured on the page. Every request to the receiver, including the position lookup, carries the service key entered for that receiver as `Authorization: Bearer <key>`. Nothing else leaves Manager Server, and the admin key is never involved.
+After the usage uploads, every run also sends the **key aliases**, the names Manager Server shows instead of masked client API keys, so the receiver can label the keys. For every alias it sends:
+
+- the alias text;
+- the `keyHash` of the key it names;
+- the time the alias was last changed.
+
+It also sends the key hashes of keys it knows but sends no alias for. Aliases that could be a credential are never sent; see [Key Aliases](#key-aliases).
+
+The rows and the aliases go only to the receiver URL configured on the page. Every request to the receiver, including the position lookup and the alias list, carries the service key entered for that receiver as `Authorization: Bearer <key>`. Nothing else leaves Manager Server. The admin key is never sent as a credential, and an alias that holds it is dropped; see [Credential Filter](#credential-filter).
 
 ## Settings
 
@@ -50,7 +58,8 @@ The **Status** block shows:
 - whether a run is in progress;
 - **Last success**: when every upload of a run last succeeded, even if the run had warnings;
 - **Last finished run** and **Last error**: the error of the last failed run, cleared by the next successful one. Error texts never contain the service key;
-- **Last run**: scheduled or manual, hours read, rows sent and rows the receiver reported as changed.
+- **Last run**: scheduled or manual, hours read, rows sent and rows the receiver reported as changed;
+- **Aliases**: the result of the last alias sync; see [Key Aliases](#key-aliases). A failed alias sync is not a failed run.
 
 Warnings are not errors. A run with warnings still counts as a success:
 
@@ -71,12 +80,78 @@ Skipped keys, dropped rows, incomplete hours and expired hours describe the last
 1. Manager Server asks the receiver for the last hour it has for this source name.
 2. It reads every hour from 6 hours before that point (or 6 hours before now if the receiver has nothing yet) up to the current hour, one hour at a time and oldest first. At most 14 days are read.
 3. It uploads the totals in requests of up to 200 rows. Each request tells the receiver which hours are complete, so the receiver's position only moves after a whole hour was delivered.
+4. It sends the key aliases, whatever the result of the uploads, once the receiver has answered step 1; see [Key Aliases](#key-aliases). This step never changes the result of the run.
 
 Values are absolute totals of the hour, so sending the same hour again is always safe. A failed run changes nothing locally; the next run starts again from the receiver's position. On shutdown a running export is stopped and resumes on the next start.
 
 An upload counts as delivered only when the receiver acknowledges it with `success: true`, the same source name and the number of rows sent, and, when the request marks hours complete, with a `latestBucket` at or after the last of them. Any other answer, also with status 200, fails the run. The position request likewise must answer for the same source name with `latestBucket` set to an hour or `null`. Only a manual run with a start hour accepts a `latestBucket` text that is not an hour, because it does not need the position: it sends its hours without marking them complete, so the position does not move, and scheduled runs keep failing until the receiver answers with an hour or `null`.
 
 Requests that the receiver rejects for rate limits (`429`) or marks as retryable (`503` with `retryable: true`) are retried up to 5 times. Any other error, a redirect or a timeout (60 seconds per request) fails the run.
+
+## Key Aliases
+
+Every run, scheduled or manual, ends by sending the complete alias list of its source name to the receiver. The receiver treats the list as its whole picture of that source: an alias missing from the list is removed there, and an empty list clears them all. The list holds every stored alias that passes the checks below, also aliases of keys that are no longer configured in CPA, because the receiver still shows their usage.
+
+### Credential Filter
+
+An alias is a free text field, so someone may have pasted a key into it. Before sending, Manager Server drops every alias that could be a credential or that the receiver would refuse:
+
+- an alias that equals or contains a configured client API key, the CPA Management Key or the receiver service key (the alias sync never sends the hashes of these two keys, also not when one of them is configured as a client key too: the alias of such a key is dropped);
+- an alias that contains the Manager admin key. Manager Server stores the admin key only as a salted hash, so it checks every part of every alias against that hash; the admin key given in the configuration (`CPA_MANAGER_ADMIN_KEY` or its file, see [Admin Key](./configuration.md#admin-key)) is also looked for directly. Once a client API key, a part of an alias or the admin key of the configuration turns out to be the admin key, Manager Server treats the key like the Management Key above: its hash is never sent, and the alias of that key is dropped. Manager Server remembers that this hash is the admin key's, as a salted fingerprint rather than the hash itself, so the hash stays unsent after the key is removed from CPA's client list or from the configuration, also when the key gets its alias only later. A [Reset Admin Key](./reset-admin-key.md) keeps the remembered fingerprints: a key that once was the admin key stays unsent, also after a reset to another key: its hash is not sent, and an alias that contains the key is dropped, because every part of every alias is also checked against the remembered fingerprints. The CPA Management Key and the receiver service key are stored encrypted with `data.key` and may still work after an admin key reset or a move to another CPA or receiver, and a plain fingerprint would let a copy of the database test guesses of them. So when one of them is the admin key, its fingerprint is encrypted with `data.key` as well: it is remembered like any other admin key, while a copy of the database without `data.key` cannot test guesses of it;
+- an alias that is itself a key whose hash Manager Server knows;
+- an alias that looks like a token: a known secret format such as `sk-…`, `sk-ant-…`, `ghp_…` or `AIza…`, or any run of 32 or more letters, digits, `-` and `_` (a pasted key hash included);
+- an empty alias, an alias longer than 120 characters as the receiver counts them (UTF-16 code units, so some emoji count twice), an invalid key hash or a missing change time.
+
+Dropped aliases are counted as **filtered**. Their key hashes are sent without a name, together with the hashes of configured keys that have no alias.
+
+The first rule needs the list of configured client API keys, which Manager Server reads from CPA (`GET /v0/management/api-keys`) over the CPA connection it uses (the one from the environment variables, or else the one saved in setup or the panel). **Without that list nothing is sent**: when no CPA connection is configured, CPA cannot be reached, rejects the Management Key or answers with a redirect, or its answer has no `api-keys` list, the alias sync is skipped with `client_keys_unavailable`, because the aliases cannot be checked. An empty key list (`"api-keys": []`) is valid. CPA, however, may answer `"api-keys": null` when it has no client keys, for example after the whole list was replaced with an empty one: that answer is not read as an empty list, so every alias sync is skipped with `client_keys_unavailable`, and the receiver keeps the aliases it last received until a client key is configured again.
+
+Nothing is sent either when more than 1000 aliases pass the filter or the request would be larger than 1 MiB: a partial list would delete the rest at the receiver.
+
+### Alias Sync Status
+
+The alias step is best effort and kept apart from the usage export. Its failure does not fail the run, does not set **Last error**, and does not move **Last success**, the receiver's position or a capped catch-up. It uses the same service key, timeout, redirect refusal and `429`/`503` retries as the usage uploads, so retries can lengthen a run by a few minutes; **Last finished run** includes the alias step. When the run is stopped, the receiver URL, service key or source name is missing, or the position request fails or, on a run without a start hour (every scheduled run, and a manual run with the start hour left blank), answers a `latestBucket` text that is not an hour (the URL may not be the receiver at all, so it is sent no aliases), or when the receiver URL, service key or source name was saved anew while the run read the aliases (the aliases are filtered with the service key the run started with), no alias sync runs and the previous result stays.
+
+The status API reports the last alias sync as `alias_sync`, for example:
+
+```json
+"alias_sync": {
+  "outcome": "warning",
+  "code": "not_supported",
+  "at": "2026-12-10T10:00:00Z",
+  "sent": 0,
+  "filtered": 1,
+  "stored": 0,
+  "removed": 0,
+  "rejected": 0,
+  "receiver_base_url": "https://receiver.example",
+  "source": "cpa-main"
+}
+```
+
+`sent` and `filtered` count aliases on this side; `stored`, `removed` and `rejected` are the receiver's answer. The status never contains an alias, a key hash or the receiver's error text. It belongs to the receiver URL and source name it was sent to: after either one changes, `alias_sync` is `null` until the next run, and a result of a run during which they changed is not recorded. If the settings are saved while the alias sync reads the aliases and the client keys, that run sends no alias snapshot; the next run sends it. Each alias sync also writes one `[usage-export] alias sync:` line with the outcome, the code and the counts to the Manager Server log.
+
+| Outcome   | Meaning                                                                                                                  |
+| --------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `ok`      | The receiver stored the list.                                                                                            |
+| `stale`   | The receiver already has a newer list for this source name, for example from another sender, and changed nothing. Not an error. |
+| `warning` | The list was sent but not stored as a whole; see the code.                                                               |
+| `skipped` | Nothing was sent; see the code.                                                                                          |
+
+| Code                      | Outcome   | Meaning                                                                                                    |
+| ------------------------- | --------- | ---------------------------------------------------------------------------------------------------------- |
+| `not_supported`           | `warning` | The receiver answered `404`: an older receiver without the alias endpoint. Usage export is not affected. |
+| `unavailable`             | `warning` | The receiver answered `503`: it cannot store aliases yet.                                                  |
+| `http_<status>`           | `warning` | Any other error status, for example `http_401` or `http_413`.                                              |
+| `invalid_response`        | `warning` | A success answer that does not match the receiver contract.                                                |
+| `redirect`                | `warning` | The receiver answered with a redirect, which is never followed.                                            |
+| `timeout`                 | `warning` | No answer within 60 seconds.                                                                               |
+| `network`                 | `warning` | The connection to the receiver failed.                                                                     |
+| `aliases_rejected`        | `warning` | The receiver stored the list but rejected some aliases; `rejected` counts them.                            |
+| `too_many_aliases`        | `skipped` | More than 1000 aliases passed the filter.                                                                  |
+| `body_too_large`          | `skipped` | The request would be larger than 1 MiB.                                                                    |
+| `client_keys_unavailable` | `skipped` | The client key list could not be read from CPA, so the aliases could not be checked.                       |
+| `aliases_unavailable`     | `skipped` | The local alias table, the admin credential or the stored export status could not be read.                 |
 
 ## Manual Run
 
@@ -95,10 +170,12 @@ A manual run is refused while another run is in progress, while the receiver URL
 - `POST {receiver}/api/service/gateway-usage` with `Authorization: Bearer <service key>` and a JSON body: `source`, `generatedAt`, an optional `checkpoint` (the last hour fully sent) and `buckets`, each with an hour, its read time, an optional `incomplete: true` and per-key, per-model rows.
 - Hours are UTC hour starts such as `2026-11-29T11:00:00Z`. Model ids longer than 200 characters are shortened to a prefix plus a hash.
 - The body is strict JSON: unknown fields, a duplicate key and model inside one hour, or more than 200 rows are rejected.
+- `PUT {receiver}/api/service/gateway-key-aliases` with the same `Authorization: Bearer <service key>` and a JSON body: `source`, `generatedAt` (when the alias list was read), `aliases` (each with `keyHash`, `alias` and `updatedAtMs`, at most 1000) and an optional `otherKeyHashes` (at most 2000). The body is the complete alias list of the source. The receiver answers `{ stored, removed, rejected, stale }` and keeps the newest list per source by `generatedAt`.
 
 ## Known Limitations
 
-- **All keys are exported.** There is no per-key selection; the receiver decides which keys it bills.
+- **All keys are exported.** There is no per-key selection; the receiver decides which keys it bills. The same holds for key aliases.
+- **One alias sender per source name.** If another tool also sends aliases for the same source name, the receiver keeps whichever list is newer, and the two may disagree on which aliases to send.
 - **Only collected events are exported.** Requests that Manager Server's collector never received from the CPA usage queue are missing from the totals. Keep CPA's usage-queue retention high enough to survive Manager Server restarts.
 - **Late events need a manual run.** Each run re-reads only the last 6 hours before the receiver's position. Events imported from JSONL, or arriving later than that, are sent only by a manual run started from their hour.
 - **Cost is an estimate from the current price table.** Each run recomputes cost from today's model prices. The receiver bills the highest cost it has seen for an hour, so a price increase within the 6-hour lookback is charged and a later price decrease is not refunded.

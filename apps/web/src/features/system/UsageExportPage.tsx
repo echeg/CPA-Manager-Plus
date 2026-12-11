@@ -19,6 +19,7 @@ import {
   UsageExportApiError,
   USAGE_EXPORT_ERROR_SERVICE_KEY_FOR_NEW_RECEIVER,
   USAGE_EXPORT_ERROR_SETTINGS_CHANGED,
+  type UsageExportAliasSync,
   type UsageExportRunSummary,
   type UsageExportSettings,
   type UsageExportSettingsInput,
@@ -137,6 +138,52 @@ function statusWarnings(status: UsageExportStatus, t: TFunction) {
     });
   }
   return warnings;
+}
+
+// Codes of a warning or skipped alias sync that have their own explanation.
+// http_<status> is matched separately; any other code gets the fallback text
+// that names it.
+const ALIAS_SYNC_CODE_KEYS = new Map<string, string>([
+  ['not_supported', 'usage_export.alias_sync.code_not_supported'],
+  ['unavailable', 'usage_export.alias_sync.code_unavailable'],
+  ['aliases_rejected', 'usage_export.alias_sync.code_aliases_rejected'],
+  ['client_keys_unavailable', 'usage_export.alias_sync.code_client_keys_unavailable'],
+  ['too_many_aliases', 'usage_export.alias_sync.code_too_many_aliases'],
+]);
+
+const ALIAS_SYNC_OUTCOME_KEYS = new Map<string, string>([
+  ['ok', 'usage_export.alias_sync.outcome_ok'],
+  ['stale', 'usage_export.alias_sync.outcome_stale'],
+  ['warning', 'usage_export.alias_sync.outcome_warning'],
+  ['skipped', 'usage_export.alias_sync.outcome_skipped'],
+]);
+
+// The detail of an alias sync: the counts when the receiver took the snapshot
+// (ok, or stale when it already had a newer one), otherwise what the code means.
+function aliasSyncDetail(alias: UsageExportAliasSync, t: TFunction): string {
+  if (alias.outcome === 'ok' || alias.outcome === 'stale') {
+    return t('usage_export.alias_sync.counts', {
+      sent: alias.sent,
+      filtered: alias.filtered,
+      stored: alias.stored,
+      removed: alias.removed,
+    });
+  }
+  const httpStatus = /^http_(\d{3})$/.exec(alias.code);
+  if (httpStatus) return t('usage_export.alias_sync.code_http_status', { status: httpStatus[1] });
+  const key = ALIAS_SYNC_CODE_KEYS.get(alias.code);
+  if (key) return t(key, { rejected: alias.rejected });
+  return t('usage_export.alias_sync.code_other', { code: alias.code || '-' });
+}
+
+function aliasSyncText(
+  alias: UsageExportAliasSync,
+  t: TFunction,
+  formatTime: (value: string | null | undefined) => string
+): string {
+  const outcomeKey = ALIAS_SYNC_OUTCOME_KEYS.get(alias.outcome);
+  const outcome = outcomeKey ? t(outcomeKey) : alias.outcome;
+  return [formatTime(alias.at), outcome, aliasSyncDetail(alias, t)].join(' · ');
 }
 
 function runWarnings(run: UsageExportRunSummary, t: TFunction) {
@@ -772,6 +819,14 @@ export function UsageExportPage() {
                           rows: status.last_run.rows_sent,
                           changed: status.last_run.rows_changed,
                         })}
+                    </dd>
+                  </div>
+                )}
+                {status.alias_sync && (
+                  <div>
+                    <dt>{t('usage_export.alias_sync.label')}</dt>
+                    <dd data-testid="usage-export-alias-sync">
+                      {aliasSyncText(status.alias_sync, t, formatTime)}
                     </dd>
                   </div>
                 )}

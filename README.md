@@ -119,7 +119,7 @@ See [Choosing A CPA Panel](https://seakee.github.io/CPA-Manager-Plus/docs/en/gui
 - Run CPAMP Full Mode as one Docker container or a native Linux, macOS, or Windows package for amd64/arm64; the full stack can run alongside CPA.
 - Keep request history, Manager configuration, automation state, and model prices in local files with no account registration or telemetry SDK.
 - Back up SQLite files together with `data.key` to preserve encrypted CPA Management Keys, the usage export service key, and the alerts bot token.
-- Optionally send the hourly usage of every client API key (calls, tokens, estimated cost per model) to an external billing receiver; off by default. See [Usage Export](https://seakee.github.io/CPA-Manager-Plus/docs/en/operations/usage-export.html).
+- Optionally send the hourly usage of every client API key (calls, tokens, estimated cost per model) and the client key aliases (credential-like aliases are filtered out) to an external billing receiver; off by default. See [Usage Export](https://seakee.github.io/CPA-Manager-Plus/docs/en/operations/usage-export.html).
 - Optionally send Telegram alerts when a Claude or Codex subscription stops answering, a provider's subscription pool runs low or is forecast to run out, or requests go to the API-key fallback; off by default. See [Alerts](https://seakee.github.io/CPA-Manager-Plus/docs/en/operations/alerts.html).
 - If you harden the runtime with a read-only root filesystem or a non-root user, give SQLite a writable temporary directory and a writable database file; see [Read-Only Root Filesystem](https://seakee.github.io/CPA-Manager-Plus/docs/en/deployment/docker.html).
 

@@ -3,6 +3,7 @@ package usageexport
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	appmodel "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/monitoring"
 )
 
@@ -49,6 +51,26 @@ type Service struct {
 	// initialDelay is waited before the first scheduled tick.
 	initialDelay time.Duration
 
+	// aliases and clientKeys feed the alias sync that follows every run's
+	// usage uploads; both nil (the default) means no alias sync runs. Set
+	// them with WithAliasSync before the service starts.
+	aliases    aliasSource
+	clientKeys func(context.Context) (CPAKeys, error)
+	// adminKey is the plaintext admin key of the configuration
+	// (CPA_MANAGER_ADMIN_KEY or its file), or empty. The alias sync filters
+	// an alias that contains it, and also checks every alias against the
+	// stored credential. Set it with WithAdminKey.
+	adminKey string
+	// protector seals the admin key fingerprints of the Management Key and
+	// the service key with the data key (newFingerprints); nil stores none of
+	// them. Set it with WithProtector.
+	protector *security.Protector
+	// pendingAdminKeys are admin key fingerprints the alias sync found but
+	// could not store yet (rememberAdminKeys) or found before the run was
+	// cancelled; recordRun stores them too.
+	// Only the run in progress uses them, and runs never overlap.
+	pendingAdminKeys []string
+
 	// baseCtx is the context of every run, scheduled or manual, so a run
 	// never depends on Run having started. StopAndWait cancels it.
 	baseCtx    context.Context
@@ -82,12 +104,47 @@ func New(store settingsStore, analytics analyticsSource) *Service {
 	}
 }
 
-// runOnce performs one export run with the given settings and records its
-// outcome in the stored status, once, after the run. It returns the run's own
-// error; when the run succeeded but the status could not be written, it
-// returns that write error instead. from overrides the window start.
+// WithAliasSync enables the alias sync after every run's usage uploads:
+// aliases reads the local alias table and clientKeys the configured raw client
+// keys and the Management Key the credential filter needs
+// (ClientKeysFromSetup). Without both, no alias sync runs. It must be called
+// before the service starts.
+func (s *Service) WithAliasSync(aliases aliasSource, clientKeys func(context.Context) (CPAKeys, error)) *Service {
+	s.aliases = aliases
+	s.clientKeys = clientKeys
+	return s
+}
+
+// WithAdminKey gives the alias sync the plaintext admin key of the
+// configuration, a secret like the Management Key: an alias that contains it
+// is filtered and its hash is never sent. An empty key changes nothing. It
+// must be called before the service starts.
+func (s *Service) WithAdminKey(adminKey string) *Service {
+	s.adminKey = adminKey
+	return s
+}
+
+// WithProtector gives the alias sync the data key protector that the
+// Management Key and the service key are stored with. The alias sync seals
+// the admin key fingerprint of either key with it, so that fingerprint
+// survives an admin key reset without letting a copy of the database test
+// guesses of the key. Without a protector no fingerprint of either key is
+// stored. It must be called before the service starts.
+func (s *Service) WithProtector(protector *security.Protector) *Service {
+	s.protector = protector
+	return s
+}
+
+// runOnce performs one export run with the given settings, then the alias
+// sync, and records both outcomes in the stored status, once, after the run.
+// It returns the usage run's own error (the alias sync never changes it);
+// when the run succeeded but the status could not be written, it returns
+// that write error instead. from overrides the window start.
 func (s *Service) runOnce(ctx context.Context, settings appmodel.UsageExportSettings, trigger string, from *time.Time) error {
 	summary, gap, runErr := s.export(ctx, settings, trigger, from)
+	// Last success is when the usage uploads finished: the alias sync's
+	// retries only move the finish time.
+	usageFinishedAt := s.now().UTC()
 
 	outcome := "ok"
 	errText := ""
@@ -113,7 +170,17 @@ func (s *Service) runOnce(ctx context.Context, settings appmodel.UsageExportSett
 		}
 	}
 
-	saveErr := s.recordRun(ctx, settings, summary, gap, runErr != nil, errText, from)
+	// The alias sync runs whatever the outcome of the usage uploads: alias
+	// freshness does not depend on usage hours. A URL that did not answer the
+	// state request as the receiver is sent nothing, aliases included.
+	var alias *AliasSyncStatus
+	if ctx.Err() == nil && errors.As(runErr, new(receiverUnverifiedError)) {
+		log.Printf("[usage-export] alias sync: not run, the receiver did not answer the state request; the previous alias sync status stays")
+	} else {
+		alias = s.syncAliases(ctx, settings)
+	}
+
+	saveErr := s.recordRun(ctx, settings, summary, gap, runErr != nil, errText, from, usageFinishedAt, alias)
 	if saveErr != nil {
 		log.Printf("[usage-export] recording the run status failed: %s", sanitizeError(saveErr.Error(), settings.ServiceKey))
 	}
@@ -122,6 +189,15 @@ func (s *Service) runOnce(ctx context.Context, settings appmodel.UsageExportSett
 	}
 	return saveErr
 }
+
+// receiverUnverifiedError wraps the error of a run whose state request
+// failed, or whose cursor a run without a start hour refused as not an hour.
+// That request is the only check that the configured URL is the receiver: it
+// must answer for the run's source with a latestBucket. Its text and error
+// chain are the wrapped error's.
+type receiverUnverifiedError struct{ error }
+
+func (e receiverUnverifiedError) Unwrap() error { return e.error }
 
 // export reads the receiver's cursor, reads every hour of the window, then
 // uploads the hours oldest first. Nothing is uploaded unless every hour was
@@ -139,7 +215,7 @@ func (s *Service) export(ctx context.Context, settings appmodel.UsageExportSetti
 
 	state, err := client.fetchState(ctx)
 	if err != nil {
-		return summary, nil, err
+		return summary, nil, receiverUnverifiedError{err}
 	}
 	now := s.now()
 	if from != nil {
@@ -155,7 +231,15 @@ func (s *Service) export(ctx context.Context, settings appmodel.UsageExportSetti
 	}
 	plan, err := planBuckets(now, state.LatestBucket, from)
 	if err != nil {
-		return summary, nil, fmt.Errorf("planning the hours to send: %w", err)
+		err = fmt.Errorf("planning the hours to send: %w", err)
+		if errors.Is(err, ErrMalformedLatestBucket) {
+			// A run without a start hour, scheduled or manual, refuses a
+			// cursor that is not an hour, so the state answer did not verify
+			// the receiver: it is sent nothing, aliases included. A manual
+			// run with a start hour accepts it.
+			err = receiverUnverifiedError{err}
+		}
+		return summary, nil, err
 	}
 	if plan.firstSkipped != nil {
 		// The gap ends where the capped window starts. A cursor more than 400
@@ -394,7 +478,14 @@ func (r *RunSummary) addBucket(bucket uploadBucket, named bool) {
 // already sanitized. The previous last_success_at is kept by a failed run.
 // gap is a capped run's unsent range; from is the run's manual start hour,
 // which may clear the pending backfill. settings are the ones the run used.
-func (s *Service) recordRun(ctx context.Context, settings appmodel.UsageExportSettings, summary RunSummary, gap *backfillGap, failed bool, errText string, from *time.Time) error {
+// usageFinishedAt, when the usage uploads ended, becomes the last success
+// time of a successful run and is the time the backfill is settled at, so an
+// hour that ages out during the alias sync's retries still counts as sent;
+// the finish time is the time of recording.
+// alias is the run's alias sync result: nil keeps the stored one, and so does
+// a result for a receiver or source the settings no longer name. It never
+// touches the usage fields.
+func (s *Service) recordRun(ctx context.Context, settings appmodel.UsageExportSettings, summary RunSummary, gap *backfillGap, failed bool, errText string, from *time.Time, usageFinishedAt time.Time, alias *AliasSyncStatus) error {
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statusWriteTimeout)
 	defer cancel()
 
@@ -410,19 +501,31 @@ func (s *Service) recordRun(ctx context.Context, settings appmodel.UsageExportSe
 		// that gap, so this run's outcome stays in the log only.
 		return fmt.Errorf("reading the previous run status, so this run's status was not saved: %w", err)
 	}
-	now := s.now()
-	finishedAt := now.UTC()
+	finishedAt := s.now().UTC()
 	state.LastFinishedAt = &finishedAt
 	state.LastRun = &summary
+	// The alias result was sent with the same settings, so one check covers
+	// both it and a manual run's sent gap.
+	sentGap := !failed && from != nil
+	stillConfigured := (sentGap || alias != nil) && s.receiverStillConfigured(writeCtx, settings)
 	var sentFrom *time.Time
-	if !failed && from != nil && s.receiverStillConfigured(writeCtx, settings) {
+	if sentGap && stillConfigured {
 		sentFrom = from
 	}
-	state.applyBackfill(gap, sentFrom, now)
+	// A later read clamps the stored gap again, so settling it at the end of
+	// the uploads never offers an hour the receiver refuses.
+	state.applyBackfill(gap, sentFrom, usageFinishedAt)
+	if alias != nil && stillConfigured {
+		state.AliasSync = alias
+	}
+	// The alias sync's own write of an admin key fingerprint failed: this
+	// write stores it instead.
+	state.AdminKeyFingerprints = mergeFingerprints(state.AdminKeyFingerprints, s.pendingAdminKeys)
 	if failed {
 		state.LastError = errText
 	} else {
-		state.LastSuccessAt = &finishedAt
+		succeededAt := usageFinishedAt.UTC()
+		state.LastSuccessAt = &succeededAt
 		state.LastError = ""
 	}
 	data, err := json.Marshal(state)
@@ -432,23 +535,25 @@ func (s *Service) recordRun(ctx context.Context, settings appmodel.UsageExportSe
 	if err := s.store.SaveUsageExportState(writeCtx, data); err != nil {
 		return fmt.Errorf("saving the run status: %w", err)
 	}
+	s.pendingAdminKeys = nil
 	return nil
 }
 
 // receiverStillConfigured reports whether the stored settings still name the
-// receiver and source a run used. A manual run that sent a gap to a receiver
-// that was replaced while it ran has not sent it to the replacement, so the
-// gap must stay pending. A failed read counts as changed.
+// receiver and source a run used. What the run sent to a receiver that was
+// replaced while it ran says nothing about the replacement: a manual run's
+// gap stays pending and the alias result is not recorded. A failed read
+// counts as changed.
 func (s *Service) receiverStillConfigured(ctx context.Context, used appmodel.UsageExportSettings) bool {
 	current, _, err := s.store.LoadUsageExportSettings(ctx)
 	if err != nil {
-		log.Printf("[usage-export] reading the settings to confirm the receiver failed; the pending backfill stays: %v", err)
+		log.Printf("[usage-export] reading the settings to confirm the receiver failed; the pending backfill and the previous alias sync status stay: %v", err)
 		return false
 	}
 	if sameReceiver(current, used) {
 		return true
 	}
-	log.Printf("[usage-export] the receiver or source changed while the manual run was sending; the pending backfill stays for the new receiver")
+	log.Printf("[usage-export] the receiver or source changed while the run was sending; the pending backfill stays for the new receiver and the alias sync result is not recorded")
 	return false
 }
 
