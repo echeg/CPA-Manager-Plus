@@ -462,6 +462,8 @@
     "guide": "Guide",
     "usage_maintenance": "Usage Maintenance",
     "usage_maintenance_short": "Maintenance",
+    "alerts": "Alerts",
+    "alerts_short": "Alerts",
     "quota_management": "Quota Management"
   },
   "usage_maintenance": {

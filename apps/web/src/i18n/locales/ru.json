@@ -466,6 +466,8 @@
     "guide": "Гайд",
     "usage_maintenance": "Обслуживание использования",
     "usage_maintenance_short": "Обслуживание",
+    "alerts": "Оповещения",
+    "alerts_short": "Оповещения",
     "quota_management": "Управление квотами"
   },
   "usage_maintenance": {

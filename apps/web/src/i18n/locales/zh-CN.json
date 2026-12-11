@@ -460,6 +460,8 @@
     "guide": "指南",
     "usage_maintenance": "用量维护",
     "usage_maintenance_short": "维护",
+    "alerts": "告警",
+    "alerts_short": "告警",
     "quota_management": "配额管理"
   },
   "usage_maintenance": {

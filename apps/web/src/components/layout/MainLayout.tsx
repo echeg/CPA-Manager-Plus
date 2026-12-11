@@ -17,6 +17,7 @@ import { MainRoutes } from '@/router/MainRoutes';
 import { buildStamp } from './buildStamp';
 import {
   IconGithub,
+  IconSidebarAlerts,
   IconSidebarAuthFiles,
   IconSidebarConfig,
   IconSidebarDashboard,
@@ -77,6 +78,7 @@ const sidebarIcons: Record<string, ReactNode> = {
   plugins: <IconSidebarPlugins size={SIDEBAR_ICON_SIZE} />,
   config: <IconSidebarConfig size={SIDEBAR_ICON_SIZE} />,
   logs: <IconSidebarLogs size={SIDEBAR_ICON_SIZE} />,
+  alerts: <IconSidebarAlerts size={SIDEBAR_ICON_SIZE} />,
   system: <IconSidebarSystem size={SIDEBAR_ICON_SIZE} />,
   guide: <IconSidebarGuide size={SIDEBAR_ICON_SIZE} />,
 };
@@ -561,6 +563,17 @@ function MainLayoutContent({ routeBase = '', demoMode = false }: MainLayoutProps
       shortLabel: navShortLabel('nav.logs', t('nav.logs')),
       icon: sidebarIcons.logs,
     },
+    // Alerts run inside Manager Server, so the page is useless without it.
+    ...(featureAvailability.managerServiceAvailable
+      ? [
+          {
+            path: '/system/alerts',
+            label: t('nav.alerts'),
+            shortLabel: navShortLabel('nav.alerts', t('nav.alerts')),
+            icon: sidebarIcons.alerts,
+          },
+        ]
+      : []),
   ];
   const pluginControlNavItems: NavItem[] = pluginControlMenuVisible
     ? [
@@ -988,7 +1001,9 @@ function MainLayoutContent({ routeBase = '', demoMode = false }: MainLayoutProps
                     to={prefixRouteBase(item.path, routeBase)}
                     end={item.path === '/' || item.exact}
                     className={({ isActive }) =>
-                      `nav-item ${isActive || matchesNavPath(item, currentPath) ? 'active' : ''}`
+                      // Only the longest matching item is active, so /system/alerts
+                      // highlights Alerts and not System as well.
+                      `nav-item ${(activeNavItem ? activeNavItem.path === item.path : isActive) ? 'active' : ''}`
                     }
                     onClick={() => setSidebarOpen(false)}
                     title={item.label}
