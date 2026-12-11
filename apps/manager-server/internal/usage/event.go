@@ -1338,6 +1338,14 @@ func maxInt64(left, right int64) int64 {
 	return right
 }
 
+// HashAPIKey returns the Event.APIKeyHash form of a raw client API key: the
+// lowercase SHA-256 hex of the trimmed key, exactly as NormalizeRaw computes
+// it. Unlike NormalizeOpaqueHashForPersistence it hashes a key that already
+// looks like a 64-char hex digest too.
+func HashAPIKey(key string) string {
+	return hashString(key)
+}
+
 func hashString(value string) string {
 	trimmed := strings.TrimSpace(value)
 	if trimmed == "" {

@@ -26,7 +26,7 @@ The CPA connection is the one Manager Server uses for everything else: the envir
 | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------ | ----------------------------------------------------------------------------- |
 | Subscription down | A Claude or Codex subscription (OAuth) credential has at least 3 counted failures (401, 403, 408, 5xx, network error) and no success for the **down after** time.                                 | critical           | The next successful request, or the credential is removed or disabled in CPA. |
 | Pool capacity     | The enabled subscriptions of a provider that are neither quota-blocked nor unavailable drop to the **capacity threshold** or fewer. The message has "N of M" and the soonest reset.               | warning; critical at 0 | More subscriptions than the threshold are available again, or the provider has no enabled subscriptions left. |
-| Pool forecast     | The weekly limits of a provider's pool are forecast to run out within the **forecast horizon**.                                                                                                   | warning            | The forecast moves past the horizon.                                          |
+| Pool forecast     | The weekly limits of a provider's pool are forecast to run out within the **forecast horizon**.                                                                                                   | warning            | The forecast moves past the horizon plus a margin (a tenth of the horizon, at least 1 h). |
 | API-key fallback  | A request is served by the API-key fallback of a routing profile, or a Claude request is moved to Codex.                                                                                          | warning            | The **fallback quiet window** passes without such requests; the message has the request count and duration. |
 | CPA unreachable   | The CPA poll has failed for 5 minutes.                                                                                                                                                           | critical           | The next successful poll.                                                     |
 
@@ -95,8 +95,10 @@ Each message is saved as pending before it is sent and removed once Telegram acc
 
 - Only the weekly window is used: the Claude 7-day limit and the longest Codex window.
 - Each credential's burn rate is its usage change over the last 6 hours. Codex credentials are weighted by plan (plus 0.05, pro 5x and business premium 5x 0.25, pro 20x 1, unknown 1); every Claude credential weighs 1.
-- Pool demand is assumed constant: CPA moves the traffic of an exhausted credential to the others. A credential's capacity comes back at its reset, and a blocked credential counts as fully used until then.
+- Pool demand is assumed constant: CPA moves the traffic of an exhausted credential to the others, so a newly blocked credential's recent usage stays in the pool's burn rate. A credential's capacity comes back at its reset.
+- A blocked credential counts as fully used until its block ends. A block that ends before the weekly reset (a 5-hour limit or a per-model cooldown) gives back only the weekly capacity the credential has left; the rest comes back at the weekly reset.
 - The pool is simulated forward in 15-minute steps up to the horizon. A pool whose every subscription is blocked is reported as empty now.
+- A firing forecast alert ends only once the pool lasts past the horizon by a margin of a tenth of the horizon, at least 1 hour (1.2 h for the default 12 h). A burn rate that wobbles while the run-out time crosses the horizon therefore does not send a series of alert and recovery messages.
 
 ## Known Limitations
 

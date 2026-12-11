@@ -33,7 +33,7 @@ func fallbackRouting() RoutingState {
 			ProviderCodex:  {Mode: "subscription", APICredential: fallbackCodexCredential, FallbackTarget: fallbackTargetAPI},
 		}},
 		KeyProfiles: []KeyRoutingProfile{{
-			KeyHash: usage.NormalizeOpaqueHashForPersistence(fallbackKeyedClientKey),
+			KeyHash: usage.HashAPIKey(fallbackKeyedClientKey),
 			Profile: RoutingProfile{Providers: map[string]ProviderRouting{
 				ProviderClaude: {Mode: routingModeAPI, APICredential: fallbackClaudeCredential, FallbackTarget: "off"},
 			}},
@@ -83,8 +83,8 @@ func firingFallback(conditions []Condition) map[string]Condition {
 }
 
 func TestFallbackDetectorClassification(t *testing.T) {
-	sharedKey := usage.NormalizeOpaqueHashForPersistence("sk-test-shared-client-000000000000000000000000000000000000000000000")
-	keyedHash := usage.NormalizeOpaqueHashForPersistence(fallbackKeyedClientKey)
+	sharedKey := usage.HashAPIKey("sk-test-shared-client-000000000000000000000000000000000000000000000")
+	keyedHash := usage.HashAPIKey(fallbackKeyedClientKey)
 	cases := []struct {
 		name       string
 		event      usage.Event

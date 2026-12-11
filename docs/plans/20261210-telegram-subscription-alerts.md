@@ -218,6 +218,7 @@
   - non-2xx, timeout, oversized body, invalid JSON;
   - a hostile body echoing the management key and a raw client key never reaches error text or logs (`assertNoSecrets`).
 - [x] run `cd apps/manager-server && go test ./internal/service/alerting/...` - must pass before task 2
+- ➕ Review: key profiles are hashed with `usage.HashAPIKey` (exported from `usage.hashString`, the collector's own `APIKeyHash`), not `NormalizeOpaqueHashForPersistence`. The latter keeps a 64-char hex key as is, so a client key made with `openssl rand -hex 32` never matched its events and stayed raw in memory. A test feeds the event hash through `usage.NormalizeRaw`.
 
 ### Task 2: Codex plan weights
 - [x] create `alerting/planweight.go`:
@@ -336,6 +337,7 @@
   - "blocked" means `quota_blocked`; it returns at a future `next_retry_after`, else a future weekly reset, else stays exhausted for the horizon;
   - a non-blocked credential whose weekly reset already passed counts as unused; an unknown weekly window counts as no coverage (insufficient data);
   - `not_within_horizon` gives a `SeverityNone` condition carrying `horizon_hours`, so a firing forecast resolves with "lasts beyond N h".
+- ➕ Review 2: a blocked credential's 6 h slope stays in the pool burn, so demand does not drop the moment a credential is blocked. `quota_blocked` also covers short-window and per-model 429 cooldowns (CPA fork `sdk/cliproxy/auth/types.go` `hasActiveQuotaBlock`), so a block that ends before the weekly reset gives back only `w·(100 - weekly used)` at `next_retry_after` and the rest at the weekly reset. A firing forecast resolves only once the ETA is past the horizon by `max(horizon/10, 1 h)` (`ForecastResult.HoldETAAtMS`, `Engine.IsFiring`), so it does not flap while the ETA crosses the horizon.
 - ➕ Review: the forecast stays gated for the whole kind, as decided above. A non-blocked credential with no quota data yet keeps its provider at `insufficient_data` until it serves a request, and while any provider is insufficient neither provider's forecast fires or resolves; the docs state this limit. Per-provider gating would also need per-provider silent adoption, so it was left out.
 - [x] write table tests:
   - a steady burn empties at the expected step; a reset inside the horizon postpones exhaustion;

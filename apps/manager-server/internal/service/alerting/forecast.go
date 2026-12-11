@@ -23,7 +23,18 @@ const (
 	// "reset after seconds": the reset must move forward by more than this to
 	// start a new cycle.
 	forecastCycleResetTolerance = 10 * time.Minute
+	// forecastMinResolveMargin is the smallest resolve margin; see
+	// forecastResolveMargin.
+	forecastMinResolveMargin = time.Hour
 )
+
+// forecastResolveMargin is the hysteresis of a firing forecast: it resolves
+// only once the pool lasts past the horizon by max(horizon/10, 1 h), so a
+// slope that wobbles while the ETA crosses the horizon does not flap the
+// alert.
+func forecastResolveMargin(horizon time.Duration) time.Duration {
+	return max(horizon/10, forecastMinResolveMargin)
+}
 
 // Forecast statuses.
 const (
@@ -53,6 +64,10 @@ type ForecastResult struct {
 	RemainingPercent float64
 	BurnPerHour      float64
 	HorizonHours     int
+	// HoldETAAtMS is an ETA past the horizon but within the resolve margin
+	// (status not_within_horizon). A forecast that is already firing stays
+	// firing on it.
+	HoldETAAtMS int64
 }
 
 // WeightFunc returns the forecast weight of a credential; Weight is the
@@ -180,9 +195,11 @@ type forecastReset struct {
 // the poll; a provider without any gives no result.
 //
 // The model:
-//   - a quota_blocked credential counts as 100% used and burns nothing until
-//     it returns (next_retry_after, else its weekly reset), and needs no
-//     samples;
+//   - a quota_blocked credential counts as 100% used until it returns
+//     (next_retry_after, else its weekly reset) and needs no coverage. Its
+//     recent slope stays in the pool burn. A block that ends before the
+//     weekly reset gives back only w·(100-weekly used); the rest returns at
+//     the weekly reset;
 //   - every other credential needs >= 1 h of sample coverage in its current
 //     cycle, else the provider's result is insufficient_data;
 //   - a credential whose weekly reset already passed counts as unused;
@@ -220,13 +237,29 @@ func Forecast(now time.Time, credentials []CredentialState, samples *ForecastSam
 		p.capacity += w * 100
 
 		if c.QuotaBlocked {
+			// The demand it served before the block stays in the pool: CPA
+			// moves it to the others, whose slopes pick it up only gradually.
+			burn := burnPerHour(now, samples.Samples(c.AuthIndex))
+			p.burn += w * burn
 			returnAt := c.NextRetryAfter
 			if !returnAt.After(now) {
 				returnAt = c.Weekly.ResetAt
 			}
-			if returnAt.After(now) {
-				p.resets = append(p.resets, forecastReset{at: returnAt, amount: w * 100})
+			if !returnAt.After(now) {
+				continue
 			}
+			if c.Weekly.Known && c.Weekly.ResetAt.After(returnAt) {
+				// A block that ends before the weekly reset (a short window
+				// or a per-model cooldown) gives back only the weekly
+				// capacity left; the rest returns at the weekly reset.
+				used := clampPercent(c.Weekly.UsedPercent)
+				usedAtReset := math.Min(100, used+burn*c.Weekly.ResetAt.Sub(returnAt).Hours())
+				p.resets = append(p.resets,
+					forecastReset{at: returnAt, amount: w * (100 - used)},
+					forecastReset{at: c.Weekly.ResetAt, amount: w * usedAtReset})
+				continue
+			}
+			p.resets = append(p.resets, forecastReset{at: returnAt, amount: w * 100})
 			continue
 		}
 
@@ -262,10 +295,15 @@ func Forecast(now time.Time, credentials []CredentialState, samples *ForecastSam
 		}
 		result.RemainingPercent = roundTenth(100 * p.remaining / p.capacity)
 		result.BurnPerHour = roundTenth(100 * p.burn / p.capacity)
-		if eta, ok := simulatePool(now, horizon, p.remaining, p.burn, p.capacity, p.resets); ok {
+		eta, empty := simulatePool(now, horizon+forecastResolveMargin(horizon), p.remaining, p.burn, p.capacity, p.resets)
+		switch {
+		case empty && !eta.After(now.Add(horizon)):
 			result.Status = ForecastOK
 			result.ETAAtMS = eta.UnixMilli()
-		} else {
+		case empty:
+			result.Status = ForecastNotWithinHorizon
+			result.HoldETAAtMS = eta.UnixMilli()
+		default:
 			result.Status = ForecastNotWithinHorizon
 		}
 		results = append(results, result)
@@ -274,15 +312,15 @@ func Forecast(now time.Time, credentials []CredentialState, samples *ForecastSam
 }
 
 // simulatePool steps the pool forward and returns the first step time at
-// which it is empty, or false when it lasts past the horizon.
-func simulatePool(now time.Time, horizon time.Duration, remaining, burn, capacity float64, resets []forecastReset) (time.Time, bool) {
+// which it is empty, or false when it lasts past now+until.
+func simulatePool(now time.Time, until time.Duration, remaining, burn, capacity float64, resets []forecastReset) (time.Time, bool) {
 	if remaining <= 0 {
 		return now, true
 	}
 	sort.Slice(resets, func(i, j int) bool { return resets[i].at.Before(resets[j].at) })
 	next := 0
 	stepHours := forecastStep.Hours()
-	end := now.Add(horizon)
+	end := now.Add(until)
 	for t := now.Add(forecastStep); !t.After(end); t = t.Add(forecastStep) {
 		remaining -= burn * stepHours
 		for next < len(resets) && !resets[next].at.After(t) {
@@ -299,9 +337,11 @@ func simulatePool(now time.Time, horizon time.Duration, remaining, burn, capacit
 // ForecastConditions turns forecast results into forecast:<provider>
 // conditions: warning when the pool runs out within the horizon, otherwise a
 // SeverityNone condition that resolves a firing key with the horizon in its
-// message. ok is false when any provider has insufficient data; the service
-// must then not apply the forecast kind on this tick.
-func ForecastConditions(results []ForecastResult) (conditions []Condition, ok bool) {
+// message. A key that firing reports as firing stays a warning while its ETA
+// is within the resolve margin past the horizon; firing may be nil. ok is
+// false when any provider has insufficient data; the service must then not
+// apply the forecast kind on this tick.
+func ForecastConditions(results []ForecastResult, firing func(key string) bool) (conditions []Condition, ok bool) {
 	conditions = make([]Condition, 0, len(results))
 	for _, r := range results {
 		if r.Status == ForecastInsufficientData {
@@ -313,13 +353,18 @@ func ForecastConditions(results []ForecastResult) (conditions []Condition, ok bo
 			BurnPerHour:      r.BurnPerHour,
 			HorizonHours:     r.HorizonHours,
 		}
+		key := KindForecast + ":" + r.Provider
 		severity := SeverityNone
-		if r.Status == ForecastOK {
+		switch {
+		case r.Status == ForecastOK:
 			severity = SeverityWarning
 			data.ETAAtMS = r.ETAAtMS
+		case r.HoldETAAtMS != 0 && firing != nil && firing(key):
+			severity = SeverityWarning
+			data.ETAAtMS = r.HoldETAAtMS
 		}
 		conditions = append(conditions, Condition{
-			Key:      KindForecast + ":" + r.Provider,
+			Key:      key,
 			Kind:     KindForecast,
 			Severity: severity,
 			Data:     data,
@@ -348,9 +393,11 @@ func (f *Forecaster) Record(now time.Time, credentials []CredentialState) {
 
 // Evaluate forecasts the pools, keeps the results for status and returns the
 // conditions and whether the forecast kind may be applied on this tick.
-func (f *Forecaster) Evaluate(now time.Time, credentials []CredentialState, horizon time.Duration) ([]Condition, bool) {
+// firing reports the forecast keys that are firing now (see
+// ForecastConditions).
+func (f *Forecaster) Evaluate(now time.Time, credentials []CredentialState, horizon time.Duration, firing func(key string) bool) ([]Condition, bool) {
 	f.latest = Forecast(now, credentials, f.samples, nil, horizon)
-	return ForecastConditions(f.latest)
+	return ForecastConditions(f.latest, firing)
 }
 
 // Latest returns a copy of the latest result per provider.

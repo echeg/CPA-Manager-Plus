@@ -277,7 +277,7 @@ func TestFetchRoutingParsesProfiles(t *testing.T) {
 		t.Fatalf("got %d key profiles, want 1 (the empty key is dropped)", len(routing.KeyProfiles))
 	}
 	keyProfile := routing.KeyProfiles[0]
-	if want := usage.NormalizeOpaqueHashForPersistence(testRawClientKey); keyProfile.KeyHash != want {
+	if want := usage.HashAPIKey(testRawClientKey); keyProfile.KeyHash != want {
 		t.Fatalf("key hash = %q, want %q", keyProfile.KeyHash, want)
 	}
 	keyCodex := keyProfile.Profile.Providers[ProviderCodex]
@@ -304,7 +304,7 @@ func TestRoutingProfileForKeyHash(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchRouting: %v", err)
 	}
-	hash := usage.NormalizeOpaqueHashForPersistence(testRawClientKey)
+	hash := usage.HashAPIKey(testRawClientKey)
 
 	for _, candidate := range []string{hash, strings.ToUpper(hash), " " + hash + " "} {
 		if got := routing.ProfileForKeyHash(candidate).Providers[ProviderClaude].Mode; got != "api" {
@@ -316,6 +316,34 @@ func TestRoutingProfileForKeyHash(t *testing.T) {
 			t.Fatalf("ProfileForKeyHash(%q) claude mode = %q, want the shared profile", candidate, got)
 		}
 	}
+}
+
+// A client key that is itself 64 hex characters (openssl rand -hex 32) must
+// still be hashed, because the collector hashes every key it sees.
+func TestRoutingHexClientKeyMatchesCollectorHash(t *testing.T) {
+	const hexKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	routingBody := fmt.Sprintf(`{"shared":{"providers":{"claude":{"mode":"subscription","api-credential":"claude-api","fallback":{"target":"api"}}}},
+		"keys":[{"key":%q,"profile":{"providers":{"claude":{"mode":"api","api-credential":"claude-api"}}}}]}`, hexKey)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(routingBody))
+	}))
+	t.Cleanup(server.Close)
+
+	routing, err := NewCPAClient(nil).FetchRouting(context.Background(), server.URL, testManagementKey)
+	if err != nil {
+		t.Fatalf("FetchRouting: %v", err)
+	}
+	event, err := usage.NormalizeRaw([]byte(fmt.Sprintf(`{"provider":"claude","api_key":%q}`, hexKey)))
+	if err != nil {
+		t.Fatalf("NormalizeRaw: %v", err)
+	}
+	if event.APIKeyHash == "" {
+		t.Fatal("collector event has no APIKeyHash")
+	}
+	if got := routing.ProfileForKeyHash(event.APIKeyHash).Providers[ProviderClaude].Mode; got != "api" {
+		t.Fatalf("collector-hashed event resolved to mode %q, want the key profile", got)
+	}
+	assertNoSecrets(t, []string{fmt.Sprintf("%+v", routing), fmt.Sprintf("%#v", routing)}, hexKey)
 }
 
 func TestFetchErrors(t *testing.T) {

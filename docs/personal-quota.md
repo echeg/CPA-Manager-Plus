@@ -664,7 +664,7 @@ message when it starts and one when it ends; a long alert is not repeated.
 | --- | --- | --- | --- | --- |
 | Subscription down (`down`) | an OAuth Claude or Codex credential has at least 3 failures counted (401, 403, 408, 5xx, network error) and no success for **5 min** (1..60) | critical | the next successful request, or the credential is removed or disabled in CPA | on |
 | Pool capacity (`capacity`) | the enabled subscriptions of a provider that are neither `quota_blocked` nor `unavailable` drop to the **threshold 1** (0..50) or fewer; critical at 0. The text has "N of M" and the soonest `next_retry_after` | warning / critical | more subscriptions than the threshold are available | on |
-| Pool forecast (`forecast`) | the weekly limits of a provider's pool are forecast to run out within **12 h** (1..72) | warning | the forecast moves past the horizon | on |
+| Pool forecast (`forecast`) | the weekly limits of a provider's pool are forecast to run out within **12 h** (1..72) | warning | the forecast moves past the horizon plus a margin (a tenth of it, at least 1 h) | on |
 | API-key fallback (`fallback`) | a request is served by the API-key fallback of a routing profile, or a Claude request is moved to Codex | warning | **15 min** (1..240) pass without such requests; the message has the request count and duration | on |
 | CPA unreachable (`cpa_unreachable`) | the CPA poll has failed for 5 min | critical | the next successful poll | on |
 
@@ -683,9 +683,14 @@ The forecast uses the weekly window only (Claude 7d; the longest Codex window). 
 takes each credential's burn rate over the last 6 hours, weights Codex credentials by
 plan (plus 0.05, pro 5x and business premium 5x 0.25, pro 20x 1, unknown 1),
 assumes the pool demand stays constant (CPA moves an exhausted credential's traffic
-to the others), adds a credential's capacity back at its reset, and steps forward in
-15-minute steps. A blocked credential counts as fully used until its reset. A pool
-whose every subscription is blocked fires the forecast too ("empty now").
+to the others, so a newly blocked credential's recent burn stays in the pool), adds a
+credential's capacity back at its reset, and steps forward in 15-minute steps. A
+blocked credential counts as fully used until its block ends; a block that ends before
+the weekly reset (5 h limit, per-model cooldown) gives back only the weekly capacity
+left, the rest at the weekly reset. A pool whose every subscription is blocked fires
+the forecast too ("empty now"). A firing forecast resolves only once the pool lasts
+past the horizon by a tenth of it, at least 1 h, so it does not flap around the
+horizon.
 
 ### Telegram setup
 

@@ -399,6 +399,12 @@ func (e *Engine) Firing() []FiringCondition {
 	return out
 }
 
+// IsFiring reports whether key is firing.
+func (e *Engine) IsFiring(key string) bool {
+	_, ok := e.firing[key]
+	return ok
+}
+
 // History returns the history, oldest first.
 func (e *Engine) History() []HistoryEntry {
 	return append([]HistoryEntry(nil), e.history...)

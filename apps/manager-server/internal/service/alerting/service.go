@@ -447,7 +447,7 @@ func (s *Service) evaluate(now time.Time, settings appmodel.AlertSettings, crede
 	if polled {
 		results[KindCapacity] = evaluation{conditions: CapacityConditions(now, settings, credentials), valid: true}
 		horizon := time.Duration(settings.ForecastHorizonHours) * time.Hour
-		conditions, ok := s.forecaster.Evaluate(now, credentials, horizon)
+		conditions, ok := s.forecaster.Evaluate(now, credentials, horizon, s.engine.IsFiring)
 		results[KindForecast] = evaluation{conditions: conditions, valid: ok}
 	}
 

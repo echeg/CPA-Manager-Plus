@@ -403,7 +403,7 @@ func fallbackEvents(at time.Time, count int) []usage.Event {
 			Provider:    ProviderClaude,
 			AuthType:    AuthTypeAPIKey,
 			AuthIndex:   "claude-api",
-			APIKeyHash:  usage.NormalizeOpaqueHashForPersistence("some-other-client-key"),
+			APIKeyHash:  usage.HashAPIKey("some-other-client-key"),
 			TimestampMS: at.UnixMilli(),
 		})
 	}
@@ -519,6 +519,23 @@ func TestAcceptance_ForecastFiresUnderHorizon(t *testing.T) {
 	if codex := h.svc.Status().Forecast.Codex; codex.State != ForecastInsufficientData {
 		t.Fatalf("codex forecast without credentials = %+v", codex)
 	}
+
+	// Usage stops: the 6 h slope eases off and the ETA moves just past the
+	// horizon, inside the 1.2 h resolve margin, so the alert holds without a
+	// message. Once the ETA is past the margin it resolves.
+	for i := 0; i < 3; i++ {
+		h.clock.Advance(15 * time.Minute)
+		tickAt()
+	}
+	if got := h.svc.Status().Forecast.Claude.State; got != ForecastNotWithinHorizon {
+		t.Fatalf("forecast inside the resolve margin = %s", got)
+	}
+	h.requireMessages(1)
+	h.requireFiring("forecast:claude=warning")
+	h.clock.Advance(15 * time.Minute)
+	tickAt()
+	h.requireMessages(2)
+	h.requireFiring()
 	h.assertClean()
 }
 

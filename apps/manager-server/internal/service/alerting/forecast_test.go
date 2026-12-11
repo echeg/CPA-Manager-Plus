@@ -24,6 +24,10 @@ type fcCred struct {
 	blocked bool
 	// retryIn is next_retry_after from now for a blocked credential.
 	retryIn time.Duration
+	// blockedFor is how long a blocked credential has been blocked: its
+	// samples rise by burn until then and stay flat since (burn zero: flat).
+	// A blocked credential's weekly used is used, or 100 when unset.
+	blockedFor time.Duration
 }
 
 func (c fcCred) state(i int) CredentialState {
@@ -47,7 +51,9 @@ func (c fcCred) state(i int) CredentialState {
 		state.Status = "error"
 		state.QuotaBlocked = true
 		state.Unavailable = true
-		state.Weekly.UsedPercent = 100
+		if c.used == 0 {
+			state.Weekly.UsedPercent = 100
+		}
 		if c.retryIn > 0 {
 			state.NextRetryAfter = forecastNow.Add(c.retryIn)
 		}
@@ -85,6 +91,8 @@ func buildForecast(t *testing.T, creds []fcCred) ([]CredentialState, *ForecastSa
 				state.Weekly = WeeklyWindow{}
 			} else if !c.blocked {
 				state.Weekly.UsedPercent = c.used - c.burn*back.Hours()
+			} else if back > c.blockedFor {
+				state.Weekly.UsedPercent -= c.burn * (back - c.blockedFor).Hours()
 			}
 			poll = append(poll, state)
 		}
@@ -155,6 +163,22 @@ func TestForecast(t *testing.T) {
 				ETAAtMS: forecastNow.Add(6*time.Hour + 15*time.Minute).UnixMilli(), RemainingPercent: 50, BurnPerHour: 8}},
 		},
 		{
+			name:    "an ETA inside the resolve margin past the horizon is held, not reported",
+			creds:   []fcCred{{used: 50, burn: 4}},
+			horizon: 12 * time.Hour,
+			// 50/4 = 12.5 h: past the 12 h horizon, inside its 1.2 h margin
+			want: []ForecastResult{{Provider: ProviderClaude, Status: ForecastNotWithinHorizon,
+				RemainingPercent: 50, BurnPerHour: 4, HoldETAAtMS: forecastNow.Add(12*time.Hour + 30*time.Minute).UnixMilli()}},
+		},
+		{
+			name:    "an ETA past the resolve margin is not held",
+			creds:   []fcCred{{used: 50, burn: 3.5}},
+			horizon: 12 * time.Hour,
+			// 50/3.5 = 14.3 h: past the 13.2 h resolve horizon
+			want: []ForecastResult{{Provider: ProviderClaude, Status: ForecastNotWithinHorizon,
+				RemainingPercent: 50, BurnPerHour: 3.5}},
+		},
+		{
 			name:    "a flat idle credential over 7 h burns 0",
 			creds:   []fcCred{{used: 30, history: 7 * time.Hour}},
 			horizon: 12 * time.Hour,
@@ -162,15 +186,48 @@ func TestForecast(t *testing.T) {
 				RemainingPercent: 70, BurnPerHour: 0}},
 		},
 		{
-			name: "blocked credentials need no coverage and come back at next_retry_after",
+			name: "a weekly-blocked credential needs no coverage and comes back in full at its reset",
 			creds: []fcCred{
 				{used: 90, burn: 10},
-				{blocked: true, retryIn: 30 * time.Minute},
+				{blocked: true, retryIn: 30 * time.Minute, resetIn: 30 * time.Minute},
 			},
 			horizon: 12 * time.Hour,
 			// R = 10, B = 10; 5 left at 30 min, +100 = 105, then 10.5 h more
 			want: []ForecastResult{{Provider: ProviderClaude, Status: ForecastOK,
 				ETAAtMS: forecastNow.Add(11 * time.Hour).UnixMilli(), RemainingPercent: 5, BurnPerHour: 5}},
+		},
+		{
+			name: "a short-window block gives back only the weekly capacity left",
+			creds: []fcCred{
+				{used: 90, burn: 10},
+				{blocked: true, used: 70, retryIn: 30 * time.Minute},
+			},
+			horizon: 12 * time.Hour,
+			// R = 10, B = 10; 5 left at 30 min, +30 (100-70) = 35, then 3.5 h more
+			want: []ForecastResult{{Provider: ProviderClaude, Status: ForecastOK,
+				ETAAtMS: forecastNow.Add(4 * time.Hour).UnixMilli(), RemainingPercent: 5, BurnPerHour: 5}},
+		},
+		{
+			name: "a short-window block returns the rest at the weekly reset",
+			creds: []fcCred{
+				{used: 90, burn: 10},
+				{blocked: true, used: 70, retryIn: 30 * time.Minute, resetIn: 3 * time.Hour},
+			},
+			horizon: 12 * time.Hour,
+			// 35 at 30 min, 10 at 3 h, +70 = 80, then 8 h more
+			want: []ForecastResult{{Provider: ProviderClaude, Status: ForecastOK,
+				ETAAtMS: forecastNow.Add(11 * time.Hour).UnixMilli(), RemainingPercent: 5, BurnPerHour: 5}},
+		},
+		{
+			name: "a newly blocked credential's demand stays in the pool burn",
+			creds: []fcCred{
+				{used: 50, burn: 2, history: 6 * time.Hour},
+				{blocked: true, burn: 6, blockedFor: 2 * time.Hour, retryIn: 24 * time.Hour, history: 6 * time.Hour},
+			},
+			horizon: 12 * time.Hour,
+			// the blocked slope over 6 h is (100-76)/6 = 4: R = 50, B = 6 -> 8.5 h
+			want: []ForecastResult{{Provider: ProviderClaude, Status: ForecastOK,
+				ETAAtMS: forecastNow.Add(8*time.Hour + 30*time.Minute).UnixMilli(), RemainingPercent: 25, BurnPerHour: 3}},
 		},
 		{
 			name: "a blocked credential without a known return stays exhausted",
@@ -373,7 +430,7 @@ func TestForecastConditions(t *testing.T) {
 		{Provider: ProviderClaude, Status: ForecastOK, ETAAtMS: eta, RemainingPercent: 20, BurnPerHour: 4, HorizonHours: 12},
 		{Provider: ProviderCodex, Status: ForecastNotWithinHorizon, RemainingPercent: 80, BurnPerHour: 1, HorizonHours: 12},
 	}
-	got, ok := ForecastConditions(results)
+	got, ok := ForecastConditions(results, nil)
 	want := []Condition{
 		{Key: "forecast:claude", Kind: KindForecast, Severity: SeverityWarning,
 			Data: AlertData{Provider: ProviderClaude, ETAAtMS: eta, RemainingPercent: 20, BurnPerHour: 4, HorizonHours: 12}},
@@ -385,19 +442,19 @@ func TestForecastConditions(t *testing.T) {
 	}
 
 	results[1].Status = ForecastInsufficientData
-	if got, ok := ForecastConditions(results); ok || got != nil {
+	if got, ok := ForecastConditions(results, nil); ok || got != nil {
 		t.Fatalf("ForecastConditions() with insufficient data = %+v, %v; want nil, false", got, ok)
 	}
 
 	// End to end through the engine: the firing forecast resolves with the
 	// horizon once the pool lasts beyond it.
 	engine := NewEngine(State{})
-	conds, _ := ForecastConditions(results[:1])
+	conds, _ := ForecastConditions(results[:1], nil)
 	if tr := engine.Apply(forecastNow, KindForecast, conds); len(tr) != 1 || tr[0].Type != TransitionFired {
 		t.Fatalf("fire transitions = %+v", tr)
 	}
 	results[0].Status = ForecastNotWithinHorizon
-	conds, _ = ForecastConditions(results[:1])
+	conds, _ = ForecastConditions(results[:1], nil)
 	tr := engine.Apply(forecastNow.Add(time.Minute), KindForecast, conds)
 	if len(tr) != 1 || tr[0].Type != TransitionResolved || tr[0].Data.HorizonHours != 12 {
 		t.Fatalf("resolve transitions = %+v", tr)
@@ -409,7 +466,7 @@ func TestForecaster(t *testing.T) {
 	cred := fcCred{used: 50}.state(0)
 	f.Record(forecastNow.Add(-2*time.Hour), []CredentialState{cred})
 	f.Record(forecastNow, []CredentialState{cred})
-	conds, ok := f.Evaluate(forecastNow, []CredentialState{cred}, 12*time.Hour)
+	conds, ok := f.Evaluate(forecastNow, []CredentialState{cred}, 12*time.Hour, nil)
 	if !ok || len(conds) != 1 || conds[0].Severity != SeverityNone {
 		t.Fatalf("Evaluate() = %+v, %v", conds, ok)
 	}
@@ -421,7 +478,48 @@ func TestForecaster(t *testing.T) {
 	if len(f.Latest()) != 0 {
 		t.Fatalf("Latest() after Reset = %+v", f.Latest())
 	}
-	if _, ok := f.Evaluate(forecastNow, []CredentialState{cred}, 12*time.Hour); ok {
+	if _, ok := f.Evaluate(forecastNow, []CredentialState{cred}, 12*time.Hour, nil); ok {
 		t.Fatal("Evaluate() after Reset should report insufficient data")
+	}
+}
+
+// A firing forecast does not flap while its ETA wobbles around the horizon:
+// it resolves only once the ETA is past the horizon by the resolve margin.
+func TestForecastConditionsHysteresis(t *testing.T) {
+	inside := forecastNow.Add(11 * time.Hour).UnixMilli()
+	held := forecastNow.Add(12*time.Hour + 30*time.Minute).UnixMilli()
+	result := func(status string, eta, hold int64) []ForecastResult {
+		return []ForecastResult{{Provider: ProviderClaude, Status: status, ETAAtMS: eta, HoldETAAtMS: hold,
+			RemainingPercent: 40, BurnPerHour: 3, HorizonHours: 12}}
+	}
+
+	// Not firing: a held ETA does not fire.
+	conds, ok := ForecastConditions(result(ForecastNotWithinHorizon, 0, held), func(string) bool { return false })
+	if !ok || len(conds) != 1 || conds[0].Severity != SeverityNone {
+		t.Fatalf("held ETA without a firing key = %+v, %v; want SeverityNone", conds, ok)
+	}
+
+	engine := NewEngine(State{})
+	steps := []struct {
+		results []ForecastResult
+		want    []string
+	}{
+		{result(ForecastOK, inside, 0), []string{TransitionFired}},
+		{result(ForecastNotWithinHorizon, 0, held), nil},
+		{result(ForecastOK, inside, 0), nil},
+		{result(ForecastNotWithinHorizon, 0, held), nil},
+		{result(ForecastNotWithinHorizon, 0, 0), []string{TransitionResolved}},
+		{result(ForecastNotWithinHorizon, 0, held), nil},
+	}
+	for i, step := range steps {
+		conds, _ := ForecastConditions(step.results, engine.IsFiring)
+		transitions := engine.Apply(forecastNow.Add(time.Duration(i)*time.Minute), KindForecast, conds)
+		var got []string
+		for _, tr := range transitions {
+			got = append(got, tr.Type)
+		}
+		if !reflect.DeepEqual(got, step.want) {
+			t.Fatalf("step %d transitions = %v, want %v", i, got, step.want)
+		}
 	}
 }

@@ -132,8 +132,7 @@ type RoutingProfile struct {
 }
 
 // KeyRoutingProfile is a client-key profile. The raw client key is never kept:
-// KeyHash is usage.NormalizeOpaqueHashForPersistence of it, the same form as
-// usage.Event.APIKeyHash.
+// KeyHash is usage.HashAPIKey of it, the same form as usage.Event.APIKeyHash.
 type KeyRoutingProfile struct {
 	KeyHash string
 	Profile RoutingProfile
@@ -414,7 +413,7 @@ func parseRouting(body []byte) (RoutingState, error) {
 		APICredentials: make(map[string][]APICredential, len(raw.APICredentials)),
 	}
 	for i := range raw.Keys {
-		hash := usage.NormalizeOpaqueHashForPersistence(raw.Keys[i].Key)
+		hash := usage.HashAPIKey(raw.Keys[i].Key)
 		raw.Keys[i].Key = ""
 		if hash == "" {
 			continue
