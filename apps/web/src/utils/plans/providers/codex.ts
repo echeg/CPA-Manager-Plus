@@ -15,6 +15,8 @@ const descriptor = (
   ...(fullDefault ? { fullDefault } : {}),
 });
 
+const proMax = descriptor('pro_max', 'plans.codex.pro_max', 'Pro Max');
+
 /** Codex raw plan aliases mapped to one stable internal plan identity. */
 export const CODEX_PLAN_DESCRIPTORS: Readonly<Record<string, PlanResolverDescriptor>> = {
   free: descriptor('free', 'plans.codex.free', 'Free'),
@@ -26,6 +28,14 @@ export const CODEX_PLAN_DESCRIPTORS: Readonly<Record<string, PlanResolverDescrip
   pro_5x: descriptor('pro_5x', 'plans.codex.pro_5x', 'Pro 5x'),
   pro: descriptor('pro_20x', 'plans.codex.pro_20x', 'Pro 20x'),
   pro_20x: descriptor('pro_20x', 'plans.codex.pro_20x', 'Pro 20x'),
+  promax: proMax,
+  'pro-max': proMax,
+  pro_max: proMax,
+  'pro max': proMax,
+  pro500: proMax,
+  'pro-500': proMax,
+  pro_500: proMax,
+  'pro 500': proMax,
   team: descriptor('team', 'plans.codex.team', 'Team'),
   self_serve_business_prolite: descriptor(
     'business_premium_5x',

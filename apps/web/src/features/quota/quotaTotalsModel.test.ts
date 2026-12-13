@@ -214,6 +214,27 @@ describe('quota totals model', () => {
     expect(weekly.weights).toEqual([0.25, 1]);
   });
 
+  test('weights Pro Max capacity and remaining quota in both Codex tiles', () => {
+    const totals = buildQuotaTotals(
+      [entry('max.json', 'codex'), entry('pro.json', 'codex')],
+      (item) =>
+        item.file.name === 'max.json'
+          ? { ...codex(60), planType: 'promax' }
+          : { ...codex(20), planType: 'pro' },
+      i18n.t,
+      now
+    );
+    expect(totals.tiles.map((tile) => tile.windowId)).toEqual(['now', 'weekly']);
+    for (const tile of totals.tiles) {
+      expect(tile).toMatchObject({
+        weights: [2.5, 1],
+        segments: [40, 80],
+        capacity: 350,
+        remaining: 180,
+      });
+    }
+  });
+
   test('falls back to the credential file plan and counts unknown plans at full weight', () => {
     const totals = buildQuotaTotals(
       [

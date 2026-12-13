@@ -14,6 +14,11 @@ describe('quota plan weight', () => {
     expect(quotaPlanWeight('codex', 'pro')).toBe(1);
   });
 
+  test.each(['promax', 'Pro Max', 'pro-max', 'pro_max', 'Pro 500', 'pro500', 'pro_500', 'pro-500'])(
+    'weights Codex %s as 2.5 Pro 200 accounts',
+    (plan) => expect(quotaPlanWeight('codex', plan)).toBe(2.5)
+  );
+
   test('returns null for plans without a known limit multiple', () => {
     expect(quotaPlanWeight('claude', 'plan_max')).toBeNull();
     expect(quotaPlanWeight('claude', 'plan_team')).toBeNull();
