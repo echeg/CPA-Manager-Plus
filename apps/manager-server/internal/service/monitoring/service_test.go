@@ -19,6 +19,7 @@ import (
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/codexquota"
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageaggregate"
 	monitoringrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagemonitoring"
 	usageservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/usage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/usagehourly"
@@ -26,6 +27,56 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usageidentity"
 )
+
+type signalingKeyStats struct {
+	monitoringrepo.Repository
+	started chan struct{}
+}
+
+func (r signalingKeyStats) LoadAPIKeyStats(ctx context.Context, filter store.AnalyticsFilter) ([]store.APIKeyModelStat, store.UsageMonitoringState, bool, error) {
+	close(r.started)
+	return r.Repository.LoadAPIKeyStats(ctx, filter)
+}
+
+type waitingHourlyAggregate struct {
+	usageaggregate.Repository
+	keysStarted <-chan struct{}
+}
+
+func (r waitingHourlyAggregate) LoadRowsTx(ctx context.Context, tx *sql.Tx, filter usageaggregate.Filter) ([]usageaggregate.Row, usageaggregate.State, bool, error) {
+	select {
+	case <-r.keysStarted:
+		return r.Repository.LoadRowsTx(ctx, tx, filter)
+	case <-ctx.Done():
+		return nil, usageaggregate.State{}, false, ctx.Err()
+	}
+}
+
+func TestModelAnalyticsStartsKeyStatsBeforeHourlyReadCompletes(t *testing.T) {
+	db := newMonitoringTestStore(t)
+	from := int64(1_800_000_000_000)
+	event := monitoringEvent("models", from+1000, "model-a", "auth-a", "source-a", false, 100, 50, 0, 0, 150, nil)
+	if _, err := db.InsertEvents(t.Context(), []usage.Event{event}); err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	db.UsageMonitoring = signalingKeyStats{db.UsageMonitoring, started}
+	db.UsageAggregates = waitingHourlyAggregate{db.UsageAggregates, started}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	resp, err := New(db, true).Analytics(ctx, Request{
+		FromMS: from, ToMS: from + (7 * 24 * time.Hour).Milliseconds(),
+		Include: Include{Summary: true, SummaryProfile: "compact", ModelStats: true, APIKeyStats: true,
+			Timeline: true, TimelinePercentiles: new(false), Granularity: "hour"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Summary.TotalCalls != 1 || len(resp.ModelStats) != 1 || len(resp.APIKeyStats) != 1 {
+		t.Fatalf("got %d calls, %d models, %d keys", resp.Summary.TotalCalls, len(resp.ModelStats), len(resp.APIKeyStats))
+	}
+}
 
 func TestAnalyticsQueryGroupBoundsConcurrency(t *testing.T) {
 	group := newAnalyticsQueryGroup(context.Background(), 2)

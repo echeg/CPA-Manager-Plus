@@ -1048,6 +1048,21 @@ func (s *Service) analytics(ctx context.Context, req Request) (Response, error) 
 	// (summary and events use the exact same filter).
 	var summaryTotalCalls int64
 	summaryComputed := false
+	queries := newAnalyticsQueryGroup(ctx, analyticsPrefetchConcurrency)
+	defer queries.Close()
+
+	// Pricing rebuilds can make both reads scan the entire requested range.
+	// Start key stats alongside the hourly snapshot and join before rendering.
+	var apiKeyStats []store.APIKeyModelStat
+	apiKeyStatsDerived := false
+	if req.Include.APIKeyStats {
+		queries.Go(func(queryCtx context.Context) error {
+			var queryErr error
+			apiKeyStats, apiKeyStatsDerived, queryErr = s.apiKeyModelStatsWithSource(queryCtx, filter)
+			return queryErr
+		})
+	}
+
 	rollupEligible := analyticsHourlyRollupEligible(filter)
 	needsHourlyAggregates := req.Include.Summary || req.Include.ModelShare || req.Include.ModelStats
 	needsHourlyTimeline := req.Include.Timeline || req.Include.AnomalyPoints || req.Include.ModelTimeline
@@ -1087,8 +1102,6 @@ func (s *Service) analytics(ctx context.Context, req Request) (Response, error) 
 	channelStatsDerived := false
 	var accountStats []store.AccountModelStat
 	accountStatsDerived := false
-	var apiKeyStats []store.APIKeyModelStat
-	apiKeyStatsDerived := false
 	deriveChannelStatsFromAccounts := req.Include.ChannelShare && req.Include.AccountStats
 	needsModelStats := req.Include.Summary || req.Include.ModelShare || req.Include.ModelStats
 	if needsModelStats {
@@ -1102,9 +1115,6 @@ func (s *Service) analytics(ctx context.Context, req Request) (Response, error) 
 			}
 		}
 	}
-
-	queries := newAnalyticsQueryGroup(ctx, analyticsPrefetchConcurrency)
-	defer queries.Close()
 
 	var latencyPercentiles []store.LatencyPercentiles
 	needsTimelinePercentiles := req.Include.Timeline &&
@@ -1183,14 +1193,6 @@ func (s *Service) analytics(ctx context.Context, req Request) (Response, error) 
 		queries.Go(func(queryCtx context.Context) error {
 			var queryErr error
 			apiKeyTimelinePoints, queryErr = s.store.APIKeyTimelineWithFilter(queryCtx, filter, granularity, location)
-			return queryErr
-		})
-	}
-
-	if req.Include.APIKeyStats {
-		queries.Go(func(queryCtx context.Context) error {
-			var queryErr error
-			apiKeyStats, apiKeyStatsDerived, queryErr = s.apiKeyModelStatsWithSource(queryCtx, filter)
 			return queryErr
 		})
 	}
