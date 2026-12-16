@@ -31,6 +31,8 @@ interface Props {
   reserveEditor?: ReactNode;
   /** Draft reserve percent shown on the ticks while editing. */
   reservePreview?: number;
+  /** Account health badge, rendered in the chips row after the reserve control. */
+  healthBadge?: ReactNode;
 }
 
 function resetLabel(item: ResetInventoryItem, index: number, t: TFunction) {
@@ -52,6 +54,7 @@ export function QuotaCompactCard({
   reserveExpanded,
   reserveEditor,
   reservePreview,
+  healthBadge,
 }: Props) {
   const { t, i18n } = useTranslation();
   const reserve =
@@ -86,8 +89,8 @@ export function QuotaCompactCard({
         />
       </header>
 
-      {(model.chips.length > 0 || entry.file.quotaReserve || onReserveClick) && (
-        <div className={styles.chips}>
+      {(model.chips.length > 0 || entry.file.quotaReserve || onReserveClick || healthBadge) && (
+        <div className={styles.chips} data-chips="">
           {model.chips.map((chip) => (
             <span className={styles.chip} key={chip.kind} data-chip={chip.kind}>
               {chip.label} <b>{chip.value}</b>
@@ -109,6 +112,7 @@ export function QuotaCompactCard({
               </button>
             )
           )}
+          {healthBadge}
         </div>
       )}
 

@@ -18,9 +18,12 @@ import {
 } from '../providers/claude/resetGrantOperations';
 import { saveQuotaReserve } from '../quotaReserveSave';
 import { codexResetAction, countResets } from '../resetActions';
+import { shouldShowAccountHealth } from '../accountHealth';
+import { AccountHealthBadge } from './AccountHealthBadge';
 import { QuotaCompactCard } from './QuotaCompactCard';
 import { ClaudeResetActionMount, ResetActionFooter } from './QuotaLedgerResets';
 import { QuotaReserveInlineEditor } from './QuotaReserveInlineEditor';
+import type { AccountHealth } from '@/services/api/usageService';
 import styles from './QuotaCompactCardItem.module.scss';
 
 interface Props {
@@ -37,6 +40,8 @@ interface Props {
   onReset: () => Promise<unknown> | void;
   /** Reloads reserve verdicts after the inline editor saved (no quota cache reset). */
   onReserveSaved?: () => Promise<unknown> | void;
+  /** Account health verdict for this credential (rendered by the card badge). */
+  health?: AccountHealth;
 }
 
 const PERCENT_PATTERN = /^\d+$/;
@@ -58,6 +63,7 @@ export function QuotaCompactCardItem({
   onRefresh,
   onReset,
   onReserveSaved,
+  health,
 }: Props) {
   const { t, i18n } = useTranslation();
   const [claudeArmed, setClaudeArmed] = useState(false);
@@ -226,6 +232,11 @@ export function QuotaCompactCardItem({
       reserveExpanded={editingReserve}
       reserveEditor={reserveEditor}
       reservePreview={editingReserve ? previewPercent(reserveDraft) : undefined}
+      healthBadge={
+        health && shouldShowAccountHealth(health) ? (
+          <AccountHealthBadge health={health} />
+        ) : undefined
+      }
     />
   );
 }

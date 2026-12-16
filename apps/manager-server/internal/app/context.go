@@ -6,12 +6,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/buildinfo"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	accountactionsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/accountaction"
+	accounthealthsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/accounthealth"
 	adminauthsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/adminauth"
 	alertingsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/alerting"
 	apikeyaliassvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/apikeyalias"
@@ -64,6 +66,7 @@ type Context struct {
 	DashboardService               *dashboardsvc.Service
 	CodexInspectionService         *codexinspectionsvc.Service
 	MonitoringService              *monitoringsvc.Service
+	AccountHealthService           *accounthealthsvc.Service
 	UsageExportService             *usageexportsvc.Service
 	AlertingService                *alertingsvc.Service
 	QuotaSnapshotService           *quotasnapshotsvc.Service
@@ -188,6 +191,7 @@ func fromExisting(
 			codexinspectionsvc.ServiceOptions{AuthFileMutationCoordinator: authFileMutationCoordinator},
 		),
 		MonitoringService:    monitoringService,
+		AccountHealthService: accounthealthsvc.New(st.AccountHealth, time.Now),
 		UsageExportService:   usageexportsvc.New(st.Settings, monitoringService).WithAliasSync(st, usageexportsvc.ClientKeysFromSetup(managerConfigService)).WithAdminKey(cfg.AdminKey).WithProtector(st.Protector()),
 		AlertingService:      alertingsvc.New(st.Settings, managerConfigService, cfg.AlertsTelegramBaseURL),
 		QuotaSnapshotService: quotasnapshotsvc.New(st),

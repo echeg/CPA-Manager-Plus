@@ -12,6 +12,7 @@ import (
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/accountaction"
+	accounthealthrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/accounthealth"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/apikeyalias"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/codexinspection"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/datamigration"
@@ -161,6 +162,7 @@ type Store struct {
 	UsagePricing     usagepricing.Repository
 	UsageMonitoring  usagemonitoring.Repository
 	UsageRollups     usagerollup.Repository
+	AccountHealth    accounthealthrepo.Repository
 }
 
 func Open(path string, protector ...*security.Protector) (*Store, error) {
@@ -194,6 +196,7 @@ func New(db *sql.DB, protector ...*security.Protector) *Store {
 		UsagePricing:     usagepricing.New(db),
 		UsageMonitoring:  usagemonitoring.New(db),
 		UsageRollups:     usagerollup.New(db),
+		AccountHealth:    accounthealthrepo.New(db),
 	}
 }
 

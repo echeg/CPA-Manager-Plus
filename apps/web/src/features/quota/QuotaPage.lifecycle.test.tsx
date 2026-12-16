@@ -11,8 +11,10 @@ import { subscriptionRoutingApi } from '@/features/personal-quota-support/servic
 import {
   useAuthStore,
   useConfigStore,
+  useNotificationStore,
   useQuotaStore,
 } from '@/features/personal-quota-support/stores';
+import { monitoringAnalyticsApi } from '@/services/api/usageService';
 import { QuotaPage } from './QuotaPage';
 import { QuotaCompactCardItem } from './components/QuotaCompactCardItem';
 import { QuotaHeader } from './components/QuotaHeader';
@@ -38,12 +40,23 @@ vi.mock('./hooks/motion', async () => {
   return { useRevealGroup: () => useRef(null), useCountUp: (value: number) => value };
 });
 
+const emptyHealth = { window_ms: 3600000, generated_at_ms: 0, accounts: [] };
+const availability = vi.hoisted(() => ({ base: 'https://manager.example', available: true }));
+vi.mock('@/hooks/usePanelFeatureAvailability', () => ({
+  usePanelFeatureAvailability: () => ({
+    managerServiceBase: availability.base,
+    requestMonitoringAvailable: availability.available,
+  }),
+}));
+
 const initialAuth = useAuthStore.getState();
 const initialConfig = useConfigStore.getState();
 const file = { name: 'account-a.json', type: 'codex', authIndex: 'account-a' };
 let renderer: ReactTestRenderer | undefined;
 
 beforeEach(() => {
+  availability.base = 'https://manager.example';
+  availability.available = true;
   useAuthStore.setState({
     connectionStatus: 'connected',
     apiBase: 'https://cpa-a.example',
@@ -54,6 +67,7 @@ beforeEach(() => {
   vi.spyOn(subscriptionRoutingApi, 'activity').mockResolvedValue([]);
   // An older backend (404 on /routing/profiles): offline, and the legacy strategy select stays.
   vi.spyOn(routingProfilesApi, 'get').mockResolvedValue(unsupportedRoutingProfiles());
+  vi.spyOn(monitoringAnalyticsApi, 'getAccountHealth').mockResolvedValue(emptyHealth);
   vi.spyOn(QUOTA_ADAPTERS.codex, 'fetchQuota').mockResolvedValue({ windows: [] });
 });
 
@@ -122,5 +136,43 @@ describe('personal quota page lifecycle', () => {
       true
     );
     expect(renderer!.root.findByType(QuotaHeader).props.disableControls).toBe(false);
+  });
+
+  test('loads account health once on mount and again on refresh all', async () => {
+    vi.spyOn(authFilesApi, 'list').mockResolvedValue({ files: [file] });
+    const health = vi.mocked(monitoringAnalyticsApi.getAccountHealth);
+    await mountPage();
+    expect(health).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      await renderer!.root.findByType(QuotaHeader).props.onRefreshAll();
+    });
+    expect(health).toHaveBeenCalledTimes(2);
+  });
+
+  test('renders cards when account health fails', async () => {
+    vi.spyOn(authFilesApi, 'list').mockResolvedValue({ files: [file] });
+    const health = vi
+      .mocked(monitoringAnalyticsApi.getAccountHealth)
+      .mockRejectedValue(new Error('down'));
+    await mountPage();
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(health).toHaveBeenCalled();
+    expect(renderer!.root.findAllByType(QuotaCompactCardItem)).toHaveLength(1);
+    expect(useNotificationStore.getState().notifications).toHaveLength(0);
+  });
+
+  test('health inputs changing does not rerun the quota refresh', async () => {
+    const list = vi.spyOn(authFilesApi, 'list').mockResolvedValue({ files: [file] });
+    await mountPage();
+    expect(list).toHaveBeenCalledTimes(1);
+    // Detection resolves late: the manager base changes while the page stays mounted.
+    availability.base = 'https://manager-b.example';
+    await act(async () => {
+      renderer!.update(createElement(MemoryRouter, null, createElement(QuotaPage)));
+    });
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(monitoringAnalyticsApi.getAccountHealth).toHaveBeenCalledTimes(2);
   });
 });
