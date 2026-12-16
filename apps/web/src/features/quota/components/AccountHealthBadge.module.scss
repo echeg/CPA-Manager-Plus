@@ -32,6 +32,11 @@ $meta-size: 11.5px;
   }
 }
 
+// The shared modal surface is translucent glass; this dialog sits over dense cards.
+:global(.modal).dialog {
+  background: var(--app-surface-strong, var(--bg-primary));
+}
+
 .body {
   display: flex;
   flex-direction: column;
@@ -47,10 +52,6 @@ $meta-size: 11.5px;
   gap: 8px 16px;
   padding-top: 12px;
   border-top: 1px solid var(--border-color);
-}
-
-.hint {
-  color: var(--text-tertiary);
 }
 
 .error {
@@ -112,5 +113,36 @@ $meta-size: 11.5px;
 
   [data-counted='false'] {
     color: var(--text-tertiary);
+  }
+}
+
+.disabledBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 6px 10px;
+  border: 1px dashed var(--border-color);
+  border-radius: 10px;
+  font-size: $meta-size;
+  color: var(--text-tertiary);
+}
+
+.enableButton {
+  padding: 3px 10px;
+  border: 1px solid var(--border-color);
+  border-radius: 999px;
+  background: transparent;
+  font: inherit;
+  color: var(--text-primary);
+  cursor: pointer;
+
+  &:hover:not(:disabled) {
+    border-color: var(--border-hover);
+  }
+
+  &:disabled {
+    opacity: 0.6;
+    cursor: default;
   }
 }

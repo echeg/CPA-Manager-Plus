@@ -12,7 +12,7 @@ import {
 } from '@/features/personal-quota-support/stores';
 import { getStatusFromError } from '@/features/quota/utils/quota';
 import { getQuotaCacheKey } from '@/features/quota/utils/quota/identity';
-import type { QuotaFileEntry } from '../logic';
+import { probeableQuotaEntries, type QuotaFileEntry } from '../logic';
 import { QUOTA_ADAPTERS, getQuotaSetter, type QuotaCardState } from '../providers';
 import { enrichQuotaInBackground } from '../quotaEnrichment';
 import type { QuotaProviderType } from '../providers/types';
@@ -42,7 +42,8 @@ export function useQuotaBatchLoader() {
   );
 
   const loadQuota = useCallback(
-    async (targets: QuotaFileEntry[]) => {
+    async (allTargets: QuotaFileEntry[]) => {
+      const targets = probeableQuotaEntries(allTargets);
       const cacheGeneration = captureQuotaCacheGeneration();
       if (loadingGenerationRef.current === cacheGeneration.cacheGeneration) return;
       if (targets.length === 0) return;

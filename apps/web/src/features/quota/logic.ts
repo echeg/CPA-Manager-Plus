@@ -1,6 +1,7 @@
 /** Pure quota classification, filtering, counts and pagination, independent of React. */
 
 import type { AuthFileItem } from '@/features/personal-quota-support/types';
+import { isDisabledAuthFile } from '@/features/quota/utils/quota';
 import { getQuotaCacheKey } from '@/features/quota/utils/quota/identity';
 import { ANTIGRAVITY_CONFIG } from './providers/antigravity/data';
 import { CLAUDE_CONFIG } from './providers/claude/data';
@@ -80,10 +81,20 @@ export function mergeQuotaReserveVerdicts(
   return changed ? merged : current;
 }
 
-export const resolveQuotaProviderType = (file: AuthFileItem): QuotaProviderType | null =>
-  QUOTA_TAB_ORDER.find((type) => QUOTA_FILTER_MAP[type](file)) ?? null;
+/**
+ * The provider filters exclude disabled credentials (they gate quota probes), but the page
+ * lists disabled credentials too so they can be turned back on. Classify by provider only.
+ */
+export const resolveQuotaProviderType = (file: AuthFileItem): QuotaProviderType | null => {
+  const subject = isDisabledAuthFile(file) ? { ...file, disabled: false } : file;
+  return QUOTA_TAB_ORDER.find((type) => QUOTA_FILTER_MAP[type](subject)) ?? null;
+};
 
-/** Classify supported, enabled credentials and group them by QUOTA_TAB_ORDER for the All tab. */
+/** Entries whose quota may be probed: disabled credentials are listed but never queried. */
+export const probeableQuotaEntries = (entries: QuotaFileEntry[]): QuotaFileEntry[] =>
+  entries.filter((entry) => !isDisabledAuthFile(entry.file));
+
+/** Classify supported credentials, enabled and disabled, grouped by QUOTA_TAB_ORDER. */
 export function classifyQuotaFiles(files: AuthFileItem[]): QuotaFileEntry[] {
   const groups = new Map<QuotaProviderType, QuotaFileEntry[]>(
     QUOTA_TAB_ORDER.map((type) => [type, []])

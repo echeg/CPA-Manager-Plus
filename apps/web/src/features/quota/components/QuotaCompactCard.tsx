@@ -33,6 +33,8 @@ interface Props {
   reservePreview?: number;
   /** Account health badge, rendered in the chips row after the reserve control. */
   healthBadge?: ReactNode;
+  /** Bar shown under the header of a disabled credential, with its enable action. */
+  disabledBar?: ReactNode;
 }
 
 function resetLabel(item: ResetInventoryItem, index: number, t: TFunction) {
@@ -55,6 +57,7 @@ export function QuotaCompactCard({
   reserveEditor,
   reservePreview,
   healthBadge,
+  disabledBar,
 }: Props) {
   const { t, i18n } = useTranslation();
   const reserve =
@@ -73,6 +76,7 @@ export function QuotaCompactCard({
       className={styles.card}
       data-compact-card=""
       data-provider={model.provider}
+      data-disabled={model.enabled ? undefined : 'true'}
       aria-busy={loading || busy}
     >
       <header className={styles.head}>
@@ -88,6 +92,8 @@ export function QuotaCompactCard({
           )}
         />
       </header>
+
+      {!model.enabled && disabledBar}
 
       {(model.chips.length > 0 || entry.file.quotaReserve || onReserveClick || healthBadge) && (
         <div className={styles.chips} data-chips="">

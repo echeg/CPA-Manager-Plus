@@ -10,6 +10,7 @@ import {
   isQuotaRefreshDisabled,
   mergeQuotaReserveVerdicts,
   paginate,
+  probeableQuotaEntries,
   resolveQuotaProviderType,
   sortQuotaEntries,
   type QuotaFileEntry,
@@ -28,6 +29,8 @@ const FILES: AuthFileItem[] = [
   file('gemini-a.json', 'gemini'), // Quota is not supported.
   file('claude-off.json', 'claude', { disabled: true }), // Disabled credential.
 ];
+// Counting, tab and sorting cases predate listing disabled credentials; keep them on enabled ones.
+const ENABLED_FILES = FILES.filter((item) => !item.disabled);
 
 describe('refresh-all list handoff', () => {
   test('requires a successful list from the same session as the user action', () => {
@@ -41,31 +44,44 @@ describe('refresh-all list handoff', () => {
 });
 
 describe('resolveQuotaProviderType', () => {
-  test('maps provider aliases and rejects unsupported or disabled files', () => {
+  test('maps provider aliases, rejects unsupported files and keeps disabled ones', () => {
     expect(resolveQuotaProviderType(file('a', 'grok'))).toBe('xai');
     expect(resolveQuotaProviderType(file('a', 'antigravity'))).toBe('antigravity');
     expect(resolveQuotaProviderType(file('a', 'gemini'))).toBeNull();
-    expect(resolveQuotaProviderType(file('a', 'claude', { disabled: true }))).toBeNull();
+    expect(resolveQuotaProviderType(file('a', 'claude', { disabled: true }))).toBe('claude');
   });
 });
 
 describe('classifyQuotaFiles', () => {
-  test('drops unsupported and disabled files', () => {
+  test('drops unsupported files and keeps disabled ones for re-enabling', () => {
     const entries = classifyQuotaFiles(FILES);
     expect(entries.map((entry) => entry.file.name)).not.toContain('gemini-a.json');
-    expect(entries.map((entry) => entry.file.name)).not.toContain('claude-off.json');
-    expect(entries).toHaveLength(5);
+    expect(entries.map((entry) => entry.file.name)).toContain('claude-off.json');
+    expect(entries).toHaveLength(6);
+  });
+
+  test('probeableQuotaEntries leaves out disabled credentials', () => {
+    const names = probeableQuotaEntries(classifyQuotaFiles(FILES)).map((entry) => entry.file.name);
+    expect(names).not.toContain('claude-off.json');
+    expect(names).toHaveLength(5);
   });
 
   test('orders entries by provider tab order', () => {
     const entries = classifyQuotaFiles(FILES);
-    expect(entries.map((entry) => entry.type)).toEqual(['claude', 'codex', 'codex', 'xai', 'kimi']);
+    expect(entries.map((entry) => entry.type)).toEqual([
+      'claude',
+      'claude',
+      'codex',
+      'codex',
+      'xai',
+      'kimi',
+    ]);
   });
 });
 
 describe('buildTabCounts', () => {
   test('counts per provider plus an all total, zero-filling empty tabs', () => {
-    expect(buildTabCounts(classifyQuotaFiles(FILES))).toEqual({
+    expect(buildTabCounts(classifyQuotaFiles(ENABLED_FILES))).toEqual({
       all: 5,
       claude: 1,
       antigravity: 0,
@@ -79,7 +95,7 @@ describe('buildTabCounts', () => {
 });
 
 describe('filterEntriesByTab', () => {
-  const entries = classifyQuotaFiles(FILES);
+  const entries = classifyQuotaFiles(ENABLED_FILES);
 
   test("passes everything through on the 'all' tab", () => {
     expect(filterEntriesByTab(entries, 'all')).toHaveLength(5);
@@ -180,7 +196,7 @@ describe('paginate', () => {
 });
 
 describe('sortQuotaEntries', () => {
-  const entries = classifyQuotaFiles(FILES);
+  const entries = classifyQuotaFiles(ENABLED_FILES);
   const byName = (list: QuotaFileEntry[]) => list.map((entry) => entry.file.name);
 
   /** Recovery instants keyed by file name; anything absent resolves to null. */

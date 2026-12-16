@@ -22,7 +22,11 @@ interface AccountHealthBadgeProps {
  * Backend verdict as-is; shown only for failing or slow accounts. Clicking it opens a
  * centered dialog with the per-model breakdown and the account's enable switch.
  */
-export function AccountHealthBadge({ health, disabled = false, onSetDisabled }: AccountHealthBadgeProps) {
+export function AccountHealthBadge({
+  health,
+  disabled = false,
+  onSetDisabled,
+}: AccountHealthBadgeProps) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -97,7 +101,13 @@ export function AccountHealthBadge({ health, disabled = false, onSetDisabled }: 
       >
         {text}
       </button>
-      <Modal open={open} title={title} width={640} onClose={() => setOpen(false)}>
+      <Modal
+        open={open}
+        title={title}
+        width={880}
+        className={styles.dialog}
+        onClose={() => setOpen(false)}
+      >
         <div className={styles.body} data-health-dialog="">
           <div className={styles.scroll}>
             <table className={styles.table}>
@@ -143,9 +153,6 @@ export function AccountHealthBadge({ health, disabled = false, onSetDisabled }: 
                 label={t('quota_management.compact.health.account_enabled')}
                 labelPosition="left"
               />
-              <span className={styles.hint}>
-                {t('quota_management.compact.health.disabled_hint')}
-              </span>
               {toggleError && (
                 <span className={styles.error} role="alert">
                   {toggleError}

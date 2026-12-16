@@ -20,6 +20,7 @@ import { saveQuotaReserve } from '../quotaReserveSave';
 import { codexResetAction, countResets } from '../resetActions';
 import { shouldShowAccountHealth } from '../accountHealth';
 import { AccountHealthBadge } from './AccountHealthBadge';
+import { DisabledCredentialBar } from './DisabledCredentialBar';
 import { QuotaCompactCard } from './QuotaCompactCard';
 import { ClaudeResetActionMount, ResetActionFooter } from './QuotaLedgerResets';
 import { QuotaReserveInlineEditor } from './QuotaReserveInlineEditor';
@@ -235,6 +236,9 @@ export function QuotaCompactCardItem({
       reserveExpanded={editingReserve}
       reserveEditor={reserveEditor}
       reservePreview={editingReserve ? previewPercent(reserveDraft) : undefined}
+      disabledBar={
+        <DisabledCredentialBar onEnable={onSetDisabled ? () => onSetDisabled(false) : undefined} />
+      }
       healthBadge={
         health && shouldShowAccountHealth(health) ? (
           <AccountHealthBadge

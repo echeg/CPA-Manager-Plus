@@ -176,7 +176,7 @@ describe('personal quota page lifecycle', () => {
     expect(monitoringAnalyticsApi.getAccountHealth).toHaveBeenCalledTimes(2);
   });
 
-  test('the health dialog switch disables the credential and the card leaves the page', async () => {
+  test('the health dialog switch disables the credential; its card stays and turns back on', async () => {
     vi.spyOn(authFilesApi, 'list').mockResolvedValue({ files: [file] });
     const setStatus = vi
       .spyOn(authFilesApi, 'setStatus')
@@ -186,9 +186,25 @@ describe('personal quota page lifecycle', () => {
 
     await act(async () => card().props.onSetDisabled(true));
     expect(setStatus).toHaveBeenCalledWith('account-a.json', true, 'account-a');
-    // Providers filter disabled credentials out, so the card leaves the page.
-    expect(renderer!.root.findAllByType(QuotaCompactCardItem)).toHaveLength(0);
-    const notes = useNotificationStore.getState().notifications;
-    expect(notes[notes.length - 1]?.message).toContain('account_disabled');
+    expect(card().props.entry.file.disabled).toBe(true);
+    let notes = useNotificationStore.getState().notifications;
+    expect(notes[notes.length - 1]?.message).toMatch(/account_disabled|account-a\.json disabled/);
+
+    await act(async () => card().props.onSetDisabled(false));
+    expect(setStatus).toHaveBeenLastCalledWith('account-a.json', false, 'account-a');
+    expect(card().props.entry.file.disabled).toBe(false);
+    notes = useNotificationStore.getState().notifications;
+    expect(notes[notes.length - 1]?.message).toMatch(
+      /account_enabled_notice|account-a\.json enabled/
+    );
+  });
+
+  test('lists a disabled credential without querying its quota', async () => {
+    const off = { ...file, name: 'account-off.json', authIndex: 'account-off', disabled: true };
+    vi.spyOn(authFilesApi, 'list').mockResolvedValue({ files: [file, off] });
+    await mountPage();
+    expect(renderer!.root.findAllByType(QuotaCompactCardItem)).toHaveLength(2);
+    expect(QUOTA_ADAPTERS.codex.fetchQuota).toHaveBeenCalledWith(file, expect.any(Function));
+    expect(QUOTA_ADAPTERS.codex.fetchQuota).not.toHaveBeenCalledWith(off, expect.any(Function));
   });
 });

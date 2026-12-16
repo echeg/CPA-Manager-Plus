@@ -290,4 +290,26 @@ describe('QuotaCompactCardItem health wiring', () => {
       spy.mockRestore();
     }
   });
+
+  test('a disabled credential card shows the disabled bar and turns back on', async () => {
+    const onSetDisabled = vi.fn().mockResolvedValue(undefined);
+    const off = {
+      ...props,
+      onSetDisabled,
+      entry: {
+        file: { name: 'account-a.json', type: 'codex', authIndex: 'a1', disabled: true },
+        type: 'codex',
+      },
+    } as unknown as Parameters<typeof QuotaCompactCardItem>[0];
+    const { root } = await mount(createElement(QuotaCompactCardItem, off));
+    const bar = root.findByProps({ 'data-disabled-bar': '' });
+    expect(text(bar)).toContain('Disabled');
+    await act(async () => root.findByProps({ 'data-enable-credential': '' }).props.onClick());
+    expect(onSetDisabled).toHaveBeenCalledWith(false);
+  });
+
+  test('an enabled credential card has no disabled bar', async () => {
+    const { root } = await mount(createElement(QuotaCompactCardItem, props));
+    expect(root.findAll((n) => n.props['data-disabled-bar'] !== undefined)).toHaveLength(0);
+  });
 });

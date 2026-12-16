@@ -14,6 +14,11 @@ $meta-size: 11.5px;
   &[aria-busy='true'] {
     opacity: 0.85;
   }
+
+  // A disabled credential is listed but not queried: mute its quota body.
+  &[data-disabled='true'] > :not(header):not([data-disabled-bar]) {
+    opacity: 0.55;
+  }
 }
 
 .head {

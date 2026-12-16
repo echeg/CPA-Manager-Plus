@@ -48,6 +48,7 @@ import {
 import {
   buildTabCounts,
   classifyQuotaFiles,
+  probeableQuotaEntries,
   filterEntriesByTab,
   filterEntriesBySearch,
   hasQuotaReserve,
@@ -217,26 +218,31 @@ export function QuotaPage() {
 
   // The health dialog's enable switch: the same credential status call the Accounts
   // page makes. Errors propagate so the dialog can show them next to the switch.
-  const setFileDisabled = useCallback(async (file: AuthFileItem, disabled: boolean) => {
-    const authIndex = normalizeAuthIndex(file.auth_index ?? file.authIndex) ?? undefined;
-    await authFilesApi.setStatus(file.name, disabled, authIndex);
-    // A disabled credential leaves this page (providers filter it out), so say so.
-    if (disabled) {
+  const setFileDisabled = useCallback(
+    async (file: AuthFileItem, disabled: boolean) => {
+      const authIndex = normalizeAuthIndex(file.auth_index ?? file.authIndex) ?? undefined;
+      await authFilesApi.setStatus(file.name, disabled, authIndex);
       showNotification(
-        t('quota_management.compact.health.account_disabled', { name: file.name }),
+        t(
+          disabled
+            ? 'quota_management.compact.health.account_disabled'
+            : 'quota_management.compact.health.account_enabled_notice',
+          { name: file.name }
+        ),
         'success'
       );
-    }
-    setFiles((current) =>
-      current.map((item) =>
-        item.name === file.name &&
-        normalizeAuthIndex(item.auth_index ?? item.authIndex) ===
-          normalizeAuthIndex(file.auth_index ?? file.authIndex)
-          ? { ...item, disabled }
-          : item
-      )
-    );
-  }, [showNotification, t]);
+      setFiles((current) =>
+        current.map((item) =>
+          item.name === file.name &&
+          normalizeAuthIndex(item.auth_index ?? item.authIndex) ===
+            normalizeAuthIndex(file.auth_index ?? file.authIndex)
+            ? { ...item, disabled }
+            : item
+        )
+      );
+    },
+    [showNotification, t]
+  );
 
   /* Quota caches provide the recovery instants used by display sorting. */
 
@@ -297,7 +303,10 @@ export function QuotaPage() {
   // Sort before pagination so recovery order applies to all matching accounts.
   const cardsNow = useNow(viewMode === 'cards');
   const totals = useMemo(
-    () => (viewMode === 'cards' ? buildQuotaTotals(filteredEntries, getQuota, t, cardsNow) : null),
+    () =>
+      viewMode === 'cards'
+        ? buildQuotaTotals(probeableQuotaEntries(filteredEntries), getQuota, t, cardsNow)
+        : null,
     [viewMode, filteredEntries, getQuota, t, cardsNow]
   );
   const sortedEntries = useMemo(
