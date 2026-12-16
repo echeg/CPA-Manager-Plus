@@ -35,6 +35,10 @@ func (h *Handler) Handle(w http.ResponseWriter, r *http.Request) {
 		h.handleAccountWindowUsage(w, r)
 		return
 	}
+	if path == "/v0/management/monitoring/account-health" {
+		h.handleAccountHealth(w, r)
+		return
+	}
 	if path != "/v0/management/monitoring/analytics" {
 		response.MethodNotAllowed(w)
 		return
@@ -55,6 +59,23 @@ func (h *Handler) Handle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	result, err := h.App.MonitoringService.Analytics(r.Context(), req)
+	if err != nil {
+		response.Error(w, http.StatusInternalServerError, err)
+		return
+	}
+	response.JSON(w, http.StatusOK, result)
+}
+
+func (h *Handler) handleAccountHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		response.MethodNotAllowed(w)
+		return
+	}
+	if window := r.URL.Query().Get("window"); window != "" && window != "1h" {
+		response.Error(w, http.StatusBadRequest, errors.New("window must be 1h"))
+		return
+	}
+	result, err := h.App.AccountHealthService.AccountHealth(r.Context())
 	if err != nil {
 		response.Error(w, http.StatusInternalServerError, err)
 		return
