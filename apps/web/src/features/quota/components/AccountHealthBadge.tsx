@@ -4,9 +4,16 @@ import type { AccountHealth, AccountHealthModel } from '@/services/api/usageServ
 import { shortModelName } from '../accountHealth';
 import styles from './AccountHealthBadge.module.scss';
 
-const percent = (rate: number) => Math.round(rate * 100);
-const seconds = (ms: number) => (ms / 1000).toFixed(1);
 const NO_VALUE = '—';
+const percent = (rate: number) => (Number.isFinite(rate) ? `${Math.round(rate * 100)}%` : NO_VALUE);
+const seconds = (ms: number) => (ms / 1000).toFixed(1);
+
+/** The badge renders only for a failing or slow verdict whose model entry exists. */
+export function shouldShowAccountHealth(health: AccountHealth): boolean {
+  return (
+    health.verdict !== 'ok' && health.models.some((item) => item.model === health.verdict_model)
+  );
+}
 
 /** Backend verdict as-is; shown only for failing or slow accounts, with a per-model popover. */
 export function AccountHealthBadge({ health }: { health: AccountHealth }) {
@@ -14,11 +21,18 @@ export function AccountHealthBadge({ health }: { health: AccountHealth }) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLSpanElement>(null);
 
+  const shown = shouldShowAccountHealth(health);
+
   useEffect(() => {
-    if (!open) return undefined;
+    if (!shown) setOpen(false);
+  }, [shown]);
+
+  useEffect(() => {
+    if (!open || !shown) return undefined;
     const onPointerDown = (event: Event) => {
       const root = rootRef.current;
-      if (root && event.target instanceof Node && !root.contains(event.target)) setOpen(false);
+      const target = event.target as Parameters<HTMLElement['contains']>[0];
+      if (root && target && !root.contains(target)) setOpen(false);
     };
     const onKeyDown = (event: Event) => {
       if ((event as KeyboardEvent).key === 'Escape') setOpen(false);
@@ -29,17 +43,16 @@ export function AccountHealthBadge({ health }: { health: AccountHealth }) {
       document.removeEventListener('mousedown', onPointerDown);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [open]);
+  }, [open, shown]);
 
-  if (health.verdict === 'ok') return null;
   const focus = health.models.find((item) => item.model === health.verdict_model);
-  if (!focus) return null;
+  if (!shown || !focus) return null;
 
   const model = shortModelName(focus.model);
   const text =
     health.verdict === 'failing'
       ? t('quota_management.compact.health.failing', {
-          rate: percent(focus.failure_rate),
+          rate: Math.round(focus.failure_rate * 100),
           model,
           failures: focus.failures,
           requests: focus.requests,
@@ -55,10 +68,10 @@ export function AccountHealthBadge({ health }: { health: AccountHealth }) {
       <th scope="row">{item.model}</th>
       <td>{item.requests}</td>
       <td>{item.failures}</td>
-      <td>{percent(item.failure_rate)}%</td>
+      <td>{percent(item.failure_rate)}</td>
       <td>{ttft(item.median_ttft_ms, item.ttft_samples)}</td>
-      <td>{percent(item.peer_median_failure_rate)}%</td>
-      <td>{ttft(item.peer_median_ttft_ms)}</td>
+      <td>{item.peer_count > 0 ? percent(item.peer_median_failure_rate) : NO_VALUE}</td>
+      <td>{item.peer_count > 0 ? ttft(item.peer_median_ttft_ms) : NO_VALUE}</td>
       <td data-verdict={item.verdict}>
         {t(`quota_management.compact.health.verdict_${item.verdict}`)}
       </td>
@@ -78,7 +91,12 @@ export function AccountHealthBadge({ health }: { health: AccountHealth }) {
         {text}
       </button>
       {open && (
-        <div className={styles.popover} data-health-popover="" role="dialog">
+        <div
+          className={styles.popover}
+          data-health-popover=""
+          role="dialog"
+          aria-label={t('quota_management.compact.health.popover_title')}
+        >
           <div className={styles.title}>{t('quota_management.compact.health.popover_title')}</div>
           <div className={styles.scroll}>
             <table className={styles.table}>

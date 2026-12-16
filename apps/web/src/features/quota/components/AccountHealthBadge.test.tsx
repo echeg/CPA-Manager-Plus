@@ -78,6 +78,19 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+async function create_(
+  element: Parameters<typeof create>[0],
+  createNodeMock?: (node: ReactTestInstance) => unknown
+) {
+  await act(async () => {
+    renderer = create(
+      element,
+      createNodeMock ? { createNodeMock: createNodeMock as never } : undefined
+    );
+  });
+  return renderer!;
+}
+
 async function mount(element: Parameters<typeof create>[0]) {
   await act(async () => {
     renderer = create(element);
@@ -137,6 +150,52 @@ describe('AccountHealthBadge', () => {
     await act(async () => listeners.keydown?.forEach((fn) => fn({ key: 'Escape' })));
     expect(root.findAllByType('table')).toHaveLength(0);
     expect(root.findByType('button').props['aria-expanded']).toBe(false);
+    expect(listeners.keydown).toHaveLength(0);
+    expect(listeners.mousedown).toHaveLength(0);
+  });
+
+  test('closes on an outside mousedown, keeps open for an inside one, cleans up on unmount', async () => {
+    const inside = {};
+    const view = await create_(createElement(AccountHealthBadge, { health: failing }), (node) =>
+      node.type === 'span' ? { contains: (target: unknown) => target === inside } : null
+    );
+    const { root } = view;
+    await act(async () => root.findByType('button').props.onClick());
+    expect(listeners.mousedown).toHaveLength(1);
+
+    await act(async () => listeners.mousedown.forEach((fn) => fn({ target: inside })));
+    expect(root.findAllByType('table')).toHaveLength(1);
+
+    await act(async () => listeners.mousedown.forEach((fn) => fn({ target: {} })));
+    expect(root.findAllByType('table')).toHaveLength(0);
+    expect(listeners.mousedown).toHaveLength(0);
+
+    await act(async () => root.findByType('button').props.onClick());
+    expect(listeners.mousedown).toHaveLength(1);
+    await act(async () => view.unmount());
+    expect(listeners.mousedown).toHaveLength(0);
+    expect(listeners.keydown).toHaveLength(0);
+  });
+
+  test('closes when health stops being shown, and shows dashes without peers', async () => {
+    const noPeers: AccountHealth = {
+      ...failing,
+      models: [{ ...astra, peer_count: 0, failure_rate: Number.NaN }],
+    };
+    const view = await create_(createElement(AccountHealthBadge, { health: noPeers }));
+    await act(async () => view.root.findByType('button').props.onClick());
+    const cells = view.root.findAllByType('td').map((cell) => text(cell));
+    expect(cells).toEqual(['6', '4', '—', '—', '—', '—', 'failing']);
+    expect(view.root.findByProps({ 'data-health-popover': '' }).props['aria-label']).toBe(
+      'Last hour vs other accounts on the same model'
+    );
+    await act(async () =>
+      view.update(createElement(AccountHealthBadge, { health: { ...noPeers, verdict: 'ok' } }))
+    );
+    expect(view.toJSON()).toBeNull();
+    expect(listeners.mousedown).toHaveLength(0);
+    await act(async () => view.update(createElement(AccountHealthBadge, { health: noPeers })));
+    expect(view.root.findAllByType('table')).toHaveLength(0);
   });
 });
 
@@ -163,7 +222,7 @@ describe('QuotaCompactCardItem health wiring', () => {
     expect(healthNodes(root)).toHaveLength(0);
     expect(
       root.findAll(
-        (node) => typeof node.type === 'string' && /chips/.test(String(node.props.className ?? ''))
+        (node) => typeof node.type === 'string' && node.props['data-chips'] !== undefined
       )
     ).toHaveLength(0);
   });
@@ -173,6 +232,20 @@ describe('QuotaCompactCardItem health wiring', () => {
       createElement(QuotaCompactCardItem, { ...props, health: failing })
     );
     expect(healthNodes(root)[0].props['data-health']).toBe('failing');
+  });
+
+  test('ok health on a bare card renders no badge and no chips row', async () => {
+    const kimi = {
+      ...props,
+      health: { ...failing, verdict: 'ok', verdict_model: undefined },
+      entry: { file: { name: 'k.json', type: 'kimi', authIndex: 'k1' }, type: 'kimi' },
+    } as unknown as Parameters<typeof QuotaCompactCardItem>[0];
+    const { root } = await mount(createElement(QuotaCompactCardItem, kimi));
+    expect(healthNodes(root)).toHaveLength(0);
+    expect(root.findAll((n) => n.props['data-chips'] !== undefined)).toHaveLength(0);
+    const missing = { ...kimi, health: { ...failing, verdict_model: 'nope' } };
+    await act(async () => renderer!.update(createElement(QuotaCompactCardItem, missing)));
+    expect(root.findAll((n) => n.props['data-chips'] !== undefined)).toHaveLength(0);
   });
 
   test('renders the chips row for health alone', async () => {

@@ -18,7 +18,7 @@ import {
 } from '../providers/claude/resetGrantOperations';
 import { saveQuotaReserve } from '../quotaReserveSave';
 import { codexResetAction, countResets } from '../resetActions';
-import { AccountHealthBadge } from './AccountHealthBadge';
+import { AccountHealthBadge, shouldShowAccountHealth } from './AccountHealthBadge';
 import { QuotaCompactCard } from './QuotaCompactCard';
 import { ClaudeResetActionMount, ResetActionFooter } from './QuotaLedgerResets';
 import { QuotaReserveInlineEditor } from './QuotaReserveInlineEditor';
@@ -231,7 +231,11 @@ export function QuotaCompactCardItem({
       reserveExpanded={editingReserve}
       reserveEditor={reserveEditor}
       reservePreview={editingReserve ? previewPercent(reserveDraft) : undefined}
-      healthBadge={health ? <AccountHealthBadge health={health} /> : undefined}
+      healthBadge={
+        health && shouldShowAccountHealth(health) ? (
+          <AccountHealthBadge health={health} />
+        ) : undefined
+      }
     />
   );
 }

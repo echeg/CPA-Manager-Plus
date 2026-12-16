@@ -90,7 +90,7 @@ export function QuotaCompactCard({
       </header>
 
       {(model.chips.length > 0 || entry.file.quotaReserve || onReserveClick || healthBadge) && (
-        <div className={styles.chips}>
+        <div className={styles.chips} data-chips="">
           {model.chips.map((chip) => (
             <span className={styles.chip} key={chip.kind} data-chip={chip.kind}>
               {chip.label} <b>{chip.value}</b>
