@@ -121,7 +121,7 @@ session and pool selection). Each block sets:
 
 - **Mode.** **Subscription** routes through OAuth subscriptions only; API keys never
   join the pool. **API key** skips subscriptions: the chosen key serves every request
-  of that provider and is billed for it, and the block shows only the API-key select.
+  of that provider and is billed for it.
 - **Preferred subscription** (Subscription mode), as before.
 - **Fallback** (Subscription mode). Claude: **Off**, **Codex** or **API key**; Codex:
   **Off** or **API key**. The Codex target keeps the **Automatic** / **Force Codex
@@ -129,6 +129,13 @@ session and pool selection). Each block sets:
   [Claude to Codex fallback](#claude-to-codex-fallback). The API-key target is tried
   only after a subscription round fails, does not bind the session (the next request
   tries subscriptions again), and is billed to that key.
+
+Under **Fallback → API key**, choose an active key, turn on **Always use this API key**
+and save the profile. This selects **API key** mode for that provider until you
+change it, even after the panel closes. Turn off the same switch and save to restore
+**Subscription** mode with the same key as the automatic fallback. The switch
+works independently for Claude and Codex. Editing **Default** affects every client
+key without its own profile.
 
 Values hidden by the current mode or target, such as the mapping table, the chosen
 key and the preferred subscription, stay in the profile, so switching back restores

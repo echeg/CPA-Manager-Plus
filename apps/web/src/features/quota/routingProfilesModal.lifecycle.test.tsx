@@ -242,6 +242,54 @@ describe('routing profiles modal rows', () => {
     expect(editors()[0].props.apiKeys.providerConfigs).toBe(apiKeyConfigs);
   });
 
+  test('forces one profile and restores its API fallback after reopening the saved profile', async () => {
+    const initial = betaProfile();
+    const claude = initial.providers.claude;
+    claude.apiCredential = 'claude-key-1';
+    claude.fallback.target = 'api';
+    const load = (profile: RoutingProfile) =>
+      makeKeyProfiles(
+        profilesState({
+          apiCredentials: {
+            claude: [{ authIndex: 'claude-key-1', label: 'billing', baseUrl: '', disabled: false }],
+            codex: [],
+          },
+          keys: [{ key: RAW_BETA, profile }],
+        })
+      );
+    const toggle = () =>
+      editors()[0]
+        .findAllByType(ToggleSwitch)
+        .find((node) => node.props.ariaLabel === 'Claude · Always use this API key')!;
+
+    keyProfiles = load(initial);
+    await mount();
+    await click(buttonIn(keyRows()[0], 'data-profile-edit'));
+    expect(toggle().props.checked).toBe(false);
+    await act(async () => toggle().props.onChange(true));
+    expect(keyProfiles.saveKeyProfile).not.toHaveBeenCalled();
+    await click(editorSave());
+    const forced = vi.mocked(keyProfiles.saveKeyProfile).mock.calls[0][1]!;
+    expect(forced).toEqual({
+      ...initial,
+      providers: {
+        ...initial.providers,
+        claude: { ...claude, mode: 'api', fallback: { ...claude.fallback, target: 'off' } },
+      },
+    });
+    expect(keyProfiles.saveKeyProfile).toHaveBeenCalledExactlyOnceWith(RAW_BETA, forced, initial);
+    expect(keyProfiles.saveShared).not.toHaveBeenCalled();
+
+    keyProfiles = load(forced);
+    await rerender();
+    await click(buttonIn(keyRows()[0], 'data-profile-edit'));
+    expect(toggle().props.checked).toBe(true);
+    await act(async () => toggle().props.onChange(false));
+    await click(editorSave());
+    expect(keyProfiles.saveKeyProfile).toHaveBeenCalledExactlyOnceWith(RAW_BETA, initial, forced);
+    expect(keyProfiles.saveShared).not.toHaveBeenCalled();
+  });
+
   test('an old backend reaches the editors as providersSupported: false', async () => {
     keyProfiles = makeKeyProfiles(profilesState({ providersSupported: false }));
     await mount();

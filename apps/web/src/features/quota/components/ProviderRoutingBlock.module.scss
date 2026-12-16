@@ -61,6 +61,18 @@
   max-width: 100%;
 }
 
+.forceApi {
+  --primary-color: var(--warning-color);
+  --primary-active: var(--warning-text);
+  font-size: 12.5px;
+
+  label:focus-within {
+    outline: 2px solid var(--text-primary);
+    outline-offset: 3px;
+    border-radius: 6px;
+  }
+}
+
 .hint {
   margin: 0;
   font-size: 12px;

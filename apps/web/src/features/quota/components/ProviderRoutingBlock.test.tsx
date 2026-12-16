@@ -76,6 +76,10 @@ const tabs = (prefix: string) =>
     .find((node) => String(node.props.ariaLabel).endsWith(prefix));
 const modeTabs = () => tabs('mode');
 const targetTabs = () => tabs('fallback');
+const forceApiSwitch = () =>
+  root()
+    .findAllByType(ToggleSwitch)
+    .find((node) => node.props.label === 'Always use this API key');
 const select = (ariaLabel: string) =>
   root()
     .findAllByType(Select)
@@ -106,6 +110,7 @@ describe('ProviderRoutingBlock', () => {
     ]);
     expect(targetTabs()!.props.activeTab).toBe('off');
     expect(apiKeySelect()).toBeUndefined();
+    expect(forceApiSwitch()).toBeUndefined();
     expect(root().findAllByType(FallbackModeMappings)).toHaveLength(0);
   });
 
@@ -114,6 +119,7 @@ describe('ProviderRoutingBlock', () => {
     const editor = root().findByType(FallbackModeMappings);
     expect(editor.props.value.mappings).toEqual(mappings);
     expect(apiKeySelect()).toBeUndefined();
+    expect(forceApiSwitch()).toBeUndefined();
   });
 
   test('Claude with the API-key target shows the key select and the fallback hint', async () => {
@@ -123,13 +129,52 @@ describe('ProviderRoutingBlock', () => {
     expect(root().findAllByType(FallbackModeMappings)).toHaveLength(0);
   });
 
-  test('API key mode shows only the key select and the billing hint', async () => {
+  test('API key mode shows the selected key, the active switch and the billing hint', async () => {
     await mount({ value: routing({ mode: 'api' }) });
     expect(modeTabs()!.props.activeTab).toBe('api');
+    expect(forceApiSwitch()!.props.checked).toBe(true);
     expect(apiKeySelect()!.props.options).toBe(keyOptions);
     expect(text()).toContain('Subscriptions are skipped. Billed to this key.');
     expect(preferredSelect()).toBeUndefined();
     expect(targetTabs()).toBeUndefined();
+  });
+
+  test.each(['claude', 'codex'] as const)(
+    'forces the selected %s fallback key',
+    async (provider) => {
+      const value = routing({ fallback: { target: 'api', mode: 'always', mappings } });
+      const { onChange } = await mount({ provider, value });
+      const toggle = forceApiSwitch()!;
+      expect(toggle.props).toMatchObject({ checked: false, disabled: false });
+      act(() => toggle.props.onChange(true));
+      expect(onChange).toHaveBeenCalledExactlyOnceWith({
+        ...value,
+        mode: 'api',
+        fallback: { ...value.fallback, target: 'off' },
+      });
+    }
+  );
+
+  test.each(['', 'key-idx-2', 'gone'])(
+    'cannot force an unavailable key (%s)',
+    async (apiCredential) => {
+      await mount({
+        value: routing({ apiCredential, fallback: { target: 'api', mode: 'auto', mappings } }),
+      });
+      expect(forceApiSwitch()!.props.disabled).toBe(true);
+    }
+  );
+
+  test('can release a forced key even when it has been disabled', async () => {
+    const value = routing({ mode: 'api', apiCredential: 'key-idx-2' });
+    const { onChange } = await mount({ value });
+    expect(forceApiSwitch()!.props.disabled).toBe(false);
+    act(() => forceApiSwitch()!.props.onChange(false));
+    expect(onChange).toHaveBeenCalledExactlyOnceWith({
+      ...value,
+      mode: 'subscription',
+      fallback: { ...value.fallback, target: 'api' },
+    });
   });
 
   test('Codex has no Codex fallback target', async () => {
@@ -219,6 +264,7 @@ describe('ProviderRoutingBlock', () => {
     });
     expect(modeTabs()!.props.disabled).toBe(true);
     expect(apiKeySelect()!.props.disabled).toBe(true);
+    expect(forceApiSwitch()!.props.disabled).toBe(true);
     expect(preferredSelect()!.props.disabled).toBe(false);
     act(() => preferredSelect()!.props.onChange('acc-1'));
     expect(onPreferredChange).toHaveBeenCalledWith('acc-1');
@@ -245,6 +291,7 @@ describe('ProviderRoutingBlock', () => {
     expect(targetTabs()!.props.disabled).toBe(true);
     expect(preferredSelect()!.props.disabled).toBe(true);
     expect(apiKeySelect()!.props.disabled).toBe(true);
+    expect(forceApiSwitch()!.props.disabled).toBe(true);
   });
 
   test('warns about a disabled chosen key', async () => {
@@ -514,6 +561,7 @@ describe('ProviderRoutingBlock Enabled switch', () => {
     });
     expect(apiKeySelect()!.props.disabled).toBe(true);
     expect(apiKeySelect()!.props.value).toBe('key-idx-1');
+    expect(forceApiSwitch()!.props.disabled).toBe(true);
   });
 
   test('a Codex that is off disables the Speed row and renders none of its hints', async () => {

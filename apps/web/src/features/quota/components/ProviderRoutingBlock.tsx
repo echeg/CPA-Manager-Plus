@@ -139,7 +139,10 @@ export function ProviderRoutingBlock({
         ? t('quota_management.provider_routing.key_unknown_warning')
         : '';
 
-  const apiKeyField = (hint: string) => (
+  // CPA stores API-only routing as mode=api with target=off. Rebuild the API
+  // fallback on release even if the editor was reopened after a save.
+  const forceApi = value.mode === 'api';
+  const apiKeyField = (forceApi || value.fallback.target === 'api') && (
     <div className={styles.field} data-provider-api-key>
       <div className={styles.row}>
         <span className={styles.caption} id={`${id}-key`}>
@@ -172,8 +175,27 @@ export function ProviderRoutingBlock({
           {keyWarning}
         </p>
       )}
-      <p id={keyHintId} className={styles.hint}>
-        {hint}
+      <div className={styles.forceApi}>
+        <ToggleSwitch
+          checked={forceApi}
+          label={t('quota_management.provider_routing.force_api')}
+          ariaLabel={t('quota_management.provider_routing.force_api_label', { provider: label })}
+          disabled={
+            routingLocked || !providersSupported || (!forceApi && selectedKey?.status !== 'ok')
+          }
+          onChange={(checked) =>
+            onChange({
+              ...value,
+              mode: checked ? 'api' : 'subscription',
+              fallback: { ...value.fallback, target: checked ? 'off' : 'api' },
+            })
+          }
+        />
+      </div>
+      <p id={keyHintId} className={forceApi && !off && !modeLocked ? styles.warning : styles.hint}>
+        {forceApi
+          ? t('quota_management.provider_routing.api_mode_hint')
+          : t('quota_management.provider_routing.api_fallback_hint')}
       </p>
     </div>
   );
@@ -256,16 +278,10 @@ export function ProviderRoutingBlock({
         )}
       </div>
 
-      {value.mode === 'api' ? (
+      {/* CPA ignores the mode while it is locked, so the subscription still routes. */}
+      {(!forceApi || modeLocked) && preferredRow}
+      {!forceApi && (
         <>
-          {/* CPA ignores the mode while it is locked, so the subscription still routes. */}
-          {modeLocked && preferredRow}
-          {apiKeyField(t('quota_management.provider_routing.api_mode_hint'))}
-        </>
-      ) : (
-        <>
-          {preferredRow}
-
           <div className={styles.row}>
             <span className={styles.caption}>
               {t('quota_management.provider_routing.fallback')}
@@ -301,10 +317,9 @@ export function ProviderRoutingBlock({
               />
             </div>
           )}
-          {value.fallback.target === 'api' &&
-            apiKeyField(t('quota_management.provider_routing.api_fallback_hint'))}
         </>
       )}
+      {apiKeyField}
       {speedShown && (
         <div className={styles.field} data-provider-codex-speed>
           <div className={styles.row}>
