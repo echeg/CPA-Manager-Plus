@@ -22,15 +22,16 @@ func New(db *sql.DB) Repository {
 	return &repository{db: db}
 }
 
-// eventsQuery forces the timestamp index; otherwise SQLite may pick the
-// auth_index index and scan the whole table.
+// eventsQuery is a plain timestamp range read. It deliberately does not pin an
+// index (INDEXED BY fails hard when startup maintenance has not built it yet);
+// a test asserts the planner still picks a timestamp range SEARCH.
 func eventsQuery() string {
 	return `select coalesce(auth_index,''), coalesce(provider,''), coalesce(auth_type,''),
 		coalesce(model,''), coalesce(requested_model,''), failed,
 		coalesce(fail_status_code,0), coalesce(header_error_code,''),
 		case when failed=1 then substr(coalesce(fail_body,''),1,4096) else '' end,
 		coalesce(ttft_ms,0)
-	from usage_events indexed by idx_usage_events_timestamp
+	from usage_events
 	where timestamp_ms > ? and timestamp_ms <= ?`
 }
 

@@ -42,8 +42,36 @@ func TestEventsQueryUsesTimestampIndex(t *testing.T) {
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(strings.Join(details, "\n"), "idx_usage_events_timestamp (timestamp_ms>? AND timestamp_ms<?)") {
-		t.Errorf("plan does not use timestamp index: %v", details)
+	plan := strings.Join(details, "\n")
+	if !strings.Contains(plan, "SEARCH usage_events USING") || !strings.Contains(plan, "INDEX") ||
+		!strings.Contains(plan, "(timestamp_ms>? AND timestamp_ms<?)") {
+		t.Errorf("plan is not a timestamp range index SEARCH: %v", details)
+	}
+	if strings.Contains(plan, "idx_usage_events_auth_index") || strings.Contains(plan, "SCAN usage_events") {
+		t.Errorf("plan uses auth_index or a full scan: %v", details)
+	}
+}
+
+func TestLoadEventsWithoutTimestampIndexes(t *testing.T) {
+	db := openTestDB(t)
+	for _, idx := range []string{"idx_usage_events_timestamp", "idx_usage_events_ts_latency_ttft_cover"} {
+		if _, err := db.Exec("drop index " + idx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ins := `insert into usage_events (event_hash, timestamp_ms, timestamp, model, created_at_ms, auth_index)
+		values (?, ?, 'ts', 'm', 1, ?)`
+	for _, r := range [][]any{{"h0", 100, "a0"}, {"h1", 1500, "a1"}, {"h2", 5000, "a2"}} {
+		if _, err := db.Exec(ins, r...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	events, err := New(db).LoadEvents(context.Background(), 1000, 2000)
+	if err != nil {
+		t.Fatalf("LoadEvents without timestamp indexes: %v", err)
+	}
+	if len(events) != 1 || events[0].AuthIndex != "a1" {
+		t.Fatalf("events = %+v", events)
 	}
 }
 

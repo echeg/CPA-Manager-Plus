@@ -26,10 +26,6 @@ func newAccountHealthHandler(t *testing.T) (*Handler, string) {
 	if err := st.SaveAdminCredential(context.Background(), credential); err != nil {
 		t.Fatalf("save admin credential: %v", err)
 	}
-	// The account health query is pinned to a derived index built by startup maintenance.
-	if err := st.RunDerivedStartupMaintenance(context.Background()); err != nil {
-		t.Fatalf("derived startup maintenance: %v", err)
-	}
 	return &Handler{App: &app.Context{
 		AdminAuthService:     adminauthsvc.New(config.Config{}, st),
 		AccountHealthService: accounthealthsvc.New(st.AccountHealth, time.Now),
@@ -86,7 +82,7 @@ func TestHandleAccountHealthRejectsPost(t *testing.T) {
 func TestHandleAccountHealthRequiresAuth(t *testing.T) {
 	h, _ := newAccountHealthHandler(t)
 	rec := doAccountHealth(h, "wrong", http.MethodGet, "/v0/management/monitoring/account-health")
-	if rec.Code == http.StatusOK {
-		t.Fatalf("unauthorized request succeeded")
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d body = %s", rec.Code, rec.Body.String())
 	}
 }
