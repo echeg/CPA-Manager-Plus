@@ -312,4 +312,26 @@ describe('QuotaCompactCardItem health wiring', () => {
     const { root } = await mount(createElement(QuotaCompactCardItem, props));
     expect(root.findAll((n) => n.props['data-disabled-bar'] !== undefined)).toHaveLength(0);
   });
+
+  test('a disabled codex card offers a test; a disabled card of another provider does not', async () => {
+    const offCodex = {
+      ...props,
+      entry: {
+        file: { name: 'account-a.json', type: 'codex', authIndex: 'a1', disabled: true },
+        type: 'codex',
+      },
+    } as unknown as Parameters<typeof QuotaCompactCardItem>[0];
+    const { root } = await mount(createElement(QuotaCompactCardItem, offCodex));
+    expect(root.findAll((n) => n.props['data-test-credential'] !== undefined)).toHaveLength(1);
+
+    const offKimi = {
+      ...props,
+      entry: {
+        file: { name: 'k.json', type: 'kimi', authIndex: 'k1', disabled: true },
+        type: 'kimi',
+      },
+    } as unknown as Parameters<typeof QuotaCompactCardItem>[0];
+    await act(async () => renderer!.update(createElement(QuotaCompactCardItem, offKimi)));
+    expect(root.findAll((n) => n.props['data-test-credential'] !== undefined)).toHaveLength(0);
+  });
 });

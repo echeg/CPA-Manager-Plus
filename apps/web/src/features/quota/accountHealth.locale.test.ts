@@ -5,6 +5,7 @@ import zhCN from '@/i18n/locales/zh-CN.json';
 import zhTW from '@/i18n/locales/zh-TW.json';
 import badgeSource from './components/AccountHealthBadge.tsx?raw';
 import disabledBarSource from './components/DisabledCredentialBar.tsx?raw';
+import testDialogSource from './components/AccountTestDialog.tsx?raw';
 import quotaPageSource from './QuotaPage.tsx?raw';
 
 const locales = { en, ru, 'zh-CN': zhCN, 'zh-TW': zhTW } as unknown as Record<string, unknown>;
@@ -30,6 +31,12 @@ describe('account health locales', () => {
     const keys = new Set([
       ...healthKeys(badgeSource),
       ...healthKeys(disabledBarSource),
+      ...healthKeys(testDialogSource).concat(
+        // AccountTestDialog builds its keys from a prefix.
+        [...testDialogSource.matchAll(/`\$\{prefix\}\.([a-z_]+)`/g)].map(
+          (match) => `${HEALTH}${match[1]}`
+        )
+      ),
       ...healthKeys(quotaPageSource),
       // Built from the verdict at runtime.
       `${HEALTH}verdict_ok`,

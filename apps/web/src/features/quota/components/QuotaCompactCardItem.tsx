@@ -237,7 +237,11 @@ export function QuotaCompactCardItem({
       reserveEditor={reserveEditor}
       reservePreview={editingReserve ? previewPercent(reserveDraft) : undefined}
       disabledBar={
-        <DisabledCredentialBar onEnable={onSetDisabled ? () => onSetDisabled(false) : undefined} />
+        <DisabledCredentialBar
+          onEnable={onSetDisabled ? () => onSetDisabled(false) : undefined}
+          testFile={entry.type === 'codex' ? entry.file : undefined}
+          testModel={health?.verdict_model}
+        />
       }
       healthBadge={
         health && shouldShowAccountHealth(health) ? (

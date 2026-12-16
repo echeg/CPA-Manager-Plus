@@ -146,3 +146,51 @@ $meta-size: 11.5px;
     cursor: default;
   }
 }
+
+.testIntro {
+  margin: 0;
+  color: var(--text-tertiary);
+}
+
+.testFields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+}
+
+.testSummary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-variant-numeric: tabular-nums;
+
+  b {
+    color: var(--text-primary);
+  }
+}
+
+.testCalls {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 260px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+  font-variant-numeric: tabular-nums;
+
+  li {
+    display: grid;
+    grid-template-columns: 3em 1fr auto;
+    gap: 10px;
+  }
+
+  li[data-ok='true'] span:nth-child(2) {
+    color: var(--success-color);
+  }
+
+  li[data-ok='false'] span:nth-child(2) {
+    color: var(--amber-text);
+  }
+}
