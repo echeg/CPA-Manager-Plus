@@ -174,25 +174,44 @@ export function QuotaPage() {
   }, [connectionStatus, sessionGeneration]);
 
   // Account health is a decoration: it never blocks or fails the page, and a failed read keeps
-  // the previous map.
+  // the previous map. A session or connection change drops the map and aborts the read.
   const [accountHealth, setAccountHealth] = useState<Map<string, AccountHealth>>(() => new Map());
   const healthRequestRef = useRef(0);
+  const healthAbortRef = useRef<AbortController | null>(null);
+  const healthReady =
+    connectionStatus === 'connected' && requestMonitoringAvailable && Boolean(managerServiceBase);
   const reloadAccountHealth = useCallback(async () => {
-    if (connectionStatus !== 'connected' || !requestMonitoringAvailable || !managerServiceBase) {
-      return;
-    }
     const requestId = ++healthRequestRef.current;
+    healthAbortRef.current?.abort();
+    healthAbortRef.current = null;
+    if (!healthReady) return;
+    const controller = new AbortController();
+    healthAbortRef.current = controller;
     try {
       const response = await monitoringAnalyticsApi.getAccountHealth(
         managerServiceBase,
-        managementKey || undefined
+        managementKey || undefined,
+        controller.signal
       );
       if (requestId !== healthRequestRef.current) return;
       setAccountHealth(indexAccountHealth(response));
     } catch {
       // Cards render without a health badge.
     }
-  }, [connectionStatus, managementKey, managerServiceBase, requestMonitoringAvailable]);
+  }, [healthReady, managementKey, managerServiceBase]);
+  const reloadAccountHealthRef = useRef(reloadAccountHealth);
+  reloadAccountHealthRef.current = reloadAccountHealth;
+
+  // Own effect, keyed on health's inputs, so they never re-run the quota refresh.
+  useEffect(() => {
+    setAccountHealth((current) => (current.size ? new Map() : current));
+    void reloadAccountHealth();
+    return () => {
+      healthRequestRef.current += 1;
+      healthAbortRef.current?.abort();
+      healthAbortRef.current = null;
+    };
+  }, [reloadAccountHealth, sessionGeneration]);
 
   /* Quota caches provide the recovery instants used by display sorting. */
 
@@ -336,7 +355,6 @@ export function QuotaPage() {
 
   // Coalesce the entire refresh so another click cannot replace its credential list.
   const handleRefreshAll = useCallback(() => {
-    void reloadAccountHealth();
     if (refreshRef.current?.generation === sessionGeneration) {
       return refreshRef.current.promise;
     }
@@ -360,9 +378,15 @@ export function QuotaPage() {
       if (refreshRef.current === pending) refreshRef.current = null;
     });
     return pending.promise;
-  }, [loadFiles, loadQuota, reloadAccountHealth, reloadReserveVerdicts, sessionGeneration]);
+  }, [loadFiles, loadQuota, reloadReserveVerdicts, sessionGeneration]);
 
-  useHeaderRefresh(handleRefreshAll);
+  // Health reloads beside the quota refresh without being part of its identity or its wait.
+  const refreshAll = useCallback(() => {
+    void reloadAccountHealthRef.current();
+    return handleRefreshAll();
+  }, [handleRefreshAll]);
+
+  useHeaderRefresh(refreshAll);
 
   useEffect(() => {
     void handleRefreshAll();
@@ -390,7 +414,7 @@ export function QuotaPage() {
         refreshing={loading || batchLoading}
         lastRefreshAt={lastRefreshAt}
         disableControls={connectionStatus !== 'connected'}
-        onRefreshAll={handleRefreshAll}
+        onRefreshAll={refreshAll}
         showEmails={showEmails}
         onToggleEmails={() => setShowEmails((current) => !current)}
       />
