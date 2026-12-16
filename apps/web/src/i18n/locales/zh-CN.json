@@ -5724,7 +5724,24 @@
       "disabled": "已禁用",
       "set_reserve": "设置预留…",
       "resets_title": "重置到期",
-      "resets_title_tz": "重置到期（{{timezone}}）"
+      "resets_title_tz": "重置到期（{{timezone}}）",
+      "health": {
+        "failing": "⚠ {{rate}}% 失败 · {{model}} · {{failures}}/{{requests}}",
+        "slow": "偏慢 · {{model}} · {{ttft}}秒 对比 {{peer}}秒",
+        "popover_title": "最近一小时与同模型其他账号对比",
+        "col_model": "模型",
+        "col_requests": "请求数",
+        "col_failures": "失败数",
+        "col_failure_rate": "失败率",
+        "col_ttft": "TTFT 中位数",
+        "col_peer_failure_rate": "其他账号失败率",
+        "col_peer_ttft": "其他账号 TTFT 中位数",
+        "col_verdict": "结论",
+        "not_counted": "不计入",
+        "verdict_ok": "正常",
+        "verdict_slow": "偏慢",
+        "verdict_failing": "故障"
+      }
     },
     "totals": {
       "title": "额度汇总",

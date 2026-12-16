@@ -5729,7 +5729,24 @@
       "disabled": "Disabled",
       "set_reserve": "Set reserve…",
       "resets_title": "Resets expire",
-      "resets_title_tz": "Resets expire ({{timezone}})"
+      "resets_title_tz": "Resets expire ({{timezone}})",
+      "health": {
+        "failing": "⚠ {{rate}}% fail · {{model}} · {{failures}}/{{requests}}",
+        "slow": "slow · {{model}} · {{ttft}}s vs {{peer}}s",
+        "popover_title": "Last hour vs other accounts on the same model",
+        "col_model": "Model",
+        "col_requests": "Requests",
+        "col_failures": "Failures",
+        "col_failure_rate": "Failure rate",
+        "col_ttft": "Median TTFT",
+        "col_peer_failure_rate": "Peers failure rate",
+        "col_peer_ttft": "Peers median TTFT",
+        "col_verdict": "Verdict",
+        "not_counted": "not counted",
+        "verdict_ok": "ok",
+        "verdict_slow": "slow",
+        "verdict_failing": "failing"
+      }
     },
     "totals": {
       "title": "Quota totals",

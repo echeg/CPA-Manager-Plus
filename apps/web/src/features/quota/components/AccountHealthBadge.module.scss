@@ -1,0 +1,121 @@
+$meta-size: 11.5px;
+
+.wrap {
+  position: relative;
+  display: inline-flex;
+  max-width: 100%;
+}
+
+.badge {
+  max-width: 100%;
+  padding: 3px 9px;
+  border: 1px solid var(--border-color);
+  border-radius: 999px;
+  background: transparent;
+  font: inherit;
+  font-size: $meta-size;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+
+  &[data-health='failing'] {
+    border-color: var(--amber-30);
+    background: var(--amber-10);
+    color: var(--amber-text);
+  }
+
+  &:hover {
+    border-color: var(--border-hover);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--primary-color);
+    outline-offset: 2px;
+  }
+}
+
+.popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: max-content;
+  max-width: min(520px, calc(100vw - 32px));
+  padding: 10px 12px;
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  background: var(--bg-primary);
+  box-shadow: 0 6px 24px rgb(0 0 0 / 18%);
+  font-size: $meta-size;
+  color: var(--text-secondary);
+}
+
+.title {
+  font-weight: 650;
+  color: var(--text-primary);
+}
+
+.scroll {
+  overflow-x: auto;
+}
+
+.table {
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+
+  th,
+  td {
+    padding: 3px 8px 3px 0;
+    text-align: right;
+    white-space: nowrap;
+  }
+
+  th:first-child,
+  td:first-child {
+    text-align: left;
+  }
+
+  thead th {
+    font-weight: 500;
+    color: var(--text-tertiary);
+  }
+
+  tbody th {
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  td[data-verdict='failing'] {
+    color: var(--amber-text);
+  }
+}
+
+.codes {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+
+  li {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 10px;
+  }
+
+  b {
+    color: var(--text-primary);
+  }
+
+  [data-counted='false'] {
+    color: var(--text-tertiary);
+  }
+}

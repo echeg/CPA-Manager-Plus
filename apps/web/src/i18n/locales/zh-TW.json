@@ -5724,7 +5724,24 @@
       "disabled": "已停用",
       "set_reserve": "設定預留…",
       "resets_title": "重置到期",
-      "resets_title_tz": "重置到期（{{timezone}}）"
+      "resets_title_tz": "重置到期（{{timezone}}）",
+      "health": {
+        "failing": "⚠ {{rate}}% 失敗 · {{model}} · {{failures}}/{{requests}}",
+        "slow": "偏慢 · {{model}} · {{ttft}}秒 對比 {{peer}}秒",
+        "popover_title": "最近一小時與同模型其他帳號比較",
+        "col_model": "模型",
+        "col_requests": "請求數",
+        "col_failures": "失敗數",
+        "col_failure_rate": "失敗率",
+        "col_ttft": "TTFT 中位數",
+        "col_peer_failure_rate": "其他帳號失敗率",
+        "col_peer_ttft": "其他帳號 TTFT 中位數",
+        "col_verdict": "結論",
+        "not_counted": "不計入",
+        "verdict_ok": "正常",
+        "verdict_slow": "偏慢",
+        "verdict_failing": "故障"
+      }
     },
     "totals": {
       "title": "額度匯總",

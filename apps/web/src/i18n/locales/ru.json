@@ -5728,7 +5728,24 @@
       "disabled": "Отключён",
       "set_reserve": "Задать резерв…",
       "resets_title": "Резеты сгорают",
-      "resets_title_tz": "Резеты сгорают ({{timezone}})"
+      "resets_title_tz": "Резеты сгорают ({{timezone}})",
+      "health": {
+        "failing": "⚠ {{rate}}% ошибок · {{model}} · {{failures}}/{{requests}}",
+        "slow": "медленно · {{model}} · {{ttft}}с против {{peer}}с",
+        "popover_title": "Последний час в сравнении с другими аккаунтами на той же модели",
+        "col_model": "Модель",
+        "col_requests": "Запросы",
+        "col_failures": "Ошибки",
+        "col_failure_rate": "Доля ошибок",
+        "col_ttft": "Медианный TTFT",
+        "col_peer_failure_rate": "Доля ошибок у других",
+        "col_peer_ttft": "Медианный TTFT у других",
+        "col_verdict": "Вердикт",
+        "not_counted": "не учитывается",
+        "verdict_ok": "в норме",
+        "verdict_slow": "медленно",
+        "verdict_failing": "сбои"
+      }
     },
     "totals": {
       "title": "Итоги квот",
