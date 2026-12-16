@@ -175,4 +175,20 @@ describe('personal quota page lifecycle', () => {
     expect(list).toHaveBeenCalledTimes(1);
     expect(monitoringAnalyticsApi.getAccountHealth).toHaveBeenCalledTimes(2);
   });
+
+  test('the health dialog switch disables the credential and the card leaves the page', async () => {
+    vi.spyOn(authFilesApi, 'list').mockResolvedValue({ files: [file] });
+    const setStatus = vi
+      .spyOn(authFilesApi, 'setStatus')
+      .mockResolvedValue({ status: 'ok', disabled: true } as never);
+    await mountPage();
+    const card = () => renderer!.root.findByType(QuotaCompactCardItem);
+
+    await act(async () => card().props.onSetDisabled(true));
+    expect(setStatus).toHaveBeenCalledWith('account-a.json', true, 'account-a');
+    // Providers filter disabled credentials out, so the card leaves the page.
+    expect(renderer!.root.findAllByType(QuotaCompactCardItem)).toHaveLength(0);
+    const notes = useNotificationStore.getState().notifications;
+    expect(notes[notes.length - 1]?.message).toContain('account_disabled');
+  });
 });

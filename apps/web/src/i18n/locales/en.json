@@ -5250,6 +5250,8 @@
     "remove_array_item": "Remove this item",
     "toggle_success": "Plugin status updated",
     "toggle_failed": "Failed to update plugin status",
+    "account_disabled": "Account {{name}} disabled. Disabled accounts are hidden here; turn it back on in Accounts.",
+    "disabled_hint": "A disabled account disappears from this page; turn it back on in Accounts.",
     "save_success": "Plugin config saved",
     "save_failed": "Failed to save plugin config",
     "validation_failed": "Fix plugin config form errors first",
@@ -5743,6 +5745,8 @@
         "col_peer_ttft": "Peers median TTFT",
         "col_verdict": "Verdict",
         "not_counted": "not counted",
+        "account_enabled": "Account enabled",
+        "toggle_failed": "Could not change the account status",
         "verdict_ok": "ok",
         "verdict_slow": "slow",
         "verdict_failing": "failing"

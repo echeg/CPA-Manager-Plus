@@ -20,6 +20,7 @@ import { useNow } from '@/features/quota/hooks/useNow';
 import { useRevealGroup } from '@/features/quota/hooks/motion';
 import {
   useAuthStore,
+  useNotificationStore,
   useQuotaStore,
   useThemeStore,
 } from '@/features/personal-quota-support/stores';
@@ -72,6 +73,7 @@ const SKELETON_CARD_COUNT = 6;
 
 export function QuotaPage() {
   const { t } = useTranslation();
+  const showNotification = useNotificationStore((state) => state.showNotification);
   const connectionStatus = useAuthStore((state) => state.connectionStatus);
   const managementKey = useAuthStore((state) => state.managementKey);
   const { managerServiceBase, requestMonitoringAvailable } = usePanelFeatureAvailability();
@@ -212,6 +214,29 @@ export function QuotaPage() {
       healthAbortRef.current = null;
     };
   }, [reloadAccountHealth, sessionGeneration]);
+
+  // The health dialog's enable switch: the same credential status call the Accounts
+  // page makes. Errors propagate so the dialog can show them next to the switch.
+  const setFileDisabled = useCallback(async (file: AuthFileItem, disabled: boolean) => {
+    const authIndex = normalizeAuthIndex(file.auth_index ?? file.authIndex) ?? undefined;
+    await authFilesApi.setStatus(file.name, disabled, authIndex);
+    // A disabled credential leaves this page (providers filter it out), so say so.
+    if (disabled) {
+      showNotification(
+        t('quota_management.compact.health.account_disabled', { name: file.name }),
+        'success'
+      );
+    }
+    setFiles((current) =>
+      current.map((item) =>
+        item.name === file.name &&
+        normalizeAuthIndex(item.auth_index ?? item.authIndex) ===
+          normalizeAuthIndex(file.auth_index ?? file.authIndex)
+          ? { ...item, disabled }
+          : item
+      )
+    );
+  }, [showNotification, t]);
 
   /* Quota caches provide the recovery instants used by display sorting. */
 
@@ -577,6 +602,9 @@ export function QuotaPage() {
                   onRefresh={() => void refreshQuota(entry.file, QUOTA_ADAPTERS[entry.type])}
                   onReset={() => performReset(entry.file, QUOTA_ADAPTERS[entry.type])}
                   onReserveSaved={reloadReserveVerdicts}
+                  onSetDisabled={
+                    canUseActions ? (disabled) => setFileDisabled(entry.file, disabled) : undefined
+                  }
                   health={accountHealth.get(
                     normalizeAuthIndex(entry.file.auth_index ?? entry.file.authIndex) ?? ''
                   )}

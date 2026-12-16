@@ -42,6 +42,8 @@ interface Props {
   onReserveSaved?: () => Promise<unknown> | void;
   /** Account health verdict for this credential (rendered by the card badge). */
   health?: AccountHealth;
+  /** Enables or disables this credential from the health dialog. */
+  onSetDisabled?: (disabled: boolean) => Promise<unknown>;
 }
 
 const PERCENT_PATTERN = /^\d+$/;
@@ -64,6 +66,7 @@ export function QuotaCompactCardItem({
   onReset,
   onReserveSaved,
   health,
+  onSetDisabled,
 }: Props) {
   const { t, i18n } = useTranslation();
   const [claudeArmed, setClaudeArmed] = useState(false);
@@ -234,7 +237,11 @@ export function QuotaCompactCardItem({
       reservePreview={editingReserve ? previewPercent(reserveDraft) : undefined}
       healthBadge={
         health && shouldShowAccountHealth(health) ? (
-          <AccountHealthBadge health={health} />
+          <AccountHealthBadge
+            health={health}
+            disabled={Boolean(entry.file.disabled)}
+            onSetDisabled={onSetDisabled}
+          />
         ) : undefined
       }
     />

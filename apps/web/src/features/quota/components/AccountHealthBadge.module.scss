@@ -1,11 +1,5 @@
 $meta-size: 11.5px;
 
-.wrap {
-  position: relative;
-  display: inline-flex;
-  max-width: 100%;
-}
-
 .badge {
   max-width: 100%;
   padding: 3px 9px;
@@ -38,28 +32,29 @@ $meta-size: 11.5px;
   }
 }
 
-.popover {
-  position: absolute;
-  top: calc(100% + 6px);
-  left: 0;
-  z-index: 20;
+.body {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  width: max-content;
-  max-width: min(520px, calc(100vw - 32px));
-  padding: 10px 12px;
-  border: 1px solid var(--border-color);
-  border-radius: 10px;
-  background: var(--bg-primary);
-  box-shadow: 0 6px 24px rgb(0 0 0 / 18%);
-  font-size: $meta-size;
+  gap: 12px;
+  font-size: 13px;
   color: var(--text-secondary);
 }
 
-.title {
-  font-weight: 650;
-  color: var(--text-primary);
+.status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-color);
+}
+
+.hint {
+  color: var(--text-tertiary);
+}
+
+.error {
+  color: var(--danger-color);
 }
 
 .scroll {

@@ -1,5 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { Modal } from '@/components/ui/Modal';
+import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import type { AccountHealth, AccountHealthModel } from '@/services/api/usageService';
 import { shortModelName, shouldShowAccountHealth } from '../accountHealth';
 import styles from './AccountHealthBadge.module.scss';
@@ -8,34 +10,27 @@ const NO_VALUE = '—';
 const percent = (rate: number) => (Number.isFinite(rate) ? `${Math.round(rate * 100)}%` : NO_VALUE);
 const seconds = (ms: number) => (ms / 1000).toFixed(1);
 
-/** Backend verdict as-is; shown only for failing or slow accounts, with a per-model popover. */
-export function AccountHealthBadge({ health }: { health: AccountHealth }) {
+interface AccountHealthBadgeProps {
+  health: AccountHealth;
+  /** Current disabled state of the credential the badge belongs to. */
+  disabled?: boolean;
+  /** Enables or disables the credential; omitted when the card cannot change it. */
+  onSetDisabled?: (disabled: boolean) => Promise<unknown>;
+}
+
+/**
+ * Backend verdict as-is; shown only for failing or slow accounts. Clicking it opens a
+ * centered dialog with the per-model breakdown and the account's enable switch.
+ */
+export function AccountHealthBadge({ health, disabled = false, onSetDisabled }: AccountHealthBadgeProps) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
-  const rootRef = useRef<HTMLSpanElement>(null);
+  const [saving, setSaving] = useState(false);
+  const [toggleError, setToggleError] = useState('');
 
   const shown = shouldShowAccountHealth(health);
-
-  // Derived reset: a hidden badge never keeps its popover open.
+  // Derived reset: a hidden badge never keeps its dialog open.
   if (!shown && open) setOpen(false);
-
-  useEffect(() => {
-    if (!open || !shown) return undefined;
-    const onPointerDown = (event: Event) => {
-      const root = rootRef.current;
-      const target = event.target as Parameters<HTMLElement['contains']>[0];
-      if (root && target && !root.contains(target)) setOpen(false);
-    };
-    const onKeyDown = (event: Event) => {
-      if ((event as KeyboardEvent).key === 'Escape') setOpen(false);
-    };
-    document.addEventListener('mousedown', onPointerDown);
-    document.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', onPointerDown);
-      document.removeEventListener('keydown', onKeyDown);
-    };
-  }, [open, shown]);
 
   const focus = health.models.find((item) => item.model === health.verdict_model);
   if (!shown || !focus) return null;
@@ -71,25 +66,39 @@ export function AccountHealthBadge({ health }: { health: AccountHealth }) {
   );
   const withCodes = health.models.filter((item) => item.error_codes.length > 0);
 
+  const setEnabled = async (enabled: boolean) => {
+    if (!onSetDisabled || saving) return;
+    setSaving(true);
+    setToggleError('');
+    try {
+      await onSetDisabled(!enabled);
+    } catch (err: unknown) {
+      setToggleError(
+        err instanceof Error && err.message
+          ? err.message
+          : t('quota_management.compact.health.toggle_failed')
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const title = t('quota_management.compact.health.popover_title');
+
   return (
-    <span className={styles.wrap} ref={rootRef}>
+    <>
       <button
         type="button"
         className={styles.badge}
         data-health={health.verdict}
+        aria-haspopup="dialog"
         aria-expanded={open}
-        onClick={() => setOpen((value) => !value)}
+        onClick={() => setOpen(true)}
       >
         {text}
       </button>
-      {open && (
-        <div
-          className={styles.popover}
-          data-health-popover=""
-          role="dialog"
-          aria-label={t('quota_management.compact.health.popover_title')}
-        >
-          <div className={styles.title}>{t('quota_management.compact.health.popover_title')}</div>
+      <Modal open={open} title={title} width={640} onClose={() => setOpen(false)}>
+        <div className={styles.body} data-health-dialog="">
           <div className={styles.scroll}>
             <table className={styles.table}>
               <thead>
@@ -125,8 +134,27 @@ export function AccountHealthBadge({ health }: { health: AccountHealth }) {
               ))}
             </ul>
           )}
+          {onSetDisabled && (
+            <div className={styles.status} data-health-status="">
+              <ToggleSwitch
+                checked={!disabled}
+                disabled={saving}
+                onChange={(enabled) => void setEnabled(enabled)}
+                label={t('quota_management.compact.health.account_enabled')}
+                labelPosition="left"
+              />
+              <span className={styles.hint}>
+                {t('quota_management.compact.health.disabled_hint')}
+              </span>
+              {toggleError && (
+                <span className={styles.error} role="alert">
+                  {toggleError}
+                </span>
+              )}
+            </div>
+          )}
         </div>
-      )}
-    </span>
+      </Modal>
+    </>
   );
 }

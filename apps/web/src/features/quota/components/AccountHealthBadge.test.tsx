@@ -1,10 +1,17 @@
-import { createElement } from 'react';
+import { createElement, type ReactNode } from 'react';
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
-import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest';
+import { afterEach, beforeAll, describe, expect, test, vi } from 'vitest';
 import i18n from '@/i18n';
+import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import type { AccountHealth, AccountHealthModel } from '@/services/api/usageService';
 import { AccountHealthBadge } from './AccountHealthBadge';
 import { QuotaCompactCardItem } from './QuotaCompactCardItem';
+
+// The real Modal portals into document.body; the test renderer has no DOM.
+vi.mock('@/components/ui/Modal', () => ({
+  Modal: ({ open, title, children }: { open: boolean; title: ReactNode; children: ReactNode }) =>
+    open ? createElement('section', { 'data-modal': true }, title, children) : null,
+}));
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -57,39 +64,14 @@ const slow: AccountHealth = {
 };
 
 let renderer: ReactTestRenderer | undefined;
-let listeners: Record<string, Array<(event: unknown) => void>>;
 
 beforeAll(async () => {
   await i18n.changeLanguage('en');
 });
-beforeEach(() => {
-  listeners = {};
-  vi.stubGlobal('document', {
-    addEventListener: (type: string, fn: (event: unknown) => void) =>
-      (listeners[type] ??= []).push(fn),
-    removeEventListener: (type: string, fn: (event: unknown) => void) => {
-      listeners[type] = (listeners[type] ?? []).filter((item) => item !== fn);
-    },
-  });
-});
 afterEach(async () => {
   await act(async () => renderer?.unmount());
   renderer = undefined;
-  vi.unstubAllGlobals();
 });
-
-async function create_(
-  element: Parameters<typeof create>[0],
-  createNodeMock?: (node: ReactTestInstance) => unknown
-) {
-  await act(async () => {
-    renderer = create(
-      element,
-      createNodeMock ? { createNodeMock: createNodeMock as never } : undefined
-    );
-  });
-  return renderer!;
-}
 
 async function mount(element: Parameters<typeof create>[0]) {
   await act(async () => {
@@ -105,6 +87,9 @@ function text(node: ReactTestInstance | string): string {
 
 const healthNodes = (root: ReactTestInstance) =>
   root.findAll((node) => typeof node.type === 'string' && node.props['data-health'] !== undefined);
+const dialog = (root: ReactTestInstance) => root.findByProps({ 'data-modal': true });
+const openDialog = (root: ReactTestInstance) =>
+  act(async () => root.findByProps({ 'data-health': 'failing' }).props.onClick());
 
 describe('AccountHealthBadge', () => {
   test('renders failing badge', async () => {
@@ -131,50 +116,22 @@ describe('AccountHealthBadge', () => {
     expect(view.toJSON()).toBeNull();
   });
 
-  test('opens popover with per-model table and codes, closes on Escape', async () => {
+  test('opens a centered dialog with the per-model table and codes, closes via onClose', async () => {
     const { root } = await mount(createElement(AccountHealthBadge, { health: failing }));
-    const button = root.findByType('button');
-    expect(button.props['aria-expanded']).toBe(false);
-    expect(root.findAllByType('table')).toHaveLength(0);
+    expect(root.findAll((n) => n.props['data-modal'] === true)).toHaveLength(0);
 
-    await act(async () => button.props.onClick());
-    expect(root.findByType('button').props['aria-expanded']).toBe(true);
-    const popover = text(root.findByType('table'));
-    expect(popover).toContain('gpt-6.3-astra');
-    const all = text(root.findByProps({ 'data-health-popover': '' }));
+    await openDialog(root);
+    expect(root.findByProps({ 'data-health': 'failing' }).props['aria-expanded']).toBe(true);
+    const all = text(dialog(root));
     expect(all).toContain('Last hour vs other accounts on the same model');
+    expect(text(root.findByType('table'))).toContain('gpt-6.3-astra');
     expect(all).toContain('server_is_overloaded ×4');
     expect(all).toMatch(/context_canceled ×2 \(not counted\)/);
     expect(all).not.toMatch(/server_is_overloaded ×4 \(not counted\)/);
 
-    await act(async () => listeners.keydown?.forEach((fn) => fn({ key: 'Escape' })));
-    expect(root.findAllByType('table')).toHaveLength(0);
-    expect(root.findByType('button').props['aria-expanded']).toBe(false);
-    expect(listeners.keydown).toHaveLength(0);
-    expect(listeners.mousedown).toHaveLength(0);
-  });
-
-  test('closes on an outside mousedown, keeps open for an inside one, cleans up on unmount', async () => {
-    const inside = {};
-    const view = await create_(createElement(AccountHealthBadge, { health: failing }), (node) =>
-      node.type === 'span' ? { contains: (target: unknown) => target === inside } : null
-    );
-    const { root } = view;
-    await act(async () => root.findByType('button').props.onClick());
-    expect(listeners.mousedown).toHaveLength(1);
-
-    await act(async () => listeners.mousedown.forEach((fn) => fn({ target: inside })));
-    expect(root.findAllByType('table')).toHaveLength(1);
-
-    await act(async () => listeners.mousedown.forEach((fn) => fn({ target: {} })));
-    expect(root.findAllByType('table')).toHaveLength(0);
-    expect(listeners.mousedown).toHaveLength(0);
-
-    await act(async () => root.findByType('button').props.onClick());
-    expect(listeners.mousedown).toHaveLength(1);
-    await act(async () => view.unmount());
-    expect(listeners.mousedown).toHaveLength(0);
-    expect(listeners.keydown).toHaveLength(0);
+    const modal = root.find((n) => typeof n.type === 'function' && 'onClose' in n.props);
+    await act(async () => modal.props.onClose());
+    expect(root.findAll((n) => n.props['data-modal'] === true)).toHaveLength(0);
   });
 
   test('closes when health stops being shown, and shows dashes without peers', async () => {
@@ -182,20 +139,67 @@ describe('AccountHealthBadge', () => {
       ...failing,
       models: [{ ...astra, peer_count: 0, failure_rate: Number.NaN }],
     };
-    const view = await create_(createElement(AccountHealthBadge, { health: noPeers }));
-    await act(async () => view.root.findByType('button').props.onClick());
+    const view = await mount(createElement(AccountHealthBadge, { health: noPeers }));
+    await openDialog(view.root);
     const cells = view.root.findAllByType('td').map((cell) => text(cell));
     expect(cells).toEqual(['6', '4', '—', '—', '—', '—', 'failing']);
-    expect(view.root.findByProps({ 'data-health-popover': '' }).props['aria-label']).toBe(
-      'Last hour vs other accounts on the same model'
-    );
     await act(async () =>
       view.update(createElement(AccountHealthBadge, { health: { ...noPeers, verdict: 'ok' } }))
     );
     expect(view.toJSON()).toBeNull();
-    expect(listeners.mousedown).toHaveLength(0);
     await act(async () => view.update(createElement(AccountHealthBadge, { health: noPeers })));
-    expect(view.root.findAllByType('table')).toHaveLength(0);
+    expect(view.root.findAll((n) => n.props['data-modal'] === true)).toHaveLength(0);
+  });
+
+  test('has no enable switch without a handler', async () => {
+    const { root } = await mount(createElement(AccountHealthBadge, { health: failing }));
+    await openDialog(root);
+    expect(root.findAllByType(ToggleSwitch)).toHaveLength(0);
+  });
+
+  test('switching the account off calls onSetDisabled(true) and locks the switch while saving', async () => {
+    let finish: () => void = () => {};
+    const onSetDisabled = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        })
+    );
+    const { root } = await mount(
+      createElement(AccountHealthBadge, { health: failing, disabled: false, onSetDisabled })
+    );
+    await openDialog(root);
+    const toggle = root.findByType(ToggleSwitch);
+    expect(toggle.props.checked).toBe(true);
+    expect(text(dialog(root))).toContain('Account enabled');
+
+    await act(async () => toggle.props.onChange(false));
+    expect(onSetDisabled).toHaveBeenCalledWith(true);
+    expect(root.findByType(ToggleSwitch).props.disabled).toBe(true);
+    await act(async () => finish());
+    expect(root.findByType(ToggleSwitch).props.disabled).toBe(false);
+  });
+
+  test('a disabled account turns on with onSetDisabled(false)', async () => {
+    const onSetDisabled = vi.fn().mockResolvedValue(undefined);
+    const { root } = await mount(
+      createElement(AccountHealthBadge, { health: failing, disabled: true, onSetDisabled })
+    );
+    await openDialog(root);
+    expect(root.findByType(ToggleSwitch).props.checked).toBe(false);
+    await act(async () => root.findByType(ToggleSwitch).props.onChange(true));
+    expect(onSetDisabled).toHaveBeenCalledWith(false);
+  });
+
+  test('shows the error next to the switch when the status call fails', async () => {
+    const onSetDisabled = vi.fn().mockRejectedValue(new Error('credential not found'));
+    const { root } = await mount(
+      createElement(AccountHealthBadge, { health: failing, onSetDisabled })
+    );
+    await openDialog(root);
+    await act(async () => root.findByType(ToggleSwitch).props.onChange(false));
+    expect(text(root.findByProps({ role: 'alert' }))).toBe('credential not found');
+    expect(root.findByType(ToggleSwitch).props.disabled).toBe(false);
   });
 });
 
@@ -275,7 +279,7 @@ describe('QuotaCompactCardItem health wiring', () => {
       };
       const { root } = await mount(createElement(AccountHealthBadge, { health: both }));
       await act(async () => root.findByType('button').props.onClick());
-      const all = text(root.findByProps({ 'data-health-popover': '' }));
+      const all = text(dialog(root));
       expect(all).toContain('http_500 ×3');
       expect(all).toMatch(/http_500 ×2 \(not counted\)/);
       const keyWarnings = spy.mock.calls.filter((args) =>
