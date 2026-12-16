@@ -61,6 +61,10 @@ import type { QuotaProviderType } from './providers/types';
 import { useQuotaActions } from './hooks/useQuotaActions';
 import { useQuotaBatchLoader } from './hooks/useQuotaBatchLoader';
 import { readQuotaUiState, writeQuotaUiState } from './uiState';
+import { usePanelFeatureAvailability } from '@/hooks/usePanelFeatureAvailability';
+import { monitoringAnalyticsApi, type AccountHealth } from '@/services/api/usageService';
+import { normalizeAuthIndex } from '@/features/quota/utils/quota';
+import { indexAccountHealth } from './accountHealth';
 import styles from './QuotaPage.module.scss';
 
 const TAB_IDS: string[] = ['all', ...QUOTA_TAB_ORDER];
@@ -69,6 +73,8 @@ const SKELETON_CARD_COUNT = 6;
 export function QuotaPage() {
   const { t } = useTranslation();
   const connectionStatus = useAuthStore((state) => state.connectionStatus);
+  const managementKey = useAuthStore((state) => state.managementKey);
+  const { managerServiceBase, requestMonitoringAvailable } = usePanelFeatureAvailability();
   const resolvedTheme: ResolvedTheme = useThemeStore((state) => state.resolvedTheme);
 
   const [files, setFiles] = useState<AuthFileItem[]>([]);
@@ -166,6 +172,27 @@ export function QuotaPage() {
       // The badge keeps the verdict from the last list read.
     }
   }, [connectionStatus, sessionGeneration]);
+
+  // Account health is a decoration: it never blocks or fails the page, and a failed read keeps
+  // the previous map.
+  const [accountHealth, setAccountHealth] = useState<Map<string, AccountHealth>>(() => new Map());
+  const healthRequestRef = useRef(0);
+  const reloadAccountHealth = useCallback(async () => {
+    if (connectionStatus !== 'connected' || !requestMonitoringAvailable || !managerServiceBase) {
+      return;
+    }
+    const requestId = ++healthRequestRef.current;
+    try {
+      const response = await monitoringAnalyticsApi.getAccountHealth(
+        managerServiceBase,
+        managementKey || undefined
+      );
+      if (requestId !== healthRequestRef.current) return;
+      setAccountHealth(indexAccountHealth(response));
+    } catch {
+      // Cards render without a health badge.
+    }
+  }, [connectionStatus, managementKey, managerServiceBase, requestMonitoringAvailable]);
 
   /* Quota caches provide the recovery instants used by display sorting. */
 
@@ -309,6 +336,7 @@ export function QuotaPage() {
 
   // Coalesce the entire refresh so another click cannot replace its credential list.
   const handleRefreshAll = useCallback(() => {
+    void reloadAccountHealth();
     if (refreshRef.current?.generation === sessionGeneration) {
       return refreshRef.current.promise;
     }
@@ -332,7 +360,7 @@ export function QuotaPage() {
       if (refreshRef.current === pending) refreshRef.current = null;
     });
     return pending.promise;
-  }, [loadFiles, loadQuota, reloadReserveVerdicts, sessionGeneration]);
+  }, [loadFiles, loadQuota, reloadAccountHealth, reloadReserveVerdicts, sessionGeneration]);
 
   useHeaderRefresh(handleRefreshAll);
 
@@ -525,6 +553,9 @@ export function QuotaPage() {
                   onRefresh={() => void refreshQuota(entry.file, QUOTA_ADAPTERS[entry.type])}
                   onReset={() => performReset(entry.file, QUOTA_ADAPTERS[entry.type])}
                   onReserveSaved={reloadReserveVerdicts}
+                  health={accountHealth.get(
+                    normalizeAuthIndex(entry.file.auth_index ?? entry.file.authIndex) ?? ''
+                  )}
                 />
               ))}
             </div>

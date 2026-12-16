@@ -1193,6 +1193,43 @@ export interface MonitoringAccountWindowUsageItem {
   unmatched_requests?: number;
 }
 
+export type AccountHealthVerdict = 'ok' | 'slow' | 'failing';
+
+export interface AccountHealthErrorCode {
+  code: string;
+  count: number;
+  counted: boolean;
+}
+
+export interface AccountHealthModel {
+  model: string;
+  requests: number;
+  failures: number;
+  failure_rate: number;
+  median_ttft_ms: number;
+  ttft_samples: number;
+  peer_count: number;
+  peer_median_failure_rate: number;
+  peer_median_ttft_ms: number;
+  verdict: AccountHealthVerdict;
+  error_codes: AccountHealthErrorCode[];
+}
+
+export interface AccountHealth {
+  auth_index: string;
+  provider: string;
+  auth_type: string;
+  verdict: AccountHealthVerdict;
+  verdict_model?: string;
+  models: AccountHealthModel[];
+}
+
+export interface AccountHealthResponse {
+  window_ms: number;
+  generated_at_ms: number;
+  accounts: AccountHealth[];
+}
+
 export interface MonitoringAccountWindowUsageResponse {
   generated_at_ms: number;
   items: MonitoringAccountWindowUsageItem[];
@@ -4150,6 +4187,27 @@ export const monitoringAnalyticsApi = {
       const response = await axios.post<MonitoringAccountWindowUsageResponse>(
         buildUrl(base, '/v0/management/monitoring/account-window-usage'),
         request,
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+          signal,
+        }
+      );
+      return response.data;
+    });
+  },
+  getAccountHealth: async (
+    base: string,
+    managementKey: string | undefined,
+    signal?: AbortSignal
+  ): Promise<AccountHealthResponse> => {
+    if (__DEMO_SITE__ && isDemoMode()) {
+      return { window_ms: 3600000, generated_at_ms: Date.now(), accounts: [] };
+    }
+
+    return withUsageServiceError(async () => {
+      const response = await axios.get<AccountHealthResponse>(
+        buildUrl(base, '/v0/management/monitoring/account-health?window=1h'),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
           headers: authHeaders(managementKey),

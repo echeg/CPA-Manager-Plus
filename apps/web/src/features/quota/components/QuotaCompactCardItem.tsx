@@ -21,6 +21,7 @@ import { codexResetAction, countResets } from '../resetActions';
 import { QuotaCompactCard } from './QuotaCompactCard';
 import { ClaudeResetActionMount, ResetActionFooter } from './QuotaLedgerResets';
 import { QuotaReserveInlineEditor } from './QuotaReserveInlineEditor';
+import type { AccountHealth } from '@/services/api/usageService';
 import styles from './QuotaCompactCardItem.module.scss';
 
 interface Props {
@@ -37,6 +38,8 @@ interface Props {
   onReset: () => Promise<unknown> | void;
   /** Reloads reserve verdicts after the inline editor saved (no quota cache reset). */
   onReserveSaved?: () => Promise<unknown> | void;
+  /** Account health verdict for this credential (rendered by the card badge). */
+  health?: AccountHealth;
 }
 
 const PERCENT_PATTERN = /^\d+$/;

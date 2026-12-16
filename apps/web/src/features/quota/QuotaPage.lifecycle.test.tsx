@@ -11,8 +11,10 @@ import { subscriptionRoutingApi } from '@/features/personal-quota-support/servic
 import {
   useAuthStore,
   useConfigStore,
+  useNotificationStore,
   useQuotaStore,
 } from '@/features/personal-quota-support/stores';
+import { monitoringAnalyticsApi } from '@/services/api/usageService';
 import { QuotaPage } from './QuotaPage';
 import { QuotaCompactCardItem } from './components/QuotaCompactCardItem';
 import { QuotaHeader } from './components/QuotaHeader';
@@ -37,6 +39,13 @@ vi.mock('./hooks/motion', async () => {
   const { useRef } = await import('react');
   return { useRevealGroup: () => useRef(null), useCountUp: (value: number) => value };
 });
+
+vi.mock('@/hooks/usePanelFeatureAvailability', () => ({
+  usePanelFeatureAvailability: () => ({
+    managerServiceBase: 'https://manager.example',
+    requestMonitoringAvailable: true,
+  }),
+}));
 
 const initialAuth = useAuthStore.getState();
 const initialConfig = useConfigStore.getState();
@@ -122,5 +131,26 @@ describe('personal quota page lifecycle', () => {
       true
     );
     expect(renderer!.root.findByType(QuotaHeader).props.disableControls).toBe(false);
+  });
+
+  test('loads account health once on mount and again on refresh all', async () => {
+    vi.spyOn(authFilesApi, 'list').mockResolvedValue({ files: [file] });
+    const health = vi
+      .spyOn(monitoringAnalyticsApi, 'getAccountHealth')
+      .mockResolvedValue({ window_ms: 3600000, generated_at_ms: 1, accounts: [] });
+    await mountPage();
+    expect(health).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      await renderer!.root.findByType(QuotaHeader).props.onRefreshAll();
+    });
+    expect(health).toHaveBeenCalledTimes(2);
+  });
+
+  test('renders cards when account health fails', async () => {
+    vi.spyOn(authFilesApi, 'list').mockResolvedValue({ files: [file] });
+    vi.spyOn(monitoringAnalyticsApi, 'getAccountHealth').mockRejectedValue(new Error('down'));
+    await mountPage();
+    expect(renderer!.root.findAllByType(QuotaCompactCardItem)).toHaveLength(1);
+    expect(useNotificationStore.getState().notifications).toHaveLength(0);
   });
 });
