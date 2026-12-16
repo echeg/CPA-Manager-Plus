@@ -20,3 +20,10 @@ export function shortModelName(model: string): string {
   const short = model.replace(MODEL_PREFIX, '');
   return short || model;
 }
+
+/** The badge renders only for a failing or slow verdict whose model entry exists. */
+export function shouldShowAccountHealth(health: AccountHealth): boolean {
+  return (
+    health.verdict !== 'ok' && health.models.some((item) => item.model === health.verdict_model)
+  );
+}

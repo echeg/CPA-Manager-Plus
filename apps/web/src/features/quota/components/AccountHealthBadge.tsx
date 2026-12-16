@@ -1,19 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { AccountHealth, AccountHealthModel } from '@/services/api/usageService';
-import { shortModelName } from '../accountHealth';
+import { shortModelName, shouldShowAccountHealth } from '../accountHealth';
 import styles from './AccountHealthBadge.module.scss';
 
 const NO_VALUE = '—';
 const percent = (rate: number) => (Number.isFinite(rate) ? `${Math.round(rate * 100)}%` : NO_VALUE);
 const seconds = (ms: number) => (ms / 1000).toFixed(1);
-
-/** The badge renders only for a failing or slow verdict whose model entry exists. */
-export function shouldShowAccountHealth(health: AccountHealth): boolean {
-  return (
-    health.verdict !== 'ok' && health.models.some((item) => item.model === health.verdict_model)
-  );
-}
 
 /** Backend verdict as-is; shown only for failing or slow accounts, with a per-model popover. */
 export function AccountHealthBadge({ health }: { health: AccountHealth }) {
@@ -23,9 +16,8 @@ export function AccountHealthBadge({ health }: { health: AccountHealth }) {
 
   const shown = shouldShowAccountHealth(health);
 
-  useEffect(() => {
-    if (!shown) setOpen(false);
-  }, [shown]);
+  // Derived reset: a hidden badge never keeps its popover open.
+  if (!shown && open) setOpen(false);
 
   useEffect(() => {
     if (!open || !shown) return undefined;

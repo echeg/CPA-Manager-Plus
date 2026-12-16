@@ -18,7 +18,8 @@ import {
 } from '../providers/claude/resetGrantOperations';
 import { saveQuotaReserve } from '../quotaReserveSave';
 import { codexResetAction, countResets } from '../resetActions';
-import { AccountHealthBadge, shouldShowAccountHealth } from './AccountHealthBadge';
+import { shouldShowAccountHealth } from '../accountHealth';
+import { AccountHealthBadge } from './AccountHealthBadge';
 import { QuotaCompactCard } from './QuotaCompactCard';
 import { ClaudeResetActionMount, ResetActionFooter } from './QuotaLedgerResets';
 import { QuotaReserveInlineEditor } from './QuotaReserveInlineEditor';
