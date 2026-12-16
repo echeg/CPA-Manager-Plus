@@ -113,7 +113,10 @@ export function AccountHealthBadge({ health }: { health: AccountHealth }) {
                 <li key={item.model}>
                   <b>{shortModelName(item.model)}</b>
                   {item.error_codes.map((code) => (
-                    <span key={code.code} data-counted={code.counted ? 'true' : 'false'}>
+                    <span
+                      key={`${code.code}:${code.counted}`}
+                      data-counted={code.counted ? 'true' : 'false'}
+                    >
                       {`${code.code} ×${code.count}`}
                       {!code.counted && ` (${t('quota_management.compact.health.not_counted')})`}
                     </span>

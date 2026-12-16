@@ -33,7 +33,9 @@ func Classify(statusCode int, headerErrorCode, failBody string) (code string, co
 	bodyCode := strings.TrimSpace(body.Error.Code)
 	bodyType := strings.TrimSpace(body.Error.Type)
 
-	for _, candidate := range []string{header, bodyCode, bodyType} {
+	// header_error_code is a coarse label ("retry_after", a bypass value), so
+	// it only shows when the body carries no real upstream code.
+	for _, candidate := range []string{bodyCode, bodyType, header} {
 		if candidate != "" {
 			code = candidate
 			break

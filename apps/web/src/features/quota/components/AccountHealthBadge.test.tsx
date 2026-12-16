@@ -257,4 +257,33 @@ describe('QuotaCompactCardItem health wiring', () => {
     const { root } = await mount(createElement(QuotaCompactCardItem, kimi));
     expect(healthNodes(root)).toHaveLength(1);
   });
+
+  test('renders same code counted and not counted without duplicate keys', async () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const both: AccountHealth = {
+        ...failing,
+        models: [
+          {
+            ...astra,
+            error_codes: [
+              { code: 'http_500', count: 3, counted: true },
+              { code: 'http_500', count: 2, counted: false },
+            ],
+          },
+        ],
+      };
+      const { root } = await mount(createElement(AccountHealthBadge, { health: both }));
+      await act(async () => root.findByType('button').props.onClick());
+      const all = text(root.findByProps({ 'data-health-popover': '' }));
+      expect(all).toContain('http_500 ×3');
+      expect(all).toMatch(/http_500 ×2 \(not counted\)/);
+      const keyWarnings = spy.mock.calls.filter((args) =>
+        args.some((arg) => typeof arg === 'string' && arg.includes('same key'))
+      );
+      expect(keyWarnings).toHaveLength(0);
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });

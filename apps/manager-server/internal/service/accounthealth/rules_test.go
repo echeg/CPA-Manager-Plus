@@ -261,3 +261,51 @@ func TestEvaluateOrdering(t *testing.T) {
 		t.Fatalf("models order = %+v", accounts[1].Models)
 	}
 }
+
+func peersFor(model string, ttft int64) []Event {
+	var out []Event
+	for _, a := range []string{"a", "b", "c"} {
+		out = append(out, repeat(50, ev(a, model, false, 200, "", ttft))...)
+	}
+	return out
+}
+
+func TestEvaluateFailingAndSlowIsFailing(t *testing.T) {
+	events := join(
+		repeat(3, ev("bad", testModel, false, 200, "", 9000)),
+		repeat(4, ev("bad", testModel, true, 502, overloadedBody, 0)),
+		healthyPeers(3000),
+	)
+	bad := find(t, Evaluate(events), "bad")
+	if bad.Verdict != VerdictFailing || bad.Models[0].Verdict != VerdictFailing {
+		t.Fatalf("bad = %+v", bad)
+	}
+}
+
+func TestEvaluateVerdictModelHigherFailureRate(t *testing.T) {
+	events := join(
+		repeat(6, ev("bad", "m1", false, 200, "", 0)),
+		repeat(4, ev("bad", "m1", true, 502, overloadedBody, 0)),
+		repeat(2, ev("bad", "m2", false, 200, "", 0)),
+		repeat(8, ev("bad", "m2", true, 502, overloadedBody, 0)),
+		peersFor("m1", 100),
+		peersFor("m2", 100),
+	)
+	bad := find(t, Evaluate(events), "bad")
+	if bad.Verdict != VerdictFailing || bad.VerdictModel != "m2" {
+		t.Fatalf("bad = %+v", bad)
+	}
+}
+
+func TestEvaluateVerdictModelHigherTTFTRatio(t *testing.T) {
+	events := join(
+		repeat(10, ev("bad", "m1", false, 200, "", 9000)),
+		repeat(4, ev("bad", "m2", false, 200, "", 15000)),
+		peersFor("m1", 3000),
+		peersFor("m2", 3000),
+	)
+	bad := find(t, Evaluate(events), "bad")
+	if bad.Verdict != VerdictSlow || bad.VerdictModel != "m2" {
+		t.Fatalf("bad = %+v", bad)
+	}
+}
